@@ -57,3 +57,18 @@ half-second bearings in `fixtures/README.md` reproduce within 0.5 degrees; the o
 fixture gives offset 32768, 2026-12-06 07:07:35, time reference 1231440000.
 
 **Not checked.** The full recording (nothing in R0 reads it), Windows, a real RF64 file.
+
+## 6 December 2026, night: R0 reopened for a second review, and closed again
+
+**Correction to the entry above.** R0 was tagged closed after Sol's review; Matt then asked for an Opus review too,
+which found more, so the `r0` tag moves to the commit below.
+
+**Opus review.** It ran the gate, the tests, amd64 under Rosetta, and a 45 s fuzz of `Open` and `ReadFrames`
+(about 490,000 inputs, no panic). No must-fix. It reproduced: a divide-by-zero panic from a `fmt` chunk with sample
+rate 0; `Analyse` returning 3,573 wrong points from the fixture's bytes relabelled as 2-channel; `zTRK` names taken in
+text order (a swapped FLU/FRD would rotate every bearing 180 degrees about X); a 44.1 kHz file failing with an FFT
+error the user never caused; swallowed `ds64` and chunk-header read errors. All fixed with tests; three structural
+findings deferred to R1.1, R1.3 and R2 (`docs/decisions.md`, R0.4).
+
+**Measured.** Golden rows unchanged after the fixes (diffed); still exact on amd64. Gate PASS. Race tests take about
+5.5 s at `r0` and after the fixes alike (one gate run read 15 s under load; re-timed).

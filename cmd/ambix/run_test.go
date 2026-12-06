@@ -55,7 +55,7 @@ func TestStubsNameTheirCard(t *testing.T) {
 			t.Errorf("%s: exit %d, stderr %q", c.name, code, errOut)
 		}
 	}
-	code, _, errOut := runArgs("recording.wav")
+	code, _, errOut := runArgs("recording.wav", "--no-browser")
 	if code != exitFailed || !strings.Contains(errOut, "R5.2") {
 		t.Errorf("open: exit %d, stderr %q", code, errOut)
 	}

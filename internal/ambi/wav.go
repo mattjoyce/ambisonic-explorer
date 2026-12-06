@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -68,6 +69,9 @@ type chunkWalk struct {
 func (r *Reader) parse() error {
 	var hdr [12]byte
 	if _, err := io.ReadFull(r.f, hdr[:]); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return errors.New("the file is shorter than a WAV header (12 bytes): it is not a recording")
+		}
 		return err
 	}
 	riff := string(hdr[0:4])
@@ -83,7 +87,9 @@ func (r *Reader) parse() error {
 	for pos+8 <= cw.fileSize {
 		var ch [8]byte
 		if _, err := r.f.ReadAt(ch[:], pos); err != nil {
-			break
+			// pos+8 is inside the file, so this is a read fault, not the end:
+			// say so rather than blame the file's structure.
+			return fmt.Errorf("reading the chunk header at byte %d: %w", pos, err)
 		}
 		next, err := r.chunk(&cw, string(ch[0:4]), int64(binary.LittleEndian.Uint32(ch[4:8])), pos+8)
 		if err != nil {
@@ -101,8 +107,7 @@ func (r *Reader) parse() error {
 		return fmt.Errorf("fmt chunk gives block align %d: the file's format chunk is damaged", r.BlockAlign)
 	}
 	r.Frames = cw.dataBytes / int64(r.BlockAlign)
-	r.readZoomHints()
-	return nil
+	return r.readZoomHints()
 }
 
 // chunk handles one chunk whose body starts at body, and returns where the
@@ -111,8 +116,13 @@ func (r *Reader) chunk(cw *chunkWalk, id string, size, body int64) (int64, error
 	var err error
 	switch id {
 	case "ds64": // RF64: 64-bit sizes live here
-		b := make([]byte, 24)
-		if _, rerr := r.f.ReadAt(b, body); rerr == nil {
+		b, rerr := r.readBody(size, body)
+		switch {
+		case rerr != nil:
+			err = fmt.Errorf("ds64 chunk: %w", rerr)
+		case len(b) < 24:
+			err = fmt.Errorf("ds64 chunk is %d bytes, need at least 24: the RF64 file is damaged", len(b))
+		default:
 			cw.ds64Data = int64(binary.LittleEndian.Uint64(b[8:16])) //nolint:gosec // G115: a size past the file is clamped in the data case
 		}
 	case "fmt ":
@@ -172,6 +182,9 @@ func (r *Reader) readFmt(size, body int64) error {
 	// 0xFFFE = WAVE_FORMAT_EXTENSIBLE: the real tag is the first two bytes of
 	// the SubFormat GUID at offset 24. ffmpeg writes this for any 4-channel or
 	// 24-bit file; the H3-VR itself writes plain tag 1 (GOTCHAS.md 3).
+	if r.SampleRate <= 0 || r.Channels <= 0 {
+		return fmt.Errorf("fmt chunk gives %d Hz and %d channels: the file's format chunk is damaged", r.SampleRate, r.Channels)
+	}
 	if tag == 0xFFFE && len(b) >= 26 {
 		tag = binary.LittleEndian.Uint16(b[24:26])
 	}
@@ -203,16 +216,18 @@ func (r *Reader) readBext(size, body int64) error {
 }
 
 var (
-	reTrk  = regexp.MustCompile(`zTRK(\d)=([A-Za-z0-9]+)`)
+	reTrk  = regexp.MustCompile(`zTRK(\d+)=([A-Za-z0-9]+)`)
 	reName = regexp.MustCompile(`<NAME>([^<]*)</NAME>`)
 	reMode = regexp.MustCompile(`Rec Mode=([^;]+);`)
 	reMic  = regexp.MustCompile(`Mic Position=([^;]+);`)
 )
 
-func (r *Reader) readZoomHints() {
-	for _, m := range reTrk.FindAllStringSubmatch(r.Description, -1) {
-		r.TrackNames = append(r.TrackNames, m[2])
+func (r *Reader) readZoomHints() error {
+	names, err := trackNamesByIndex(reTrk.FindAllStringSubmatch(r.Description, -1))
+	if err != nil {
+		return err
 	}
+	r.TrackNames = names
 	if len(r.TrackNames) == 0 {
 		for _, m := range reName.FindAllStringSubmatch(r.IXML, -1) {
 			r.TrackNames = append(r.TrackNames, strings.TrimSpace(m[1]))
@@ -224,6 +239,27 @@ func (r *Reader) readZoomHints() {
 	if m := reMic.FindStringSubmatch(r.CodingHistory); m != nil {
 		r.MicPosition = strings.TrimSpace(m[1])
 	}
+	return nil
+}
+
+// trackNamesByIndex places each zTRKn=NAME at channel n-1, so the names'
+// order in the text cannot reorder the channels: a swapped pair would turn
+// every bearing 180 degrees about X and still look plausible (GOTCHAS.md 10).
+// Duplicate or missing track numbers are refused.
+func trackNamesByIndex(ms [][]string) ([]string, error) {
+	if len(ms) == 0 {
+		return nil, nil
+	}
+	names := make([]string, len(ms))
+	for _, m := range ms {
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n < 1 || n > len(ms) || names[n-1] != "" {
+			return nil, fmt.Errorf("bext track list numbers its tracks oddly (zTRK%s=%s among %d tracks): "+
+				"the layout cannot be trusted; state it by hand", m[1], m[2], len(ms))
+		}
+		names[n-1] = m[2]
+	}
+	return names, nil
 }
 
 // IsAFormat reports whether the file declares the raw capsule layout this

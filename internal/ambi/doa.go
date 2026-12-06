@@ -1,6 +1,7 @@
 package ambi
 
 import (
+	"fmt"
 	"math"
 	"sort"
 )
@@ -18,9 +19,35 @@ type Params struct {
 
 // DefaultParams returns the settings that worked on the Bark Huts recording
 // (NOTES.md, "Numbers worth keeping"), scaled to the sample rate.
+// N is the power of two nearest to an 85 ms window, so 48 kHz gives 4096
+// and 44.1 kHz gives 4096 too.
 func DefaultParams(sampleRate int) Params {
-	return Params{N: 4096 * sampleRate / 48000, Hop: sampleRate / 10, FLo: 600, FHi: 5600,
+	return Params{N: nearestPow2(4096 * sampleRate / 48000), Hop: sampleRate / 10, FLo: 600, FHi: 5600,
 		SNRdB: 10, MinDirect: 0.7, TopPerFrame: 12}
+}
+
+func nearestPow2(n int) int {
+	p := 1
+	for p*2 <= n {
+		p *= 2
+	}
+	if n-p > 2*p-n {
+		return 2 * p
+	}
+	return p
+}
+
+// check says what is wrong with p for a file at sampleRate, or nil.
+func (p Params) check(sampleRate int) error {
+	switch {
+	case p.N <= 0 || p.N&(p.N-1) != 0:
+		return fmt.Errorf("FFT length %d is not a power of two: set it to one, such as 4096", p.N)
+	case p.Hop <= 0:
+		return fmt.Errorf("hop %d samples: set a positive hop (4800 at 48 kHz is 10 frames a second)", p.Hop)
+	case p.FLo < 0 || p.FHi <= p.FLo || p.FHi > float64(sampleRate)/2:
+		return fmt.Errorf("band %.0f to %.0f Hz is empty or outside 0 to %d Hz: set a band inside it", p.FLo, p.FHi, sampleRate/2)
+	}
+	return nil
 }
 
 // Point is one time-frequency bin with a clear direction.
@@ -55,12 +82,22 @@ func newGrid(nfr, nb int) grid {
 // frames before the direction is taken: a single frame is too noisy
 // (GOTCHAS.md 16).
 func Analyse(r *Reader, p Params) ([]Point, error) {
+	if r.Channels != 4 {
+		return nil, fmt.Errorf("the file has %d channels: direction finding needs the 4 capsule channels of an A-format recording", r.Channels)
+	}
+	if err := p.check(r.SampleRate); err != nil {
+		return nil, err
+	}
 	sr := float64(r.SampleRate)
 	k0, k1 := int(p.FLo*float64(p.N)/sr), int(p.FHi*float64(p.N)/sr)
 	nb := k1 - k0
 	nfr := int((r.Frames - int64(p.N)) / int64(p.Hop))
-	if nfr < 3 || nb < 1 {
-		return nil, nil
+	if nb < 1 {
+		return nil, fmt.Errorf("band %.0f to %.0f Hz is narrower than one FFT bin: widen it", p.FLo, p.FHi)
+	}
+	if nfr < 3 {
+		return nil, fmt.Errorf("the file is %d frames long; analysis needs at least %d (window plus 3 hops)",
+			r.Frames, int64(p.N)+3*int64(p.Hop))
 	}
 	g := newGrid(nfr, nb)
 	if err := g.fill(r, p, k0); err != nil {

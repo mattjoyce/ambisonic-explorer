@@ -2,6 +2,8 @@ package ambi
 
 import (
 	"bufio"
+	"flag"
+	"fmt"
 	"math"
 	"os"
 	"strconv"
@@ -15,6 +17,13 @@ const (
 	fixtureHeader = "../../fixtures/original_header_32k.bin"
 	referenceCSV  = "testdata/fixture_points_reference.csv"
 )
+
+// update rewrites the golden CSV from the current package:
+//
+//	go test ./internal/ambi -run TestFixtureMatchesReference -update
+//
+// Only after a deliberate change to the maths, with the reason on the card.
+var update = flag.Bool("update", false, "rewrite testdata/fixture_points_reference.csv from the current package")
 
 // fixturePoints is the fixture analysed at default parameters, built once per
 // test process and shared. Nothing may modify the slice.
@@ -42,6 +51,9 @@ func mustFixturePoints(t *testing.T) []Point {
 func TestFixtureMatchesReference(t *testing.T) {
 	t.Parallel()
 	pts := mustFixturePoints(t)
+	if *update {
+		writeReference(t, pts)
+	}
 	ref := readReference(t)
 	if len(pts) != len(ref) {
 		t.Fatalf("%d points, reference has %d", len(pts), len(ref))
@@ -50,6 +62,22 @@ func TestFixtureMatchesReference(t *testing.T) {
 		if pts[i] != ref[i] {
 			t.Fatalf("point %d differs:\n got %+v\nwant %+v", i, pts[i], ref[i])
 		}
+	}
+}
+
+func writeReference(t *testing.T, pts []Point) {
+	t.Helper()
+	f32 := func(v float32) string { return strconv.FormatFloat(float64(v), 'g', -1, 32) }
+	var b strings.Builder
+	b.WriteString("# Points: ambi.Analyse at DefaultParams on fixtures/circles_pack2_797s_25s.wav.\n")
+	b.WriteString("# Regenerate: go test ./internal/ambi -run TestFixtureMatchesReference -update\n")
+	b.WriteString("# t,freq,x,y,z,level_db,snr_db,direct\n")
+	for _, p := range pts {
+		fmt.Fprintf(&b, "%s,%s,%s,%s,%s,%s,%s,%s\n", strconv.FormatFloat(p.T, 'g', -1, 64),
+			f32(p.Freq), f32(p.X), f32(p.Y), f32(p.Z), f32(p.LevelDB), f32(p.SNRdB), f32(p.Direct))
+	}
+	if err := os.WriteFile(referenceCSV, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 

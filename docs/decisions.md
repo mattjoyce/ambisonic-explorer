@@ -67,3 +67,29 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
   keeping; R1.3 then refuses the missing layout with a sentence, so nothing is guessed.
 - **Revisit at:** R1.1/R1.3. The review noted the alternative: keep the audio and return a diagnostic beside it.
   That fits better once `ambix info` can show warnings; `bext` should get the same truncation rule then.
+
+## R0.4 · Second review (Opus): what was fixed, and what waits for its card
+
+Opus re-reviewed R0 after the close at Matt's request (it could run Go; Sol could not). No must-fix. Fixed, with tests:
+sample rate or channels of 0 refused at `fmt` (was a divide-by-zero panic in `Analyse`); `Analyse` refuses a file
+that is not 4 channels, settings that cannot work (N not a power of two, hop 0, an empty band or one past Nyquist, a
+band under one bin) and a file too short to analyse, each with a sentence (was `nil, nil` or wrong points);
+`DefaultParams` rounds N to the nearest power of two (44.1 kHz gave 3763 and failed; 48 kHz still gives 4096, golden
+unchanged); `zTRKn=` names go to channel n-1 and duplicate or missing numbers fail the open (they were taken in text
+order, so a swapped pair would rotate every bearing 180 degrees about X); a failed chunk-header read and a damaged
+`ds64` are errors (they were swallowed, against the decision above); an empty file says it is not a recording;
+`ambix rec.wav --no-browser` reaches the open path; the golden CSV can be regenerated with `-update`.
+
+- **Deferred to R1.3:** when `bext` and `iXML` both name tracks and disagree, `bext` wins silently. The declared
+  layout should keep both sources and refuse a conflict. Also: the capsule order is hard-coded in `fillFrame`; R1.3's
+  layout value should be passed in.
+- **Deferred to R1.1:** `Reader` embeds `Info` as exported, mutable fields that `ReadFrames` trusts as its read plan
+  (`r.Channels = 0` then a read panics). Make `Info` a returned value and keep the read plan private before R2.2
+  shares a `*Reader` across workers.
+- **Deferred to R1.1, a choice to make there:** fail the open on damaged metadata (the rule now) or return the audio
+  with a list of problems as data. The two reviews pull opposite ways; decide it, don't split it.
+- **Deferred to R2.1/R2.2:** `Analyse` takes no context and keeps nothing on a failed read. When chunks run in
+  parallel, the collector is the supervisor: workers return errors and never panic, since Go has nothing above a
+  goroutine to restart it.
+- **Noted:** Matt's Opus agent rule is that Opus does not audit work Opus built, and R0 was built on Opus. Matt asked
+  for it by name; it is the less independent of the two reviews.

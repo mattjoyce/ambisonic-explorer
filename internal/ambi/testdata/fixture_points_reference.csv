@@ -1,4 +1,5 @@
-# Reference points: examples/go ambi.Analyse at DefaultParams on fixtures/circles_pack2_797s_25s.wav
+# Points: ambi.Analyse at DefaultParams on fixtures/circles_pack2_797s_25s.wav.
+# Regenerate: go test ./internal/ambi -run TestFixtureMatchesReference -update
 # t,freq,x,y,z,level_db,snr_db,direct
 0.5426666666666666,2191.4062,-0.35705534,-0.93024594,0.0845811,8.035231,12.794953,0.93683225
 0.5426666666666666,2203.125,-0.37244135,-0.92098266,0.11436059,7.521751,12.0735445,0.91629547

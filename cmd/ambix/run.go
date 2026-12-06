@@ -52,7 +52,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "ambix: unknown flag %q. Run 'ambix -h' to see the commands.\n", args[0])
 		return exitBadUsage
 	}
-	if len(args) > 1 {
+	if len(args) > 1 && !allFlags(args[1:]) {
 		_, _ = fmt.Fprintf(stderr, "ambix: unknown command %q. Run 'ambix -h' to see the commands, "+
 			"or give one recording to open it.\n", args[0])
 		return exitBadUsage
@@ -77,4 +77,15 @@ func usage(w io.Writer) error {
 	b.WriteString("\nEach command's full usage: ambix <command> -h (as each is built).\n")
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// allFlags reports whether every arg looks like a flag, as in
+// "ambix rec.wav --no-browser".
+func allFlags(args []string) bool {
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			return false
+		}
+	}
+	return true
 }
