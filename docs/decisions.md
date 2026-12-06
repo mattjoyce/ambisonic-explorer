@@ -32,3 +32,21 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
 - **Why:** the repo has no remote yet, so the kanban skill's slug is the directory name.
 - **Revisit if:** a GitHub remote is added: the skill would then derive `mattjoyce-ambisonic-explorer`. Keep the folder
   as it is and say so in `AGENTS.md`, or move the cards then.
+
+## R0.2 · The fixture's points are pinned bit for bit
+
+- **Decided:** `internal/ambi/testdata/fixture_points_reference.csv` holds the reference package's 1,790 points at
+  full precision, and `TestFixtureMatchesReference` requires exact equality.
+- **Why:** "numbers must not move by more than rounding" (ADVICE.md) is only checkable if rounding is defined. Exact
+  equality makes any change to the maths visible. It holds on arm64 and on amd64 (Rosetta) today, so Go is not fusing
+  multiply-adds differently across the two here.
+- **Revisit if:** a deliberate change to the maths (R2.1's streaming passes, R2.4's band) moves points; then explain
+  each difference on the card and regenerate, or switch to a tolerance with a stated reason. Also if amd64 and arm64
+  ever disagree: that is the fused multiply-add question (Worldgen R0.5), and the fix is explicit `float64()` casts.
+
+## R0.2 · FFT returns an error instead of panicking
+
+- **Decided:** `FFT` returns an error for a length that is not a power of two.
+- **Why:** go-quality forbids `panic` outside startup. The length comes from configuration (R1.2), which is outside
+  input, so an error is right by Worldgen's rule as well.
+- **Revisit if:** a planned FFT (twiddles computed once per size) arrives for speed in R2; its constructor takes the error then.
