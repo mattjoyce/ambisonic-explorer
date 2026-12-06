@@ -1,0 +1,18 @@
+Input #0, wav, from '../../flights/2026-12-06-bark-huts-reserve/evidence/audio/261206_001.WAV':
+  Metadata:
+    comment         :  
+                    : zTAKE=001 
+                    : zSCENE=261206 
+                    : zTRK1=FLU 
+                    : zTRK2=FRD 
+                    : zTRK3=BLD 
+                    : zTRK4=BRU 
+                    : zNOTE= 
+                    : 
+    encoded_by      : ZOOM H3-VR Handy Recorder       
+    date            : 2026-12-06
+    creation_time   : 07:07:35
+    time_reference  : 1231440000
+    coding_history  : A=PCM,F=48000,W=24,M=multi ,T=H3-VR;Rec Mode=Ambisonics A;Mic Position=Upright;       Correction Filter=Off 
+  Duration: 00:37:09.58, bitrate: 4608 kb/s
+  Stream #0:0: Audio: pcm_s24le ([1][0][0][0] / 0x0001), 48000 Hz, 4 channels, s32 (24 bit), 4608 kb/s

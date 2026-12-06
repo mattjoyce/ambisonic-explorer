@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bark Huts Sound Directions</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* Layout: one screen. 3D view fills it; settings float top left; time controls dock at the bottom. Single dark theme by choice: additive points need a dark field. */
+:root{
+  color-scheme:dark;
+  --field:#0b1016; --panel:rgba(16,24,33,.86); --line:#263442; --ink:#dfe8ee; --dim:#8497a6;
+  --low:#ffb000; --high:#35d0ff; --mid:#ff4f8b;
+  --mono:"IBM Plex Mono",ui-monospace,Consolas,monospace; --sans:"IBM Plex Sans Condensed","Segoe UI",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--field);color:var(--ink);font:14px/1.35 var(--sans);overflow:hidden}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--high);outline-offset:2px}
+#view{position:absolute;inset:0}
+#view canvas{display:block}
+.panel{position:absolute;background:var(--panel);border:1px solid var(--line);border-radius:6px;backdrop-filter:blur(6px)}
+#side{top:12px;left:12px;width:min(300px,calc(100% - 24px));padding:12px 14px;display:flex;flex-direction:column;gap:10px;max-height:calc(100% - 190px);overflow:auto}
+#side h1{font:600 17px/1.2 var(--sans);margin:0;letter-spacing:.02em}
+#side p{margin:0;color:var(--dim);font-size:12.5px}
+.row{display:flex;flex-direction:column;gap:3px}
+.row label{display:flex;justify-content:space-between;font-size:12.5px;color:var(--dim)}
+.row label b{font:500 12.5px var(--mono);color:var(--ink)}
+input[type=range]{width:100%;accent-color:var(--high);margin:0}
+.seg{display:flex;gap:6px;flex-wrap:wrap}
+.seg button,#dock button{background:#15202b;border:1px solid var(--line);border-radius:4px;padding:4px 9px;cursor:pointer}
+.seg button[aria-pressed=true]{background:#20384a;border-color:var(--high)}
+.key{display:flex;align-items:center;gap:8px;font:12px var(--mono);color:var(--dim)}
+.key i{flex:1;height:8px;border-radius:4px;background:linear-gradient(90deg,var(--low),var(--mid) 45%,var(--high))}
+#read{font:12.5px/1.5 var(--mono);border-top:1px solid var(--line);padding-top:8px}
+#read span{color:var(--dim)}
+#dock{left:12px;right:12px;bottom:12px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+#strip{width:100%;height:56px;display:block;cursor:crosshair;border-radius:3px;background:#0a0f14}
+#bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#clock{font:500 20px var(--mono);font-variant-numeric:tabular-nums;min-width:19ch}
+#marks button{font-size:12.5px}
+#t{flex:1;min-width:160px}
+#note{color:var(--dim);font-size:12px}
+#fail{position:absolute;inset:0;display:none;align-items:center;justify-content:center;padding:24px;text-align:center}
+</style>
+</head>
+<body>
+<div id="view"></div>
+
+<section class="panel" id="side" aria-label="Settings">
+  <h1>Where the sound came from</h1>
+  <p>Zoom H3-VR, Bark Huts Reserve, 6 Dec 2026. Each dot is one tone the mic heard, placed in the direction it arrived from. The mic is at the centre.</p>
+  <div class="key"><span>600 Hz</span><i></i><span>5.6 kHz</span></div>
+  <div class="row"><label for="win">Trail length <b id="winv"></b></label><input id="win" type="range" min="0" max="100" value="38"></div>
+  <div class="row"><label for="flo">Lowest pitch shown <b id="flov"></b></label><input id="flo" type="range" min="600" max="5600" step="50" value="900"></div>
+  <div class="row"><label for="fhi">Highest pitch shown <b id="fhiv"></b></label><input id="fhi" type="range" min="600" max="5600" step="50" value="2200"></div>
+  <div class="seg" role="group" aria-label="Pitch presets">
+    <button id="pCraft" type="button">Craft band 0.9–2.2 kHz</button>
+    <button id="pAll" type="button">All</button>
+  </div>
+  <div class="seg" role="group" aria-label="Distance">
+    <button id="mSphere" type="button" aria-pressed="true">On a sphere</button>
+    <button id="mRange" type="button" aria-pressed="false">Louder = closer</button>
+  </div>
+  <div class="seg" role="group" aria-label="Options">
+    <button id="flip" type="button" aria-pressed="false">Swap front and back</button>
+    <button id="spin" type="button" aria-pressed="false">Slow spin</button>
+  </div>
+  <div id="read" aria-live="off"></div>
+  <p>Direction is measured. Distance is not: "Louder = closer" is a guess that assumes the source keeps a constant loudness.</p>
+</section>
+
+<section class="panel" id="dock" aria-label="Time">
+  <canvas id="strip" aria-label="Activity over the whole recording. Amber up: craft band. Blue down: higher pitches. Click to jump."></canvas>
+  <div class="seg" id="marks" role="group" aria-label="Jump to a moment"></div>
+  <div id="bar">
+    <button id="play" type="button">Play</button>
+    <span id="clock">00:00.0</span>
+    <input id="t" type="range" min="0" max="2229.5" step="0.1" value="801" aria-label="Time in the recording">
+    <label for="speed" class="key">Speed
+      <select id="speed"><option value="1">1×</option><option value="4" selected>4×</option><option value="16">16×</option><option value="60">60×</option></select>
+    </label>
+    <span id="note">Left: minutes into the recording. Right: radio clock, matched from the two take-offs, within about 2 s. Space plays, arrow keys step 5 s.</span>
+  </div>
+</section>
+
+<div id="fail"><p>The 3D view could not start. This page needs WebGL and its data file <code>points.js</code> beside it.</p></div>
+
+<script src="points.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+(function(){
+"use strict";
+var $=function(id){return document.getElementById(id)};
+if(!window.THREE||!window.AMBI_B64){$("fail").style.display="flex";return}
+var M=window.AMBI_META, N=M.n, DUR=M.dur;
+
+/* ---- decode: 8 bytes per point: t(u16, 0.1 s) f(u16, Hz) x y z (i8 /127) level(u8, 0.5 dB) ---- */
+var bin=atob(window.AMBI_B64), buf=new Uint8Array(bin.length);
+for(var i=0;i<bin.length;i++)buf[i]=bin.charCodeAt(i);
+var dv=new DataView(buf.buffer);
+var P=new Float32Array(N*3),T=new Float32Array(N),F=new Float32Array(N),L=new Float32Array(N);
+for(i=0;i<N;i++){var o=i*8;
+  T[i]=dv.getUint16(o,true)*M.tstep; F[i]=dv.getUint16(o+2,true);
+  P[i*3]=dv.getInt8(o+4)/127; P[i*3+1]=dv.getInt8(o+5)/127; P[i*3+2]=dv.getInt8(o+6)/127;
+  L[i]=M.lmin+dv.getUint8(o+7)*M.lstep;}
+function lower(t){var a=0,b=N;while(a<b){var m=(a+b)>>1;if(T[m]<t)a=m+1;else b=m}return a}
+
+/* ---- scene, Z up: X = mic front, Y = mic left ---- */
+var host=$("view");
+var renderer;try{renderer=new THREE.WebGLRenderer({antialias:true})}catch(e){$("fail").style.display="flex";return}
+renderer.setPixelRatio(Math.min(2,window.devicePixelRatio||1));
+renderer.setClearColor(0x0b1016,1);host.appendChild(renderer.domElement);
+var scene=new THREE.Scene();
+var cam=new THREE.PerspectiveCamera(50,1,0.05,200);cam.up.set(0,0,1);cam.position.set(-2.6,-1.9,1.5);
+var ctl=new THREE.OrbitControls(cam,renderer.domElement);ctl.enableDamping=true;ctl.dampingFactor=.08;ctl.target.set(0,0,0);ctl.autoRotateSpeed=.6;
+
+function ring(pts,color,op){var g=new THREE.BufferGeometry().setFromPoints(pts);
+  return new THREE.Line(g,new THREE.LineBasicMaterial({color:color,transparent:true,opacity:op}))}
+var guide=new THREE.Group();scene.add(guide);
+[-60,-30,0,30,60].forEach(function(el){var r=Math.cos(el*Math.PI/180),z=Math.sin(el*Math.PI/180),a=[];
+  for(var k=0;k<=96;k++){var th=k/96*2*Math.PI;a.push(new THREE.Vector3(r*Math.cos(th),r*Math.sin(th),z))}
+  guide.add(ring(a,el===0?0x6f8799:0x2a3a48,el===0?.9:.6))});
+for(var az=0;az<180;az+=30){var a=[];for(var k=0;k<=96;k++){var ph=k/96*2*Math.PI;
+  a.push(new THREE.Vector3(Math.cos(ph)*Math.cos(az*Math.PI/180),Math.cos(ph)*Math.sin(az*Math.PI/180),Math.sin(ph)))}
+  guide.add(ring(a,0x2a3a48,.45))}
+function axis(v,color){guide.add(ring([new THREE.Vector3(0,0,0),v],color,.9))}
+axis(new THREE.Vector3(1.25,0,0),0xdfe8ee);axis(new THREE.Vector3(0,1.15,0),0x5d7385);axis(new THREE.Vector3(0,0,1.15),0x5d7385);
+function label(text,pos,color){var c=document.createElement("canvas"),x=c.getContext("2d");c.width=512;c.height=64;
+  x.font="500 30px 'IBM Plex Mono',Consolas,monospace";x.fillStyle=color||"#dfe8ee";x.textAlign="center";x.textBaseline="middle";x.fillText(text,256,32);
+  var s=new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(c),transparent:true,depthTest:false}));
+  s.scale.set(1.28,.16,1);s.position.copy(pos);guide.add(s)}
+label("MIC FRONT",new THREE.Vector3(1.42,0,0));label("LEFT",new THREE.Vector3(0,1.3,0),"#8497a6");
+label("UP",new THREE.Vector3(0,0,1.26),"#8497a6");label("BACK (Matt?)",new THREE.Vector3(-1.3,0,0),"#8497a6");
+var mic=new THREE.Mesh(new THREE.SphereGeometry(.03,16,12),new THREE.MeshBasicMaterial({color:0xdfe8ee}));scene.add(mic);
+
+/* ---- points ---- */
+var geo=new THREE.BufferGeometry();
+geo.setAttribute("position",new THREE.BufferAttribute(P,3));
+geo.setAttribute("aT",new THREE.BufferAttribute(T,1));
+geo.setAttribute("aF",new THREE.BufferAttribute(F,1));
+geo.setAttribute("aL",new THREE.BufferAttribute(L,1));
+geo.boundingSphere=new THREE.Sphere(new THREE.Vector3(),20);
+var U={uNow:{value:801},uWin:{value:10},uFlo:{value:600},uFhi:{value:5600},uRange:{value:0},uLref:{value:M.l99_low},uFlip:{value:1},uPix:{value:1}};
+var mat=new THREE.ShaderMaterial({uniforms:U,transparent:true,depthWrite:false,depthTest:false,blending:THREE.AdditiveBlending,
+vertexShader:[
+"attribute float aT;attribute float aF;attribute float aL;",
+"uniform float uNow,uWin,uFlo,uFhi,uRange,uLref,uFlip,uPix;varying vec4 vC;",
+"void main(){float age=uNow-aT;float on=step(0.0,age)*step(age,uWin)*step(uFlo,aF)*step(aF,uFhi);",
+" float fresh=1.0-clamp(age/uWin,0.0,1.0);",
+" float r=mix(1.0,clamp(pow(10.0,(uLref-aL)/40.0),0.3,4.0),uRange);",
+" vec3 p=position*r;p.xy*=uFlip;vec4 mv=modelViewMatrix*vec4(p,1.0);gl_Position=projectionMatrix*mv;",
+" float k=clamp(log(aF/600.0)/log(5600.0/600.0),0.0,1.0);",
+" vec3 lo=vec3(1.0,0.69,0.0),mi=vec3(1.0,0.31,0.545),hi=vec3(0.208,0.816,1.0);",
+" vec3 c=k<0.45?mix(lo,mi,k/0.45):mix(mi,hi,(k-0.45)/0.55);",
+" vC=vec4(c,on*(0.12+0.88*pow(fresh,1.6)));",
+" gl_PointSize=on*uPix*(3.0+6.0*fresh)*(2.6/max(0.4,-mv.z));}"].join("\n"),
+fragmentShader:"varying vec4 vC;void main(){float d=length(gl_PointCoord-0.5);if(d>0.5)discard;gl_FragColor=vec4(vC.rgb,vC.a*smoothstep(0.5,0.15,d));}"});
+var cloud=new THREE.Points(geo,mat);cloud.frustumCulled=false;scene.add(cloud);
+var bearing=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3(1,0,0)]),new THREE.LineBasicMaterial({color:0xffffff}));
+scene.add(bearing);
+
+/* ---- state and controls ---- */
+var now=801,playing=false,flip=1;
+var START=6*3600+24*60+34; /* recording start on the radio's clock, 06:24:34 */
+var EV=[["Pack 1 take-off",105],["Circles, pack 1",297],["Pack 1 lands",343],["Pack 2 take-off",780],["Circles, pack 2",801],["Mic carried to playground",1410],["Pack 4, playground",1841]];
+function clk(s){var c=Math.floor(START+s),h=Math.floor(c/3600),m=Math.floor(c%3600/60),x=c%60;return (h<10?"0":"")+h+":"+(m<10?"0":"")+m+":"+(x<10?"0":"")+x}
+function winSeconds(v){return v>=100?DUR:Math.round(Math.pow(10,v/100*Math.log10(600))*10)/10} /* 1 s .. 600 s, then all */
+function mmss(s){var m=Math.floor(s/60),r=s-m*60;return (m<10?"0":"")+m+":"+(r<10?"0":"")+r.toFixed(1)}
+function fmtHz(f){return f>=1000?(f/1000).toFixed(2)+" kHz":f+" Hz"}
+function sync(){
+  var w=winSeconds(+$("win").value);U.uWin.value=w;$("winv").textContent=w>=DUR?"whole recording":(w<60?w+" s":(w/60).toFixed(1)+" min");
+  var lo=+$("flo").value,hi=+$("fhi").value;if(lo>hi){var x=lo;lo=hi;hi=x}
+  U.uFlo.value=lo;U.uFhi.value=hi;$("flov").textContent=fmtHz(lo);$("fhiv").textContent=fmtHz(hi);
+  U.uNow.value=now;$("clock").textContent=mmss(now)+" · "+clk(now);if(document.activeElement!==$("t"))$("t").value=now;
+  var a=lower(now-w),b=lower(now+0.05);geo.setDrawRange(a,Math.max(0,b-a));
+  /* mean direction over the last 3 s of what is shown, weighted by level */
+  var a2=lower(now-Math.min(3,w)),sx=0,sy=0,sz=0,n=0,shown=0;
+  for(var i=a;i<b;i++){if(F[i]>=lo&&F[i]<=hi){shown++;if(i>=a2){var wgt=Math.pow(10,L[i]/20);sx+=P[i*3]*wgt;sy+=P[i*3+1]*wgt;sz+=P[i*3+2]*wgt;n++}}}
+  var txt="<span>dots shown</span> "+shown.toLocaleString();
+  if(n>=8){var len=Math.sqrt(sx*sx+sy*sy+sz*sz)||1;sx=sx/len*flip;sy=sy/len*flip;sz/=len;
+    var pos=bearing.geometry.attributes.position;pos.setXYZ(1,sx*1.1,sy*1.1,sz*1.1);pos.needsUpdate=true;bearing.visible=true;
+    var azd=Math.atan2(sy,sx)*180/Math.PI,eld=Math.asin(Math.max(-1,Math.min(1,sz)))*180/Math.PI;
+    txt+="<br><span>last 3 s, mean bearing</span> "+(azd>=0?"left ":"right ")+Math.abs(azd).toFixed(0)+"°<br><span>elevation</span> "+eld.toFixed(0)+"° <span>("+n+" dots)</span>";
+  }else{bearing.visible=false;txt+="<br><span>last 3 s: too few dots for a bearing</span>"}
+  $("read").innerHTML=txt;drawStrip();
+}
+["win","flo","fhi"].forEach(function(id){$(id).addEventListener("input",sync)});
+$("t").addEventListener("input",function(){now=+this.value;sync()});
+function press(on,off){on.setAttribute("aria-pressed","true");off.setAttribute("aria-pressed","false")}
+$("mSphere").onclick=function(){U.uRange.value=0;press(this,$("mRange"))};
+$("mRange").onclick=function(){U.uRange.value=1;press(this,$("mSphere"))};
+$("flip").onclick=function(){flip=-flip;U.uFlip.value=flip;this.setAttribute("aria-pressed",flip<0);sync()};
+$("spin").onclick=function(){ctl.autoRotate=!ctl.autoRotate;this.setAttribute("aria-pressed",ctl.autoRotate)};
+$("pCraft").onclick=function(){$("flo").value=900;$("fhi").value=2200;sync()};
+$("pAll").onclick=function(){$("flo").value=600;$("fhi").value=5600;sync()};
+EV.forEach(function(e){var b=document.createElement("button");b.type="button";b.textContent=e[0]+" "+mmss(e[1]).slice(0,5);
+  b.onclick=function(){now=e[1];sync()};$("marks").appendChild(b)});
+function setPlay(p){playing=p;$("play").textContent=p?"Pause":"Play"}
+$("play").onclick=function(){if(now>=DUR-0.2)now=0;setPlay(!playing)};
+window.addEventListener("keydown",function(e){var tag=(e.target.tagName||"").toLowerCase();
+  if(e.code==="Space"&&tag!=="button"&&tag!=="select"){e.preventDefault();$("play").click()}
+  else if(tag!=="input"&&tag!=="select"&&(e.code==="ArrowRight"||e.code==="ArrowLeft")){now=Math.max(0,Math.min(DUR,now+(e.code==="ArrowRight"?5:-5)));sync()}});
+
+/* ---- activity strip: dots per 2 s, craft band up (amber), higher pitches down (blue) ---- */
+var strip=$("strip"),BK=2,NB=Math.ceil(DUR/BK),cLow=new Float32Array(NB),cHigh=new Float32Array(NB);
+for(i=0;i<N;i++){var b=Math.min(NB-1,Math.floor(T[i]/BK));if(F[i]>=900&&F[i]<=2200)cLow[b]++;else if(F[i]>2200)cHigh[b]++}
+var mxL=1,mxH=1;for(i=0;i<NB;i++){if(cLow[i]>mxL)mxL=cLow[i];if(cHigh[i]>mxH)mxH=cHigh[i]}
+function drawStrip(){var dpr=Math.min(2,window.devicePixelRatio||1),w=strip.clientWidth,h=strip.clientHeight;
+  if(strip.width!==Math.round(w*dpr)){strip.width=Math.round(w*dpr);strip.height=Math.round(h*dpr)}
+  var x=strip.getContext("2d");x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,w,h);var mid=h*0.55;
+  for(var i=0;i<NB;i++){var px=i/NB*w,bw=Math.max(1,w/NB);
+    x.fillStyle="#ffb000";var a=cLow[i]/mxL*(mid-2);x.fillRect(px,mid-a,bw,a);
+    x.fillStyle="#1f7fa0";var c=cHigh[i]/mxH*(h-mid-2);x.fillRect(px,mid,bw,c)}
+  x.fillStyle="#8497a6";x.font="10px 'IBM Plex Mono',Consolas,monospace";
+  for(var m=0;m<=DUR/60;m+=5){var mx=m*60/DUR*w;x.fillRect(mx,0,1,5);x.fillText(m+" min",mx+3,10)}
+  x.fillStyle="#ff4f8b";EV.forEach(function(e){x.fillRect(e[1]/DUR*w-1,h-9,2,9)});
+  var wsec=U.uWin.value,x0=Math.max(0,(now-wsec)/DUR*w),x1=now/DUR*w;
+  x.fillStyle="rgba(223,232,238,.16)";x.fillRect(x0,0,Math.max(1,x1-x0),h);x.fillStyle="#fff";x.fillRect(x1-1,0,2,h)}
+var drag=false;function seek(e){var r=strip.getBoundingClientRect();now=Math.max(0,Math.min(DUR,(e.clientX-r.left)/r.width*DUR));sync()}
+strip.addEventListener("pointerdown",function(e){drag=true;strip.setPointerCapture(e.pointerId);seek(e)});
+strip.addEventListener("pointermove",function(e){if(drag)seek(e)});
+strip.addEventListener("pointerup",function(){drag=false});
+
+/* ---- loop ---- */
+function size(){var w=host.clientWidth,h=host.clientHeight;renderer.setSize(w,h,false);renderer.domElement.style.width=w+"px";renderer.domElement.style.height=h+"px";
+  cam.aspect=w/h;cam.updateProjectionMatrix();U.uPix.value=renderer.getPixelRatio()*Math.max(.7,h/800);drawStrip()}
+window.addEventListener("resize",size);
+var last=performance.now();
+function frame(ts){var dt=Math.min(.1,(ts-last)/1000);last=ts;
+  if(playing){now+=dt*(+$("speed").value);if(now>=DUR){now=DUR;setPlay(false)}sync()}
+  ctl.update();renderer.render(scene,cam);requestAnimationFrame(frame)}
+$("win").value=Math.round(Math.log10(10)/Math.log10(600)*100);
+size();sync();requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
