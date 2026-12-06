@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -57,5 +58,21 @@ func TestStubsNameTheirCard(t *testing.T) {
 	code, _, errOut := runArgs("recording.wav")
 	if code != exitFailed || !strings.Contains(errOut, "R5.2") {
 		t.Errorf("open: exit %d, stderr %q", code, errOut)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+// Help that cannot be written must not report success (review finding, R0.4).
+func TestHelpThatCannotBeWrittenFails(t *testing.T) {
+	t.Parallel()
+	var e bytes.Buffer
+	if code := run([]string{"-h"}, failingWriter{}, &e); code != exitFailed {
+		t.Errorf("exit %d, want %d", code, exitFailed)
+	}
+	if !strings.Contains(e.String(), "disk full") {
+		t.Errorf("stderr should say why: %q", e.String())
 	}
 }

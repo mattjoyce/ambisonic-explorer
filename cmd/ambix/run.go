@@ -32,12 +32,15 @@ const (
 // code.
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		usage(stderr)
+		_ = usage(stderr) // nowhere left to report a failed write to stderr
 		return exitBadUsage
 	}
 	switch args[0] {
 	case "-h", "-help", "--help", "help":
-		usage(stdout)
+		if err := usage(stdout); err != nil {
+			_, _ = fmt.Fprintf(stderr, "ambix: could not write the help: %v\n", err)
+			return exitFailed
+		}
 		return exitOK
 	}
 	for _, c := range commands {
@@ -62,15 +65,16 @@ func notBuilt(w io.Writer, what, card string) int {
 	return exitFailed
 }
 
-func usage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "ambix explores a first-order ambisonic field recording.")
-	_, _ = fmt.Fprintln(w, "Direction is measured. Distance is not.")
-	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Usage:")
-	_, _ = fmt.Fprintf(w, "  %-34s %s\n", "ambix <recording.wav>", "open the recording in the browser")
+// usage writes the command list to w in one write, and returns its error.
+func usage(w io.Writer) error {
+	var b strings.Builder
+	b.WriteString("ambix explores a first-order ambisonic field recording.\n")
+	b.WriteString("Direction is measured. Distance is not.\n\nUsage:\n")
+	fmt.Fprintf(&b, "  %-34s %s\n", "ambix <recording.wav>", "open the recording in the browser")
 	for _, c := range commands {
-		_, _ = fmt.Fprintf(w, "  %-34s %s\n", "ambix "+c.name, c.summary)
+		fmt.Fprintf(&b, "  %-34s %s\n", "ambix "+c.name, c.summary)
 	}
-	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Each command's full usage: ambix <command> -h (as each is built).")
+	b.WriteString("\nEach command's full usage: ambix <command> -h (as each is built).\n")
+	_, err := io.WriteString(w, b.String())
+	return err
 }

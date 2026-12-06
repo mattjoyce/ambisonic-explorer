@@ -120,8 +120,15 @@ func (r *Reader) chunk(cw *chunkWalk, id string, size, body int64) (int64, error
 	case "bext":
 		err = r.readBext(size, body)
 	case "iXML":
-		if b, rerr := r.readBody(size, body); rerr == nil {
+		// A body cut short by the end of the file is a truncated recording
+		// (GOTCHAS.md 8): keep the audio, drop the partial iXML. Any other
+		// failure is a damaged file and is reported, not hidden.
+		b, rerr := r.readBody(size, body)
+		switch {
+		case rerr == nil:
 			r.IXML = cstr(b)
+		case !errors.Is(rerr, io.EOF):
+			err = fmt.Errorf("iXML chunk: %w", rerr)
 		}
 	case "data":
 		r.DataOffset = body

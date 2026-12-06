@@ -10,6 +10,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
   left untouched as the hand-over record.
 - **Why:** the spec says the folder becomes the root of the project. Other Go projects live in `~/Projects`.
 - **Revisit at:** R8.3, when `README.md` becomes the user's README and the spec files move under `docs/`.
+- **Kept (6 December 2026, R0 close):** nothing in R0 argued against it.
 
 ## R0.1 · Ashlar for configuration, an agreed dependency
 
@@ -19,12 +20,14 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
   effective value its provenance, which suits "a marker keeps the settings it was made with". SPEC.md section 4 asks
   for the standard library where it is enough; this is the agreed exception.
 - **Revisit if:** Ashlar's pre-1.0 surface changes under us, or the dependencies fail govulncheck.
+- **Deferred to R1 (6 December 2026, R0 close):** Ashlar is not imported until R1.2.
 
 ## R0.1 · The 14 MB fixture recording is committed
 
 - **Decided:** `fixtures/circles_pack2_797s_25s.wav` is in git.
 - **Why:** acceptance tests 2 to 7 need it, and a clone must be able to run the gate.
 - **Revisit if:** more fixtures arrive and the repo grows past what a clone should carry (then Git LFS or a fetch step).
+- **Kept (6 December 2026, R0 close):** the R0 tests depend on it.
 
 ## R0.1 · Card slug `ambisonic-explorer`
 
@@ -32,6 +35,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
 - **Why:** the repo has no remote yet, so the kanban skill's slug is the directory name.
 - **Revisit if:** a GitHub remote is added: the skill would then derive `mattjoyce-ambisonic-explorer`. Keep the folder
   as it is and say so in `AGENTS.md`, or move the cards then.
+- **Kept (6 December 2026, R0 close):** still no remote.
 
 ## R0.2 · The fixture's points are pinned bit for bit
 
@@ -43,6 +47,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
 - **Revisit if:** a deliberate change to the maths (R2.1's streaming passes, R2.4's band) moves points; then explain
   each difference on the card and regenerate, or switch to a tolerance with a stated reason. Also if amd64 and arm64
   ever disagree: that is the fused multiply-add question (Worldgen R0.5), and the fix is explicit `float64()` casts.
+- **Kept (6 December 2026, R0 close):** still exact on arm64 and amd64 after the review fixes.
 
 ## R0.2 · FFT returns an error instead of panicking
 
@@ -50,3 +55,15 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
 - **Why:** go-quality forbids `panic` outside startup. The length comes from configuration (R1.2), which is outside
   input, so an error is right by Worldgen's rule as well.
 - **Revisit if:** a planned FFT (twiddles computed once per size) arrives for speed in R2; its constructor takes the error then.
+- **Kept (6 December 2026, R0 close).**
+
+## R0.4 · Damaged metadata fails the open; truncated metadata does not
+
+- **Decided:** an `iXML` chunk that cannot be read is an error from `Open`, except when its body is cut short by the
+  end of the file, which keeps the audio and drops the partial `iXML`. (`bext` already failed the open on any read
+  error, as in the reference.)
+- **Why:** Sol's R0 review: silently dropping a damaged `iXML` turns "the file declares its layout" into "the file
+  declares nothing". A cut-off chunk at the end is the dead-battery case (GOTCHAS.md 8), where the audio is worth
+  keeping; R1.3 then refuses the missing layout with a sentence, so nothing is guessed.
+- **Revisit at:** R1.1/R1.3. The review noted the alternative: keep the audio and return a diagnostic beside it.
+  That fits better once `ambix info` can show warnings; `bext` should get the same truncation rule then.
