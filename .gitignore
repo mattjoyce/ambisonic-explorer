@@ -1,0 +1,10 @@
+# build output
+/ambix
+/ambix.exe
+/dist/
+# analysis caches and renders
+*.ambix/
+out.wav
+*.f32
+*.npz
+.DS_Store
