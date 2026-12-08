@@ -3,13 +3,21 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 )
 
+// testEnv is an environment with no AMBIX_ variables and a config folder
+// that holds no config file, so the user's own settings never leak in.
+func testEnv(stdout, stderr io.Writer, environ ...string) env {
+	none := func() (string, error) { return "/nonexistent-ambix-test", nil }
+	return env{stdout: stdout, stderr: stderr, environ: environ, configDir: none, cacheDir: none}
+}
+
 func runArgs(args ...string) (code int, stdout, stderr string) {
 	var o, e bytes.Buffer
-	code = run(args, &o, &e)
+	code = run(args, testEnv(&o, &e))
 	return code, o.String(), e.String()
 }
 
@@ -50,6 +58,9 @@ func TestUnknownCommandSaysWhatToType(t *testing.T) {
 func TestStubsNameTheirCard(t *testing.T) {
 	t.Parallel()
 	for _, c := range commands {
+		if c.fn != nil {
+			continue
+		}
 		code, _, errOut := runArgs(c.name)
 		if code != exitFailed || !strings.Contains(errOut, c.card) {
 			t.Errorf("%s: exit %d, stderr %q", c.name, code, errOut)
@@ -69,7 +80,7 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk ful
 func TestHelpThatCannotBeWrittenFails(t *testing.T) {
 	t.Parallel()
 	var e bytes.Buffer
-	if code := run([]string{"-h"}, failingWriter{}, &e); code != exitFailed {
+	if code := run([]string{"-h"}, testEnv(failingWriter{}, &e)); code != exitFailed {
 		t.Errorf("exit %d, want %d", code, exitFailed)
 	}
 	if !strings.Contains(e.String(), "disk full") {

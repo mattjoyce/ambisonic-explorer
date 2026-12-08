@@ -22,11 +22,12 @@ type Params struct {
 // N is the power of two nearest to an 85 ms window, so 48 kHz gives 4096
 // and 44.1 kHz gives 4096 too.
 func DefaultParams(sampleRate int) Params {
-	return Params{N: nearestPow2(4096 * sampleRate / 48000), Hop: sampleRate / 10, FLo: 600, FHi: 5600,
+	return Params{N: NearestPow2(4096 * sampleRate / 48000), Hop: sampleRate / 10, FLo: 600, FHi: 5600,
 		SNRdB: 10, MinDirect: 0.7, TopPerFrame: 12}
 }
 
-func nearestPow2(n int) int {
+// NearestPow2 is the power of two nearest n, rounding up at the midpoint.
+func NearestPow2(n int) int {
 	p := 1
 	for p*2 <= n {
 		p *= 2

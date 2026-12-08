@@ -6,7 +6,12 @@
 //	ambix analyse <recording.wav>    build the cache and exit
 //	ambix track <recording.wav> --from 797 --to 822 [--csv out.csv]
 //	ambix beam <recording.wav> out.wav --az -70 --el -15 [--from --to --pattern]
-//	ambix config                     print the effective configuration and where each value came from
+//	ambix config [--config FILE] [--set section.key=value]...
+//	                                 print the effective configuration and where each value came from
+//
+// Settings come from, lowest first: built-in defaults, the config file
+// (os.UserConfigDir()/ambix/config.yaml unless --config names one), AMBIX_
+// environment variables, --set flags.
 //
 // See SPEC.md section 9.
 package main
@@ -16,5 +21,8 @@ import (
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], env{
+		stdout: os.Stdout, stderr: os.Stderr, environ: os.Environ(),
+		configDir: os.UserConfigDir, cacheDir: os.UserCacheDir,
+	}))
 }

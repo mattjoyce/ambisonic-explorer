@@ -21,6 +21,8 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
   for the standard library where it is enough; this is the agreed exception.
 - **Revisit if:** Ashlar's pre-1.0 surface changes under us, or the dependencies fail govulncheck.
 - **Deferred to R1 (6 December 2026, R0 close):** Ashlar is not imported until R1.2.
+- **Kept (8 December 2026, R1.2):** imported at v0.4.0 from the GitHub tag. It brought only `go.yaml.in/yaml/v3`
+  (the schema package is not used); govulncheck is clean.
 
 ## R0.1 · The 14 MB fixture recording is committed
 
@@ -118,3 +120,48 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   Hickey × Armstrong After pass at R1.4, because R1 is built on Opus and a cross-vendor reader is the more independent
   one. Fable if Astra fails to run.
 - **Revisit if:** Matt names a reviewer for a later rung.
+
+## R1.2 · Settings are one embedded `defaults.yaml`; checks are Go, not a JSON schema
+
+- **Decided:** every key and its default is in `internal/config/defaults.yaml`, embedded in the binary. It is the
+  list of keys (anything not in it is refused, from the file, `AMBIX_` or `--set`) and their documentation. Domain
+  checks are `Config.Check` in Go, each naming the key, its value and what to set. Ashlar's `schema` package is not
+  used, so Ashlar v0.4.0 brings one module, `go.yaml.in/yaml/v3`, not the three R0.1 expected.
+- **Why:** one place to read the settings; a schema would repeat the keys and the Go checks would still be needed for
+  rules across fields (a band's two ends).
+- **Revisit if:** the settings grow lists or maps, where a schema's structure checks would start to earn their keep.
+
+## R1.2 · An unknown `AMBIX_` variable or key fails the command
+
+- **Decided:** a misspelt key in the config file, an `AMBIX_` variable that names no setting, and an unknown `--set`
+  key all stop the command with the name and what to do. Not problems-as-data, unlike a recording's metadata.
+- **Why:** the user wrote it to change something; carrying on with the default would ignore what they asked for, and
+  nothing is lost by stopping (the fix is theirs, and immediate). A recording's damaged metadata is different: the
+  audio is still worth having.
+- **Revisit if:** Matt runs ambix in an environment he does not control where stray `AMBIX_` variables appear.
+
+## R1.2 · Defaults not measured on the recording
+
+- **Decided:** `analysis.median_window_s` 60, `audio.auto_gain_percentile` 99.9 and `audio.limit_dbfs` -1 are
+  placeholders: SPEC.md asks for the settings but gives no numbers. `defaults.yaml` says "not measured" beside each.
+- **Revisit at:** R2.3 (windowed median) and R6 (audio), where each is used and can be measured.
+
+## R1.2 · The analysis band default stays 600 to 5600 Hz for now
+
+- **Decided:** the config default is the reference's band, so `Analysis.Params(48000)` equals `ambi.DefaultParams` and
+  the golden points stand (pinned by `TestDefaultsAreTheSpecsNumbers`). SPEC.md 5.3's product change (analyse to
+  12 kHz, mark above 6 kHz as low confidence) is R2.4's, with the golden regenerated there on purpose.
+- **Revisit at:** R2.4.
+
+## R1.2 · The FFT size is given at 48 kHz and scaled
+
+- **Decided:** `analysis.fft_size_at_48k` (4096), scaled to the file's rate and rounded to a power of two by the same
+  `ambi.NearestPow2` the reference uses, so the window stays near 85 ms at 44.1 or 96 kHz. A size that is not a power
+  of two is refused, not rounded.
+- **Why:** a bare `fft_size` would mean a different window length at each rate, and `0 = auto` hides the value.
+
+## R1.2 · `tracker.exclude_hz` is a string of ranges
+
+- **Decided:** `"1850-1910, 3700-3800"`, parsed and checked by the app, not a YAML list.
+- **Why:** one form works in the file, in `AMBIX_TRACKER_EXCLUDE_HZ` and in `--set`. Ashlar binds environment
+  variables to scalars only.

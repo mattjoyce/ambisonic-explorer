@@ -1,0 +1,35 @@
+# ambix's built-in settings. Every key a config file, an AMBIX_ variable or
+# --set may change is here, with its default. The numbers are the ones that
+# worked on the Bark Huts recording (SPEC.md 5.3, NOTES.md "Numbers worth
+# keeping") unless the comment says otherwise.
+
+analysis:
+  f_lo_hz: 600            # band analysed for directions
+  f_hi_hz: 5600
+  snr_db: 10              # a bin must stand this far above its own median level
+  min_direct: 0.7         # directness 0..1; 0.7 keeps about the clearest tenth
+  top: 12                 # keep at most this many bins a frame
+  frame_rate_hz: 10
+  fft_size_at_48k: 4096   # scaled to the file's rate (85 ms); a power of two
+  median: file            # each bin's background: "file" or "window" (GOTCHAS.md 18)
+  median_window_s: 60     # used when median is "window"; not measured
+
+tracker:
+  f0_lo_hz: 700           # range of the fundamental to follow
+  f0_hi_hz: 2600
+  exclude_hz: ""          # ranges to ignore, such as "1850-1910, 3700-3800"
+  threshold: 3.4          # harmonic score; the quad close by scored 5 to 6
+  min_direct: 0.35        # directness floor for a bearing
+
+audio:
+  highpass_hz: 150        # handling noise and wind live below this
+  auto_gain_percentile: 99.9  # level percentile brought up to the limit; not measured
+  limit_dbfs: -1          # ceiling after gain; not measured
+
+server:
+  port: 0                 # 0 picks a free port; ambix binds 127.0.0.1 only
+  open_browser: true
+
+cache:
+  fallback_dir: ""        # where caches go when beside the recording is read-only;
+                          # empty is the user cache directory

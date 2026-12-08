@@ -6,20 +6,29 @@ import (
 	"strings"
 )
 
-// command is one subcommand. Until a command is built, card names where it
-// will be built.
+// env is everything run takes from the process, so tests can give their own.
+type env struct {
+	stdout, stderr io.Writer
+	environ        []string               // os.Environ()
+	configDir      func() (string, error) // os.UserConfigDir
+	cacheDir       func() (string, error) // os.UserCacheDir
+}
+
+// command is one subcommand. Until a command is built, fn is nil and card
+// names where it will be built.
 type command struct {
 	name    string
 	summary string
 	card    string
+	fn      func(args []string, e env) int
 }
 
 var commands = []command{
-	{"info", "print what the file says about itself", "R1.3"},
-	{"analyse", "find directions in the whole file and write the cache", "R2.5"},
-	{"track", "follow one harmonic source and print its bearing", "R3.2"},
-	{"beam", "render a virtual microphone to a WAV", "R3.4"},
-	{"config", "print the effective configuration and where each value came from", "R1.2"},
+	{"info", "print what the file says about itself", "R1.3", nil},
+	{"analyse", "find directions in the whole file and write the cache", "R2.5", nil},
+	{"track", "follow one harmonic source and print its bearing", "R3.2", nil},
+	{"beam", "render a virtual microphone to a WAV", "R3.4", nil},
+	{"config", "print the effective configuration and where each value came from", "R1.2", configCmd},
 }
 
 const (
@@ -30,7 +39,8 @@ const (
 
 // run is the whole program, apart from the process exit. It returns the exit
 // code.
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, e env) int {
+	stdout, stderr := e.stdout, e.stderr
 	if len(args) == 0 {
 		_ = usage(stderr) // nowhere left to report a failed write to stderr
 		return exitBadUsage
@@ -45,7 +55,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, c := range commands {
 		if c.name == args[0] {
-			return notBuilt(stderr, "the "+c.name+" command", c.card)
+			if c.fn == nil {
+				return notBuilt(stderr, "the "+c.name+" command", c.card)
+			}
+			return c.fn(args[1:], e)
 		}
 	}
 	if strings.HasPrefix(args[0], "-") {

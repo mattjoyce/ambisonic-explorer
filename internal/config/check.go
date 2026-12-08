@@ -1,0 +1,90 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/mattjoyce/ambisonic-explorer/internal/ambi"
+)
+
+// Check refuses values that make no sense whatever the recording. Checks that
+// need the file (a band inside its Nyquist frequency) happen where the file
+// is known. Every failed check is reported, not only the first.
+func (c Config) Check() error {
+	a, t, au := c.Analysis, c.Tracker, c.Audio
+	var errs []error
+	bad := func(fail bool, key string, val any, want string) {
+		if fail {
+			errs = append(errs, fmt.Errorf("%s is %v: %s", key, val, want))
+		}
+	}
+	bad(a.FLoHz < 0 || a.FHiHz <= a.FLoHz, "analysis.f_lo_hz to f_hi_hz", fmt.Sprintf("%g to %g Hz", a.FLoHz, a.FHiHz),
+		"set a band with 0 <= f_lo_hz < f_hi_hz")
+	bad(a.SNRdB < 0, "analysis.snr_db", a.SNRdB, "set 0 or more (10 worked)")
+	bad(a.MinDirect <= 0 || a.MinDirect > 1, "analysis.min_direct", a.MinDirect, "set a value in (0, 1] (0.7 worked)")
+	bad(a.Top < 1, "analysis.top", a.Top, "keep at least 1 bin a frame (12 worked)")
+	bad(a.FrameRateHz <= 0 || a.FrameRateHz > 1000, "analysis.frame_rate_hz", a.FrameRateHz, "set a rate in (0, 1000] (10 worked)")
+	bad(!powerOfTwo(a.FFTSizeAt48k, 256, 65536), "analysis.fft_size_at_48k", a.FFTSizeAt48k,
+		"set a power of two from 256 to 65536 (4096 worked)")
+	bad(a.Median != "file" && a.Median != "window", "analysis.median", strconv.Quote(a.Median), `set "file" or "window"`)
+	bad(a.MedianWindowS <= 0, "analysis.median_window_s", a.MedianWindowS, "set a positive number of seconds")
+	bad(t.F0LoHz <= 0 || t.F0HiHz <= t.F0LoHz, "tracker.f0_lo_hz to f0_hi_hz", fmt.Sprintf("%g to %g Hz", t.F0LoHz, t.F0HiHz),
+		"set a range with 0 < f0_lo_hz < f0_hi_hz")
+	if _, err := t.Excludes(); err != nil {
+		errs = append(errs, err)
+	}
+	bad(t.Threshold <= 0, "tracker.threshold", t.Threshold, "set a positive score (3.4 worked)")
+	bad(t.MinDirect < 0 || t.MinDirect > 1, "tracker.min_direct", t.MinDirect, "set a value in [0, 1] (0.35 worked)")
+	bad(au.HighpassHz < 0, "audio.highpass_hz", au.HighpassHz, "set 0 (off) or more (150 is the default)")
+	bad(au.AutoGainPercentile <= 0 || au.AutoGainPercentile > 100, "audio.auto_gain_percentile", au.AutoGainPercentile,
+		"set a percentile in (0, 100]")
+	bad(au.LimitDBFS > 0, "audio.limit_dbfs", au.LimitDBFS, "set 0 or below: full scale is the most a WAV can hold")
+	bad(c.Server.Port < 0 || c.Server.Port > 65535, "server.port", c.Server.Port, "set 0 (pick a free port) or 1 to 65535")
+	if len(errs) > 0 {
+		return fmt.Errorf("configuration: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+func powerOfTwo(n, lo, hi int) bool { return n >= lo && n <= hi && n&(n-1) == 0 }
+
+// Range is a frequency range in Hz.
+type Range struct{ Lo, Hi float64 }
+
+// Excludes parses tracker.exclude_hz: comma-separated "lo-hi" ranges.
+func (t Tracker) Excludes() ([]Range, error) {
+	var out []Range
+	for part := range strings.SplitSeq(t.ExcludeHz, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		lo, hi, ok := strings.Cut(part, "-")
+		l, err1 := strconv.ParseFloat(strings.TrimSpace(lo), 64)
+		h, err2 := strconv.ParseFloat(strings.TrimSpace(hi), 64)
+		if !ok || err1 != nil || err2 != nil || l < 0 || h <= l {
+			return nil, fmt.Errorf("tracker.exclude_hz has %q: write each range as lo-hi in Hz, "+
+				"such as \"1850-1910, 3700-3800\"", part)
+		}
+		out = append(out, Range{l, h})
+	}
+	return out, nil
+}
+
+// Params returns the analysis settings for a file at sampleRate. The FFT
+// length keeps the window's duration: fft_size_at_48k scaled to the rate and
+// rounded to a power of two.
+func (a Analysis) Params(sampleRate int) ambi.Params {
+	return ambi.Params{
+		N:           ambi.NearestPow2(a.FFTSizeAt48k * sampleRate / 48000),
+		Hop:         int(math.Round(float64(sampleRate) / a.FrameRateHz)),
+		FLo:         a.FLoHz,
+		FHi:         a.FHiHz,
+		SNRdB:       a.SNRdB,
+		MinDirect:   a.MinDirect,
+		TopPerFrame: a.Top,
+	}
+}
