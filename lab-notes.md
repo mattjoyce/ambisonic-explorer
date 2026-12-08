@@ -72,3 +72,42 @@ findings deferred to R1.1, R1.3 and R2 (`docs/decisions.md`, R0.4).
 
 **Measured.** Golden rows unchanged after the fixes (diffed); still exact on amd64. Gate PASS. Race tests take about
 5.5 s at `r0` and after the fixes alike (one gate run read 15 s under load; re-timed).
+
+## 8 December 2026: R1 closed (read the file)
+
+**Decided by Matt at the start.** Damaged metadata opens the audio and comes back as problems, refused only where
+the missing fact is needed (choice B). The R1 review by Astra, or Fable if Astra failed.
+
+**Built.**
+- R1.1, the reader: `Info` is a copy, the read plan is private, and one `Reader` serves many goroutines.
+- R1.2, configuration through Ashlar v0.4.0: `defaults.yaml` → user file → `AMBIX_` → `--set`, with `ambix config`
+  printing every value's source.
+- R1.3, the layout as data: `bext` and iXML are read apart and must agree, and iXML is read by `INTERLEAVE_INDEX`.
+  `Analyse` maps channels to capsules through the layout, and `ambix info` exists.
+
+**Review.** Hickey × Armstrong, After pass, by Astra (read-only). Its sandbox could not run Go, so every finding was
+by reading. One must-fix and four should-fix; all five reproduced here, then fixed with tests:
+- `fmt` says 24-bit while block align gives 16: opened and decoded as 16-bit.
+- A second, truncated `bext` left the first one's layout usable.
+- An unnamed iXML track hid a duplicate index, giving the layout FLU "" BLD BRU.
+- YAML `null` decoded silently to 0 or false (`snr_db: null` ran with SNR 0).
+- `tracker.exclude_hz=NaN-1900` passed.
+
+The "consider" item (a mutable layout table) was fixed too. Where the lenses pull apart, on metadata recovery, Astra
+sided with B.
+
+**Measured at the close.**
+- The gate passes: lint 0 issues, govulncheck clean, race tests 3 s, the whole gate 5 to 7 s.
+- Golden: the 1,790 fixture points are still bit-exact on arm64 and amd64.
+- Acceptance tests 1 and 6 pass.
+- `ambix info` on the full recording: 48000 Hz, 4 channels, 24-bit, 37 min 09.581 s (107,019,904 frames), layout
+  h3vr-a-upright from `bext` and iXML, no problems. The 32 KB header gives the same layout, and reports its data
+  size of 1,284,238,848 bytes against 0 present.
+- Reading a window allocates 1,155,076 B for 2 s and 11,526,144 B for 20 s, the same from the 25 s fixture and the
+  1.28 GB recording.
+- A synthetic plane wave from az +60, el +10, written FRD FLU BLD BRU and declared that way, is recovered exactly.
+  Declared FLU FRD BLD BRU, the same file gives az −19, el −58.
+
+**Not checked.** A real RF64 file. AmbiX or FuMa files from the H3-VR. Windows. Reading a 20 s window cold off the
+external volume took 1.4 to 1.9 s once; the same read warm takes 11 ms. That is the disk, not the reader, but R2's
+15 s budget for the whole file should be measured cold.

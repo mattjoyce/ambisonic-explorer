@@ -11,6 +11,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
 - **Why:** the spec says the folder becomes the root of the project. Other Go projects live in `~/Projects`.
 - **Revisit at:** R8.3, when `README.md` becomes the user's README and the spec files move under `docs/`.
 - **Kept (6 December 2026, R0 close):** nothing in R0 argued against it.
+- **Kept (8 December 2026, R1 close):** nothing in R1 argued against it.
 
 ## R0.1 · Ashlar for configuration, an agreed dependency
 
@@ -38,6 +39,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
 - **Revisit if:** a GitHub remote is added: the skill would then derive `mattjoyce-ambisonic-explorer`. Keep the folder
   as it is and say so in `AGENTS.md`, or move the cards then.
 - **Kept (6 December 2026, R0 close):** still no remote.
+- **Kept (8 December 2026, R1 close):** the repo still has no remote.
 
 ## R0.2 · The fixture's points are pinned bit for bit
 
@@ -50,6 +52,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
   each difference on the card and regenerate, or switch to a tolerance with a stated reason. Also if amd64 and arm64
   ever disagree: that is the fused multiply-add question (Worldgen R0.5), and the fix is explicit `float64()` casts.
 - **Kept (6 December 2026, R0 close):** still exact on arm64 and amd64 after the review fixes.
+- **Kept (8 December 2026, R1 close):** still exact on arm64 and amd64 after `Analyse` began taking a `Layout`; the arithmetic did not change.
 
 ## R0.2 · FFT returns an error instead of panicking
 
@@ -58,6 +61,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
   input, so an error is right by Worldgen's rule as well.
 - **Revisit if:** a planned FFT (twiddles computed once per size) arrives for speed in R2; its constructor takes the error then.
 - **Kept (6 December 2026, R0 close).**
+- **Kept (8 December 2026, R1 close):** untouched in R1.
 
 ## R0.4 · Damaged metadata fails the open; truncated metadata does not
 
@@ -102,6 +106,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   goroutine to restart it.
 - **Noted:** Matt's Opus agent rule is that Opus does not audit work Opus built, and R0 was built on Opus. Matt asked
   for it by name; it is the less independent of the two reviews.
+- **Circled back (8 December 2026, R1 close):** the R1.1 and R1.3 items are done (marked above). The R2.1/R2.2 item (context, workers that return errors) is still deferred: nothing in R1 runs in parallel.
 
 ## R1.1 · Damaged metadata opens with its problems as data (Matt's choice B)
 
@@ -117,6 +122,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   note said "decide it, don't split it"; this decides it, with the line drawn at "can the samples be read".
 - **Supersedes:** R0.4 "Damaged metadata fails the open; truncated metadata does not" (both are now problems).
 - **Revisit if:** a caller ignores `Problems` and shows a result built on a field it reported missing.
+- **Kept (8 December 2026, R1 close):** Astra's review took the same side ("keep the R1.1 decision"), and found where it leaked: a second, damaged `bext` left the first one's fields looking sound. Fixed: a repeated metadata chunk is a problem and neither is used.
 
 ## R1 · The R1 close review is by Astra
 
@@ -124,6 +130,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   Hickey × Armstrong After pass at R1.4, because R1 is built on Opus and a cross-vendor reader is the more independent
   one. Fable if Astra fails to run.
 - **Revisit if:** Matt names a reviewer for a later rung.
+- **Kept, with a caveat (8 December 2026, R1 close):** Astra's sandbox could not run Go, so all six findings were by reading. All five it could be tested on reproduced here before fixing. A reviewer that can run the code would be better; Sol had the same limit at R0.
 
 ## R1.2 · Settings are one embedded `defaults.yaml`; checks are Go, not a JSON schema
 
@@ -134,6 +141,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Why:** one place to read the settings; a schema would repeat the keys and the Go checks would still be needed for
   rules across fields (a band's two ends).
 - **Revisit if:** the settings grow lists or maps, where a schema's structure checks would start to earn their keep.
+- **Kept (8 December 2026, R1 close):** Astra's null finding was a gap in the Go checks, not an argument for a schema; the fix checks each value's kind against its default.
 
 ## R1.2 · An unknown `AMBIX_` variable or key fails the command
 
@@ -143,12 +151,14 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   nothing is lost by stopping (the fix is theirs, and immediate). A recording's damaged metadata is different: the
   audio is still worth having.
 - **Revisit if:** Matt runs ambix in an environment he does not control where stray `AMBIX_` variables appear.
+- **Kept (8 December 2026, R1 close).**
 
 ## R1.2 · Defaults not measured on the recording
 
 - **Decided:** `analysis.median_window_s` 60, `audio.auto_gain_percentile` 99.9 and `audio.limit_dbfs` -1 are
   placeholders: SPEC.md asks for the settings but gives no numbers. `defaults.yaml` says "not measured" beside each.
 - **Revisit at:** R2.3 (windowed median) and R6 (audio), where each is used and can be measured.
+- **Deferred (8 December 2026, R1 close):** to R2.3 and R6, as written.
 
 ## R1.2 · The analysis band default stays 600 to 5600 Hz for now
 
@@ -156,6 +166,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   the golden points stand (pinned by `TestDefaultsAreTheSpecsNumbers`). SPEC.md 5.3's product change (analyse to
   12 kHz, mark above 6 kHz as low confidence) is R2.4's, with the golden regenerated there on purpose.
 - **Revisit at:** R2.4.
+- **Deferred (8 December 2026, R1 close):** to R2.4.
 
 ## R1.2 · The FFT size is given at 48 kHz and scaled
 
@@ -163,12 +174,14 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   `ambi.NearestPow2` the reference uses, so the window stays near 85 ms at 44.1 or 96 kHz. A size that is not a power
   of two is refused, not rounded.
 - **Why:** a bare `fft_size` would mean a different window length at each rate, and `0 = auto` hides the value.
+- **Kept (8 December 2026, R1 close).**
 
 ## R1.2 · `tracker.exclude_hz` is a string of ranges
 
 - **Decided:** `"1850-1910, 3700-3800"`, parsed and checked by the app, not a YAML list.
 - **Why:** one form works in the file, in `AMBIX_TRACKER_EXCLUDE_HZ` and in `--set`. Ashlar binds environment
   variables to scalars only.
+- **Kept (8 December 2026, R1 close):** NaN and Inf ends are now refused (Astra's review).
 
 ## R1.3 · A layout is stated by hand with `--layout`, for now
 
@@ -178,6 +191,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Why:** a layout belongs to the recording, not to configuration (AGENTS.md), so it is not an Ashlar key. There is no
   cache yet to keep it in.
 - **Revisit at:** R5, when `markers.json` exists: a stated layout is saved there with the recording's other settings.
+- **Deferred (8 December 2026, R1 close):** to R5 (`markers.json`).
 
 ## R1.3 · The two track lists must agree, and iXML is read by index
 
@@ -188,21 +202,25 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Why:** the R0 review found `bext` won silently, and text order could rotate every bearing. The bearing a wrong
   order gives looks plausible, so only the declaration can catch it.
 - **Revisit if:** a real recorder writes the two lists differently on purpose.
+- **Kept (8 December 2026, R1 close):** tightened after Astra's review: an unnamed track no longer hides a duplicate index.
 
 ## R1.3 · A data size past the end of the file is a problem, not silent
 
 - **Decided:** the clamp stays (GOTCHAS.md 8) and is now reported as a `data` problem with both numbers. The header
   fixture shows it ("the header says 1284238848 bytes of audio, the file holds 0").
 - **Why:** problems are data (R1.1); a truncated recording is worth knowing about.
+- **Kept (8 December 2026, R1 close).**
 
 ## R1.3 · AmbiX and FuMa are recognised by the recording mode, unverified
 
 - **Decided:** a `Rec Mode` containing "AmbiX" or "FuMa" (any case) declares that B-format; `Analyse` refuses it as
   card R8's. How the H3-VR actually writes these modes has not been seen (GOTCHAS.md, "Not verified").
 - **Revisit at:** R8, with a real file recorded in each mode.
+- **Deferred (8 December 2026, R1 close):** to R8.
 
 ## R1.3 · `ambix info` exits 1 when there is no usable layout, after printing everything
 
 - **Decided:** everything the file says is printed first; then the layout's error goes to stderr and the exit is 1.
   With `--layout`, or a declared layout, the exit is 0. A B-format file has a usable declared layout and exits 0.
 - **Why:** the card asks for a refusal; a script can see it, and a person still sees what the file is.
+- **Kept (8 December 2026, R1 close).**
