@@ -33,7 +33,7 @@ var fixturePoints = sync.OnceValues(func() ([]Point, error) {
 		return nil, err
 	}
 	defer func() { _ = r.Close() }()
-	return Analyse(r, DefaultParams(r.SampleRate))
+	return Analyse(r, DefaultParams(r.Info().SampleRate))
 })
 
 func mustFixturePoints(t *testing.T) []Point {
@@ -160,8 +160,9 @@ func TestFixtureFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = r.Close() }()
-	if r.SampleRate != 48000 || r.Channels != 4 || r.BitsPerSample != 24 || !r.IsAFormat() {
-		t.Fatalf("unexpected format %+v", r.Info)
+	i := r.Info()
+	if i.SampleRate != 48000 || i.Channels != 4 || i.BitsPerSample != 24 || !i.IsAFormat() || len(i.Problems) > 0 {
+		t.Fatalf("unexpected format %+v", i)
 	}
 }
 
@@ -175,13 +176,21 @@ func TestHeaderOfOriginal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = r.Close() }()
-	if !r.IsAFormat() || r.MicPosition != "Upright" || r.RecMode != "Ambisonics A" {
-		t.Errorf("got tracks %v, mode %q, mic %q", r.TrackNames, r.RecMode, r.MicPosition)
+	i := r.Info()
+	if !i.IsAFormat() || i.MicPosition != "Upright" || i.RecMode != "Ambisonics A" {
+		t.Errorf("got tracks %v, mode %q, mic %q", i.TrackNames, i.RecMode, i.MicPosition)
 	}
-	if r.DataOffset != 32768 {
-		t.Errorf("data offset %d, want 32768", r.DataOffset)
+	if i.DataOffset != 32768 {
+		t.Errorf("data offset %d, want 32768", i.DataOffset)
 	}
-	if r.Date != "2026-12-06" || r.Time != "07:07:35" || r.TimeReference != 1231440000 {
-		t.Errorf("bext clock %q %q %d", r.Date, r.Time, r.TimeReference)
+	if i.Date != "2026-12-06" || i.Time != "07:07:35" || i.TimeReference != 1231440000 {
+		t.Errorf("bext clock %q %q %d", i.Date, i.Time, i.TimeReference)
+	}
+	if len(i.Problems) > 0 {
+		t.Errorf("problems %v, want none", i.Problems)
+	}
+	// The 1.28 GB data size is clamped to the 32 KB actually there: nothing.
+	if i.Frames != 0 {
+		t.Errorf("frames %d, want 0: the header fixture holds no samples", i.Frames)
 	}
 }

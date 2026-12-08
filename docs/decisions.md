@@ -68,6 +68,9 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
 - **Revisit at:** R1.1/R1.3. The review noted the alternative: keep the audio and return a diagnostic beside it.
   That fits better once `ambix info` can show warnings; `bext` should get the same truncation rule then.
 
+- **Changed (8 December 2026, R1.1):** Matt chose B. Damaged and truncated metadata both open the audio and come
+  back as `Info.Problems`; see "R1.1 · Damaged metadata opens with its problems as data".
+
 ## R0.4 · Second review (Opus): what was fixed, and what waits for its card
 
 Opus re-reviewed R0 after the close at Matt's request (it could run Go; Sol could not). No must-fix. Fixed, with tests:
@@ -93,3 +96,25 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   goroutine to restart it.
 - **Noted:** Matt's Opus agent rule is that Opus does not audit work Opus built, and R0 was built on Opus. Matt asked
   for it by name; it is the less independent of the two reviews.
+
+## R1.1 · Damaged metadata opens with its problems as data (Matt's choice B)
+
+- **Decided (Matt, 8 December 2026):** `Open` refuses only what stops the audio being read: no RIFF/RF64 header, a
+  damaged `fmt `, `ds64` or chunk header, no `data`. Damaged or unreadable metadata (`bext`, `iXML`, a track list
+  that numbers its tracks oddly, an `iXML` cut short by the end of the file) leaves that field empty and is returned
+  as a `Problem` in `Info.Problems`. Whatever needs the missing fact refuses at the point of use: no layout, no
+  analysis; no recorder clock, no wall-clock time.
+- **Why:** both sides of the pair hold. Nothing is guessed and nothing vanishes (Armstrong: the refusal still
+  happens, at the step that needs the fact; Hickey: the problem is a value the caller can see and print). It is the
+  only rule under which R1.3's "state the layout by hand" can rescue a file with a damaged `iXML`.
+- **The split is by what the chunk carries, not a compromise:** audio chunks refuse, metadata chunks report. The R0.4
+  note said "decide it, don't split it"; this decides it, with the line drawn at "can the samples be read".
+- **Supersedes:** R0.4 "Damaged metadata fails the open; truncated metadata does not" (both are now problems).
+- **Revisit if:** a caller ignores `Problems` and shows a result built on a field it reported missing.
+
+## R1 · The R1 close review is by Astra
+
+- **Decided (Matt, 8 December 2026):** "Fable or Astra". Astra (OpenAI-lineage, read-only audit mode) runs the
+  Hickey × Armstrong After pass at R1.4, because R1 is built on Opus and a cross-vendor reader is the more independent
+  one. Fable if Astra fails to run.
+- **Revisit if:** Matt names a reviewer for a later rung.

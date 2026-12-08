@@ -82,22 +82,22 @@ func newGrid(nfr, nb int) grid {
 // frames before the direction is taken: a single frame is too noisy
 // (GOTCHAS.md 16).
 func Analyse(r *Reader, p Params) ([]Point, error) {
-	if r.Channels != 4 {
-		return nil, fmt.Errorf("the file has %d channels: direction finding needs the 4 capsule channels of an A-format recording", r.Channels)
+	if r.plan.channels != 4 {
+		return nil, fmt.Errorf("the file has %d channels: direction finding needs the 4 capsule channels of an A-format recording", r.plan.channels)
 	}
-	if err := p.check(r.SampleRate); err != nil {
+	if err := p.check(r.info.SampleRate); err != nil {
 		return nil, err
 	}
-	sr := float64(r.SampleRate)
+	sr := float64(r.info.SampleRate)
 	k0, k1 := int(p.FLo*float64(p.N)/sr), int(p.FHi*float64(p.N)/sr)
 	nb := k1 - k0
-	nfr := int((r.Frames - int64(p.N)) / int64(p.Hop))
+	nfr := int((r.plan.frames - int64(p.N)) / int64(p.Hop))
 	if nb < 1 {
 		return nil, fmt.Errorf("band %.0f to %.0f Hz is narrower than one FFT bin: widen it", p.FLo, p.FHi)
 	}
 	if nfr < 3 {
 		return nil, fmt.Errorf("the file is %d frames long; analysis needs at least %d (window plus 3 hops)",
-			r.Frames, int64(p.N)+3*int64(p.Hop))
+			r.plan.frames, int64(p.N)+3*int64(p.Hop))
 	}
 	g := newGrid(nfr, nb)
 	if err := g.fill(r, p, k0); err != nil {

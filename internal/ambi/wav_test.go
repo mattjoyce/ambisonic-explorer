@@ -2,9 +2,13 @@ package ambi
 
 import (
 	"encoding/binary"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -34,6 +38,37 @@ func (w *wavFile) fmtChunk(rate, channels int) *wavFile {
 	b = le.AppendUint16(b, uint16(channels*2))
 	b = le.AppendUint16(b, 16)
 	return w.chunk("fmt ", 16, b)
+}
+
+// fmtRaw appends a fmt chunk with the fields as given. Tag 0xFFFE gets an
+// EXTENSIBLE body when sub is non-zero, holding sub as the real tag.
+func (w *wavFile) fmtRaw(tag, channels, rate, blockAlign, bits int) *wavFile {
+	le := binary.LittleEndian
+	b := le.AppendUint16(nil, uint16(tag))
+	b = le.AppendUint16(b, uint16(channels))
+	b = le.AppendUint32(b, uint32(rate))
+	b = le.AppendUint32(b, uint32(rate*blockAlign))
+	b = le.AppendUint16(b, uint16(blockAlign))
+	b = le.AppendUint16(b, uint16(bits))
+	return w.chunk("fmt ", uint32(len(b)), b)
+}
+
+// fmtExtensible appends an EXTENSIBLE fmt chunk whose GUID carries sub, as
+// ffmpeg writes for 4-channel or 24-bit audio (GOTCHAS.md 3).
+func (w *wavFile) fmtExtensible(sub, channels, rate, width int) *wavFile {
+	le := binary.LittleEndian
+	b := le.AppendUint16(nil, 0xFFFE)
+	b = le.AppendUint16(b, uint16(channels))
+	b = le.AppendUint32(b, uint32(rate))
+	b = le.AppendUint32(b, uint32(rate*channels*width))
+	b = le.AppendUint16(b, uint16(channels*width))
+	b = le.AppendUint16(b, uint16(width*8))
+	b = le.AppendUint16(b, 22)              // cbSize
+	b = le.AppendUint16(b, uint16(width*8)) // valid bits
+	b = le.AppendUint32(b, 0)               // channel mask
+	b = le.AppendUint16(b, uint16(sub))     // SubFormat GUID, first two bytes
+	b = append(b, make([]byte, 14)...)      // rest of the GUID
+	return w.chunk("fmt ", uint32(len(b)), b)
 }
 
 // bext appends a bext chunk whose description is desc.
@@ -79,26 +114,52 @@ func TestIXMLIsRead(t *testing.T) {
 	t.Parallel()
 	x := "<NAME>FLU</NAME><NAME>FRD</NAME><NAME>BLD</NAME><NAME>BRU</NAME>"
 	r := mustOpen(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).chunk("iXML", uint32(len(x)), []byte(x)).write(t))
-	if !r.IsAFormat() {
-		t.Errorf("tracks %v, want FLU FRD BLD BRU from iXML", r.TrackNames)
+	if i := r.Info(); !i.IsAFormat() {
+		t.Errorf("tracks %v, want FLU FRD BLD BRU from iXML", i.TrackNames)
 	}
 }
 
-// A damaged iXML chunk is reported, not silently dropped (Sol's review,
-// R0.4): dropping it would turn "the file declares its layout" into "the
-// file declares nothing".
-func TestOversizedIXMLIsReported(t *testing.T) {
-	t.Parallel()
-	wantOpenError(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).chunk("iXML", 100<<20, []byte("<NAME>FLU</NAME>")).write(t), "iXML")
+// wantProblem opens path, which must open, and wants one problem in chunk
+// mentioning mention, with the audio still there.
+func wantProblem(t *testing.T, path, chunk, mention string) Info {
+	t.Helper()
+	i := mustOpen(t, path).Info()
+	if len(i.Problems) != 1 || i.Problems[0].Chunk != chunk || !strings.Contains(i.Problems[0].What, mention) {
+		t.Errorf("problems %v, want one in %s mentioning %q", i.Problems, chunk, mention)
+	}
+	if i.Frames == 0 {
+		t.Error("the audio was lost with the metadata")
+	}
+	return i
 }
 
-// An iXML chunk cut off by the end of the file is a truncated recording:
-// the audio is kept and the partial iXML dropped (GOTCHAS.md 8).
-func TestTruncatedIXMLKeepsTheAudio(t *testing.T) {
+// Damaged metadata opens the audio and reports the damage as data (Matt's
+// choice B, docs/decisions.md R1.1). It is never dropped silently: that
+// would turn "the file declares its layout" into "the file declares nothing".
+func TestOversizedIXMLIsAProblem(t *testing.T) {
 	t.Parallel()
-	r := mustOpen(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).chunk("iXML", 5000, []byte("<NAME>FLU</NAME>")).write(t))
-	if r.Frames != 1 || r.IXML != "" {
-		t.Errorf("frames %d, iXML %q", r.Frames, r.IXML)
+	wantProblem(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).chunk("iXML", 100<<20, []byte("<NAME>FLU</NAME>")).write(t),
+		"iXML", "too large")
+}
+
+// An iXML chunk cut off by the end of the file is a truncated recording
+// (GOTCHAS.md 8): the audio is kept, the partial iXML is not parsed, and
+// the cut is reported.
+func TestTruncatedIXMLIsAProblem(t *testing.T) {
+	t.Parallel()
+	i := wantProblem(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).chunk("iXML", 5000, []byte("<NAME>FLU</NAME>")).write(t),
+		"iXML", "cut short")
+	if i.IXML != "" || i.TrackNames != nil {
+		t.Errorf("iXML %q, tracks %v: a partial iXML must not declare a layout", i.IXML, i.TrackNames)
+	}
+}
+
+func TestShortBextIsAProblem(t *testing.T) {
+	t.Parallel()
+	i := wantProblem(t, newWAV("RIFF").chunk("bext", 100, make([]byte, 100)).fmtChunk(48000, 4).data(1, 4).write(t),
+		"bext", "shorter than the 602")
+	if i.Date != "" {
+		t.Errorf("date %q from a short bext", i.Date)
 	}
 }
 
@@ -107,18 +168,22 @@ func TestTruncatedIXMLKeepsTheAudio(t *testing.T) {
 // bearing 180 degrees about X.
 func TestTrackNumbersPlaceTheNames(t *testing.T) {
 	t.Parallel()
-	r := mustOpen(t, newWAV("RIFF").bext("zTRK2=FLU\nzTRK1=FRD\nzTRK3=BLD\nzTRK4=BRU\n").fmtChunk(48000, 4).data(1, 4).write(t))
-	if got := strings.Join(r.TrackNames, " "); got != "FRD FLU BLD BRU" {
+	i := mustOpen(t, newWAV("RIFF").bext("zTRK2=FLU\nzTRK1=FRD\nzTRK3=BLD\nzTRK4=BRU\n").fmtChunk(48000, 4).data(1, 4).write(t)).Info()
+	if got := strings.Join(i.TrackNames, " "); got != "FRD FLU BLD BRU" {
 		t.Errorf("tracks %q, want FRD FLU BLD BRU", got)
 	}
-	if r.IsAFormat() {
+	if i.IsAFormat() {
 		t.Error("FRD first is not the FLU FRD BLD BRU layout")
 	}
 }
 
-func TestDuplicateTrackNumbersAreRefused(t *testing.T) {
+func TestDuplicateTrackNumbersAreAProblem(t *testing.T) {
 	t.Parallel()
-	wantOpenError(t, newWAV("RIFF").bext("zTRK1=FLU\nzTRK1=FRD\nzTRK3=BLD\nzTRK4=BRU\n").fmtChunk(48000, 4).data(1, 4).write(t), "zTRK")
+	i := wantProblem(t, newWAV("RIFF").bext("zTRK1=FLU\nzTRK1=FRD\nzTRK3=BLD\nzTRK4=BRU\n").fmtChunk(48000, 4).data(1, 4).write(t),
+		"bext", "zTRK")
+	if i.TrackNames != nil {
+		t.Errorf("tracks %v from a list that numbers its tracks oddly", i.TrackNames)
+	}
 }
 
 func TestDamagedHeadersSayWhatIsWrong(t *testing.T) {
@@ -131,6 +196,13 @@ func TestDamagedHeadersSayWhatIsWrong(t *testing.T) {
 		{"sample rate 0", "format chunk is damaged", newWAV("RIFF").fmtChunk(0, 4).data(1, 4)},
 		{"no channels", "format chunk is damaged", newWAV("RIFF").fmtChunk(48000, 0).data(1, 4)},
 		{"short ds64", "ds64", newWAV("RF64").chunk("ds64", 8, make([]byte, 8)).fmtChunk(48000, 4).data(1, 4)},
+		{"no data chunk", "missing fmt or data", newWAV("RIFF").fmtChunk(48000, 4)},
+		{"not a WAV", "not a WAV file", &wavFile{b: []byte("RIFF\x00\x00\x00\x00AVI ")}},
+		{"block align not whole samples", "block align 7", newWAV("RIFF").fmtRaw(1, 4, 48000, 7, 16).data(1, 4)},
+		{"5-byte samples", "unsupported sample size 5", newWAV("RIFF").fmtRaw(1, 4, 48000, 20, 40).data(1, 4)},
+		{"8-byte float", "unsupported sample size 8", newWAV("RIFF").fmtRaw(3, 4, 48000, 32, 64).data(1, 4)},
+		{"short EXTENSIBLE", "EXTENSIBLE", newWAV("RIFF").fmtRaw(0xFFFE, 4, 48000, 8, 16).data(1, 4)},
+		{"mu-law", "format tag 7", newWAV("RIFF").fmtRaw(7, 4, 48000, 4, 8).data(1, 4)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -147,7 +219,106 @@ func TestRF64DataSizeComesFromDS64(t *testing.T) {
 	ds := make([]byte, 28)
 	binary.LittleEndian.PutUint64(ds[8:16], 3*8) // 3 frames of 4 x 16-bit
 	w := newWAV("RF64").chunk("ds64", 28, ds).fmtChunk(48000, 4).chunk("data", 0xFFFFFFFF, make([]byte, 5*8))
-	if r := mustOpen(t, w.write(t)); r.Frames != 3 {
-		t.Errorf("frames %d, want 3 from ds64", r.Frames)
+	if r := mustOpen(t, w.write(t)); r.Info().Frames != 3 {
+		t.Errorf("frames %d, want 3 from ds64", r.Info().Frames)
+	}
+}
+
+// Samples decode the same whatever the container: 24-bit plain PCM and
+// EXTENSIBLE, with the sign taken from the top byte (GOTCHAS.md 3 and 4),
+// and 32-bit float.
+func TestSamplesDecode(t *testing.T) {
+	t.Parallel()
+	// One frame of 4 channels: -1, just under +1, -0.5, 0.
+	s24 := []byte{0, 0, 0x80, 0xFF, 0xFF, 0x7F, 0, 0, 0xC0, 0, 0, 0}
+	f32 := binary.LittleEndian.AppendUint32(nil, math.Float32bits(-1))
+	for _, v := range []float32{0.5, -0.5, 0} {
+		f32 = binary.LittleEndian.AppendUint32(f32, math.Float32bits(v))
+	}
+	cases := []struct {
+		name string
+		file *wavFile
+		want []float32
+	}{
+		{"24-bit PCM", newWAV("RIFF").fmtRaw(1, 4, 48000, 12, 24).chunk("data", 12, s24),
+			[]float32{-1, 8388607.0 / 8388608, -0.5, 0}},
+		{"24-bit EXTENSIBLE", newWAV("RIFF").fmtExtensible(1, 4, 48000, 3).chunk("data", 12, s24),
+			[]float32{-1, 8388607.0 / 8388608, -0.5, 0}},
+		{"32-bit float EXTENSIBLE", newWAV("RIFF").fmtExtensible(3, 4, 48000, 4).chunk("data", 16, f32),
+			[]float32{-1, 0.5, -0.5, 0}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			got := make([]float32, 4)
+			if err := mustOpen(t, c.file.write(t)).ReadFrames(0, got); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, c.want) {
+				t.Errorf("got %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// An odd-sized chunk is followed by a pad byte (GOTCHAS.md 2); a reader that
+// misses it reads the next chunk's id one byte late and never finds data.
+func TestOddChunkIsWordAligned(t *testing.T) {
+	t.Parallel()
+	r := mustOpen(t, newWAV("RIFF").chunk("junk", 3, []byte{1, 2, 3}).fmtChunk(48000, 4).data(2, 4).write(t))
+	if i := r.Info(); i.Frames != 2 || i.DataOffset%2 != 0 {
+		t.Errorf("frames %d at %d, want 2 at an even offset", i.Frames, i.DataOffset)
+	}
+}
+
+// Info is a copy: changing it cannot change how the file is read (Opus's
+// review, deferred to R1.1). Before, r.Channels = 0 made the next read panic.
+func TestInfoIsACopy(t *testing.T) {
+	t.Parallel()
+	r := mustOpen(t, newWAV("RIFF").bext("zTRK1=FLU\nzTRK2=FRD\nzTRK3=BLD\nzTRK4=BRU\n").fmtChunk(48000, 4).data(2, 4).write(t))
+	i := r.Info()
+	i.Channels, i.Frames, i.BlockAlign = 0, 0, 0
+	i.TrackNames[0] = "BRU"
+	if err := r.ReadFrames(0, make([]float32, 8)); err != nil {
+		t.Fatal(err)
+	}
+	if again := r.Info(); again.Channels != 4 || again.Frames != 2 || !again.IsAFormat() {
+		t.Errorf("the reader changed with its copy: %+v", again)
+	}
+}
+
+// One Reader serves many goroutines: R2.2 reads chunks in parallel from one
+// file. The race detector in the gate is the check.
+func TestReadFramesFromManyGoroutines(t *testing.T) {
+	t.Parallel()
+	r, err := Open(fixtureWAV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	want := make([]float32, 4800*4)
+	if err := r.ReadFrames(48000, want); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for g := range errs {
+		wg.Go(func() {
+			got := make([]float32, len(want))
+			for range 20 {
+				if err := r.ReadFrames(48000, got); err != nil {
+					errs[g] = err
+					return
+				}
+				if !slices.Equal(got, want) {
+					errs[g] = errors.New("a concurrent read returned different samples")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		t.Error(err)
 	}
 }

@@ -8,11 +8,13 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
 
-// Info is what the file says about itself.
+// Info is what the file says about itself. It is a value: changing a copy
+// changes nothing about how the file is read.
 type Info struct {
 	SampleRate    int
 	Channels      int
@@ -34,16 +36,43 @@ type Info struct {
 	TrackNames  []string // from bext zTRKn= or iXML <NAME>; e.g. FLU FRD BLD BRU
 	RecMode     string   // "Ambisonics A", "FuMa", "AmbiX", ... as written by the recorder
 	MicPosition string   // "Upright", "Upside Down", "Endfire", ...
+
+	// Problems are faults in the file's metadata that did not stop its audio
+	// being read. The field a problem names is left empty; whatever needs it
+	// refuses at the point of use (docs/decisions.md, R1.1).
+	Problems []Problem
 }
 
-// Reader gives random access to sample frames as float32 in -1..1.
+// Problem is one fault in a file's metadata, as data.
+type Problem struct {
+	Chunk string // the chunk it was found in: "bext", "iXML"
+	What  string // what is wrong and what is missing because of it
+}
+
+func (p Problem) String() string { return p.Chunk + ": " + p.What }
+
+// Reader gives random access to sample frames as float32 in -1..1. After
+// Open it changes nothing, so one Reader may serve many goroutines.
 type Reader struct {
-	Info
-	f *os.File
+	info Info
+	plan readPlan
+	f    *os.File
 }
 
-// Open reads a WAV file's chunks and returns a Reader positioned on its
-// samples. The file is only read, never written.
+// readPlan is how samples are found and decoded, fixed when the file is
+// opened and checked then, not at each read.
+type readPlan struct {
+	offset     int64 // byte offset of frame 0
+	frames     int64
+	blockAlign int // bytes per frame
+	channels   int
+	width      int // bytes per sample
+	float      bool
+}
+
+// Open reads a WAV file's chunks and returns a Reader on its samples. The
+// file is only read, never written. Open fails only when the samples cannot
+// be found or decoded; faults in the metadata come back in Info().Problems.
 func Open(path string) (*Reader, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the user names the recording to open; it is only read
 	if err != nil {
@@ -54,6 +83,14 @@ func Open(path string) (*Reader, error) {
 		return nil, errors.Join(fmt.Errorf("%s: %w", path, err), f.Close())
 	}
 	return r, nil
+}
+
+// Info returns what the file says about itself, as a copy.
+func (r *Reader) Info() Info {
+	i := r.info
+	i.TrackNames = slices.Clone(i.TrackNames)
+	i.Problems = slices.Clone(i.Problems)
+	return i
 }
 
 // Close releases the file.
@@ -83,8 +120,7 @@ func (r *Reader) parse() error {
 		return err
 	}
 	cw := chunkWalk{fileSize: st.Size(), dataBytes: -1, ds64Data: -1}
-	pos := int64(12)
-	for pos+8 <= cw.fileSize {
+	for pos := int64(12); pos+8 <= cw.fileSize; {
 		var ch [8]byte
 		if _, err := r.f.ReadAt(ch[:], pos); err != nil {
 			// pos+8 is inside the file, so this is a read fault, not the end:
@@ -95,19 +131,35 @@ func (r *Reader) parse() error {
 		if err != nil {
 			return err
 		}
-		pos = next
-		if pos%2 == 1 { // chunks are word aligned
-			pos++
-		}
+		pos = next + next%2 // chunks are word aligned (GOTCHAS.md 2)
 	}
-	if r.Channels == 0 || cw.dataBytes < 0 {
+	if r.info.Channels == 0 || cw.dataBytes < 0 {
 		return errors.New("missing fmt or data chunk: the file is not a complete WAV")
 	}
-	if r.BlockAlign <= 0 {
-		return fmt.Errorf("fmt chunk gives block align %d: the file's format chunk is damaged", r.BlockAlign)
+	if err := r.makePlan(cw.dataBytes); err != nil {
+		return err
 	}
-	r.Frames = cw.dataBytes / int64(r.BlockAlign)
-	return r.readZoomHints()
+	r.readZoomHints()
+	return nil
+}
+
+// makePlan fixes how samples are read, and refuses a layout the decoder
+// cannot read now rather than failing on the first read.
+func (r *Reader) makePlan(dataBytes int64) error {
+	i := &r.info
+	if i.BlockAlign <= 0 || i.BlockAlign%i.Channels != 0 {
+		return fmt.Errorf("fmt chunk gives block align %d for %d channels: the file's format chunk is damaged",
+			i.BlockAlign, i.Channels)
+	}
+	w := i.BlockAlign / i.Channels
+	if (i.Float && w != 4) || w < 2 || w > 4 {
+		return fmt.Errorf("unsupported sample size %d bytes (float %v): only 16, 24 and 32-bit integer and "+
+			"32-bit float samples are read", w, i.Float)
+	}
+	i.Frames = dataBytes / int64(i.BlockAlign)
+	r.plan = readPlan{offset: i.DataOffset, frames: i.Frames, blockAlign: i.BlockAlign,
+		channels: i.Channels, width: w, float: i.Float}
+	return nil
 }
 
 // chunk handles one chunk whose body starts at body, and returns where the
@@ -116,32 +168,15 @@ func (r *Reader) chunk(cw *chunkWalk, id string, size, body int64) (int64, error
 	var err error
 	switch id {
 	case "ds64": // RF64: 64-bit sizes live here
-		b, rerr := r.readBody(size, body)
-		switch {
-		case rerr != nil:
-			err = fmt.Errorf("ds64 chunk: %w", rerr)
-		case len(b) < 24:
-			err = fmt.Errorf("ds64 chunk is %d bytes, need at least 24: the RF64 file is damaged", len(b))
-		default:
-			cw.ds64Data = int64(binary.LittleEndian.Uint64(b[8:16])) //nolint:gosec // G115: a size past the file is clamped in the data case
-		}
+		err = r.readDS64(cw, size, body)
 	case "fmt ":
 		err = r.readFmt(size, body)
 	case "bext":
-		err = r.readBext(size, body)
+		r.readBext(size, body)
 	case "iXML":
-		// A body cut short by the end of the file is a truncated recording
-		// (GOTCHAS.md 8): keep the audio, drop the partial iXML. Any other
-		// failure is a damaged file and is reported, not hidden.
-		b, rerr := r.readBody(size, body)
-		switch {
-		case rerr == nil:
-			r.IXML = cstr(b)
-		case !errors.Is(rerr, io.EOF):
-			err = fmt.Errorf("iXML chunk: %w", rerr)
-		}
+		r.readIXML(size, body)
 	case "data":
-		r.DataOffset = body
+		r.info.DataOffset = body
 		cw.dataBytes = size
 		if size == 0xFFFFFFFF && cw.ds64Data >= 0 {
 			cw.dataBytes = cw.ds64Data
@@ -157,6 +192,10 @@ func (r *Reader) chunk(cw *chunkWalk, id string, size, body int64) (int64, error
 	return body + size, err
 }
 
+func (r *Reader) problem(chunk, format string, a ...any) {
+	r.info.Problems = append(r.info.Problems, Problem{Chunk: chunk, What: fmt.Sprintf(format, a...)})
+}
+
 func (r *Reader) readBody(size, body int64) ([]byte, error) {
 	if size < 0 || size > 64<<20 {
 		return nil, fmt.Errorf("a %d-byte metadata chunk is too large to be real: the file is damaged", size)
@@ -166,53 +205,90 @@ func (r *Reader) readBody(size, body int64) ([]byte, error) {
 	return b, err
 }
 
+func (r *Reader) readDS64(cw *chunkWalk, size, body int64) error {
+	b, err := r.readBody(size, body)
+	switch {
+	case err != nil:
+		return fmt.Errorf("ds64 chunk: %w", err)
+	case len(b) < 24:
+		return fmt.Errorf("ds64 chunk is %d bytes, need at least 24: the RF64 file is damaged", len(b))
+	}
+	cw.ds64Data = int64(binary.LittleEndian.Uint64(b[8:16])) //nolint:gosec // G115: a size past the file is clamped in the data case
+	return nil
+}
+
 func (r *Reader) readFmt(size, body int64) error {
 	b, err := r.readBody(size, body)
 	if err != nil {
-		return err
+		return fmt.Errorf("fmt chunk: %w", err)
 	}
 	if len(b) < 16 {
 		return fmt.Errorf("fmt chunk is %d bytes, need at least 16: the file is damaged", len(b))
 	}
+	i := &r.info
 	tag := binary.LittleEndian.Uint16(b[0:2])
-	r.Channels = int(binary.LittleEndian.Uint16(b[2:4]))
-	r.SampleRate = int(binary.LittleEndian.Uint32(b[4:8]))
-	r.BlockAlign = int(binary.LittleEndian.Uint16(b[12:14]))
-	r.BitsPerSample = int(binary.LittleEndian.Uint16(b[14:16]))
+	i.Channels = int(binary.LittleEndian.Uint16(b[2:4]))
+	i.SampleRate = int(binary.LittleEndian.Uint32(b[4:8]))
+	i.BlockAlign = int(binary.LittleEndian.Uint16(b[12:14]))
+	i.BitsPerSample = int(binary.LittleEndian.Uint16(b[14:16]))
+	if i.SampleRate <= 0 || i.Channels <= 0 {
+		return fmt.Errorf("fmt chunk gives %d Hz and %d channels: the file's format chunk is damaged", i.SampleRate, i.Channels)
+	}
 	// 0xFFFE = WAVE_FORMAT_EXTENSIBLE: the real tag is the first two bytes of
 	// the SubFormat GUID at offset 24. ffmpeg writes this for any 4-channel or
 	// 24-bit file; the H3-VR itself writes plain tag 1 (GOTCHAS.md 3).
-	if r.SampleRate <= 0 || r.Channels <= 0 {
-		return fmt.Errorf("fmt chunk gives %d Hz and %d channels: the file's format chunk is damaged", r.SampleRate, r.Channels)
-	}
-	if tag == 0xFFFE && len(b) >= 26 {
+	if tag == 0xFFFE {
+		if len(b) < 26 {
+			return fmt.Errorf("fmt chunk is EXTENSIBLE but %d bytes, need at least 26 for its format GUID: "+
+				"the file is damaged", len(b))
+		}
 		tag = binary.LittleEndian.Uint16(b[24:26])
 	}
 	switch tag {
 	case 1:
 	case 3:
-		r.Float = true
+		i.Float = true
 	default:
 		return fmt.Errorf("unsupported WAV format tag %d: only PCM (1) and float (3) are read", tag)
 	}
 	return nil
 }
 
-func (r *Reader) readBext(size, body int64) error {
+// bextFixed is the length of bext's fixed fields; coding history follows.
+const bextFixed = 602
+
+func (r *Reader) readBext(size, body int64) {
 	b, err := r.readBody(size, body)
-	if err != nil {
-		return err
+	switch {
+	case err != nil:
+		r.problem("bext", "unreadable (%v): no track names, recording mode, mic position or recorder clock from it", err)
+		return
+	case len(b) < bextFixed:
+		r.problem("bext", "%d bytes, shorter than the %d the standard fixes: none of its fields were read", len(b), bextFixed)
+		return
 	}
-	if len(b) >= 602 {
-		r.Description = cstr(b[0:256])
-		r.Originator = cstr(b[256:288])
-		r.Date = cstr(b[320:330])
-		r.Time = cstr(b[330:338])
-		r.TimeReference = uint64(binary.LittleEndian.Uint32(b[338:342])) |
-			uint64(binary.LittleEndian.Uint32(b[342:346]))<<32
-		r.CodingHistory = cstr(b[602:])
+	i := &r.info
+	i.Description = cstr(b[0:256])
+	i.Originator = cstr(b[256:288])
+	i.Date = cstr(b[320:330])
+	i.Time = cstr(b[330:338])
+	i.TimeReference = uint64(binary.LittleEndian.Uint32(b[338:342])) |
+		uint64(binary.LittleEndian.Uint32(b[342:346]))<<32
+	i.CodingHistory = cstr(b[bextFixed:])
+}
+
+func (r *Reader) readIXML(size, body int64) {
+	b, err := r.readBody(size, body)
+	switch {
+	case errors.Is(err, io.EOF):
+		// A truncated recording (GOTCHAS.md 8): the audio is kept, the
+		// partial iXML is not parsed.
+		r.problem("iXML", "cut short by the end of the file (a truncated recording?): not read")
+	case err != nil:
+		r.problem("iXML", "unreadable (%v): no track names from it", err)
+	default:
+		r.info.IXML = cstr(b)
 	}
-	return nil
 }
 
 var (
@@ -222,24 +298,24 @@ var (
 	reMic  = regexp.MustCompile(`Mic Position=([^;]+);`)
 )
 
-func (r *Reader) readZoomHints() error {
-	names, err := trackNamesByIndex(reTrk.FindAllStringSubmatch(r.Description, -1))
+func (r *Reader) readZoomHints() {
+	i := &r.info
+	names, err := trackNamesByIndex(reTrk.FindAllStringSubmatch(i.Description, -1))
 	if err != nil {
-		return err
+		r.problem("bext", "%v", err)
 	}
-	r.TrackNames = names
-	if len(r.TrackNames) == 0 {
-		for _, m := range reName.FindAllStringSubmatch(r.IXML, -1) {
-			r.TrackNames = append(r.TrackNames, strings.TrimSpace(m[1]))
+	i.TrackNames = names
+	if len(i.TrackNames) == 0 {
+		for _, m := range reName.FindAllStringSubmatch(i.IXML, -1) {
+			i.TrackNames = append(i.TrackNames, strings.TrimSpace(m[1]))
 		}
 	}
-	if m := reMode.FindStringSubmatch(r.CodingHistory); m != nil {
-		r.RecMode = strings.TrimSpace(m[1])
+	if m := reMode.FindStringSubmatch(i.CodingHistory); m != nil {
+		i.RecMode = strings.TrimSpace(m[1])
 	}
-	if m := reMic.FindStringSubmatch(r.CodingHistory); m != nil {
-		r.MicPosition = strings.TrimSpace(m[1])
+	if m := reMic.FindStringSubmatch(i.CodingHistory); m != nil {
+		i.MicPosition = strings.TrimSpace(m[1])
 	}
-	return nil
 }
 
 // trackNamesByIndex places each zTRKn=NAME at channel n-1, so the names'
@@ -254,8 +330,8 @@ func trackNamesByIndex(ms [][]string) ([]string, error) {
 	for _, m := range ms {
 		n, err := strconv.Atoi(m[1])
 		if err != nil || n < 1 || n > len(ms) || names[n-1] != "" {
-			return nil, fmt.Errorf("bext track list numbers its tracks oddly (zTRK%s=%s among %d tracks): "+
-				"the layout cannot be trusted; state it by hand", m[1], m[2], len(ms))
+			return nil, fmt.Errorf("the track list numbers its tracks oddly (zTRK%s=%s among %d tracks): "+
+				"its layout is not used; state the layout by hand", m[1], m[2], len(ms))
 		}
 		names[n-1] = m[2]
 	}
@@ -265,56 +341,48 @@ func trackNamesByIndex(ms [][]string) ([]string, error) {
 // IsAFormat reports whether the file declares the raw capsule layout this
 // code knows how to convert: FLU, FRD, BLD, BRU.
 func (i Info) IsAFormat() bool {
-	want := []string{"FLU", "FRD", "BLD", "BRU"}
-	if i.Channels != 4 || len(i.TrackNames) != 4 {
-		return false
-	}
-	for k := range want {
-		if i.TrackNames[k] != want[k] {
-			return false
-		}
-	}
-	return true
+	return i.Channels == 4 && slices.Equal(i.TrackNames, []string{"FLU", "FRD", "BLD", "BRU"})
 }
 
 // ReadFrames fills dst (interleaved, len = n*Channels) with n frames starting
 // at frame index start. Frames past the end of the file are returned as zero.
+// It reads only the bytes of those frames, and is safe to call from many
+// goroutines at once.
 func (r *Reader) ReadFrames(start int64, dst []float32) error {
-	ch := r.Channels
-	n := len(dst) / ch
+	p := r.plan
+	n := len(dst) / p.channels
 	clear(dst)
-	if start >= r.Frames || start < 0 {
+	if start >= p.frames || start < 0 {
 		return nil
 	}
-	if start+int64(n) > r.Frames {
-		n = int(r.Frames - start)
+	if start+int64(n) > p.frames {
+		n = int(p.frames - start)
 	}
-	buf := make([]byte, n*r.BlockAlign)
-	if _, err := r.f.ReadAt(buf, r.DataOffset+start*int64(r.BlockAlign)); err != nil && !errors.Is(err, io.EOF) {
-		return err
+	buf := make([]byte, n*p.blockAlign)
+	if _, err := r.f.ReadAt(buf, p.offset+start*int64(p.blockAlign)); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("reading frames %d to %d: %w", start, start+int64(n), err)
 	}
-	return decodeSamples(dst[:n*ch], buf, r.BlockAlign/ch, r.Float)
+	decodeSamples(dst[:n*p.channels], buf, p.width, p.float)
+	return nil
 }
 
-// decodeSamples converts little-endian samples of bps bytes each to float32.
-func decodeSamples(dst []float32, buf []byte, bps int, float bool) error {
+// decodeSamples converts little-endian samples of width bytes each to
+// float32. makePlan has already refused any width it cannot decode.
+func decodeSamples(dst []float32, buf []byte, width int, float bool) {
 	for i := range dst {
-		b := buf[i*bps:]
+		b := buf[i*width:]
 		switch {
-		case float && bps == 4:
+		case float:
 			dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(b))
-		case bps == 2:
+		case width == 2:
 			dst[i] = float32(int16(binary.LittleEndian.Uint16(b))) / 32768 //nolint:gosec // G115: reinterpreting the 16 bits as signed is the point
-		case bps == 3: // 24-bit little endian, sign in the top byte (GOTCHAS.md 4)
+		case width == 3: // 24-bit little endian, sign in the top byte (GOTCHAS.md 4)
 			v := int32(b[0]) | int32(b[1])<<8 | int32(int8(b[2]))<<16 //nolint:gosec // G115: reinterpreting the top byte as signed is the point
 			dst[i] = float32(v) / 8388608
-		case bps == 4:
-			dst[i] = float32(int32(binary.LittleEndian.Uint32(b))) / 2147483648 //nolint:gosec // G115: reinterpreting the 32 bits as signed is the point
 		default:
-			return fmt.Errorf("unsupported sample size %d bytes: only 16, 24 and 32-bit samples are read", bps)
+			dst[i] = float32(int32(binary.LittleEndian.Uint32(b))) / 2147483648 //nolint:gosec // G115: reinterpreting the 32 bits as signed is the point
 		}
 	}
-	return nil
 }
 
 func cstr(b []byte) string {
