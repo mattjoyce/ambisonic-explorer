@@ -65,7 +65,8 @@ func (t Tracker) Excludes() ([]Range, error) {
 		lo, hi, ok := strings.Cut(part, "-")
 		l, err1 := strconv.ParseFloat(strings.TrimSpace(lo), 64)
 		h, err2 := strconv.ParseFloat(strings.TrimSpace(hi), 64)
-		if !ok || err1 != nil || err2 != nil || l < 0 || h <= l {
+		finite := !math.IsNaN(l) && !math.IsInf(l, 0) && !math.IsNaN(h) && !math.IsInf(h, 0)
+		if !ok || err1 != nil || err2 != nil || !finite || l < 0 || h <= l {
 			return nil, fmt.Errorf("tracker.exclude_hz has %q: write each range as lo-hi in Hz, "+
 				"such as \"1850-1910, 3700-3800\"", part)
 		}

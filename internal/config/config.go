@@ -124,7 +124,11 @@ func Load(ctx context.Context, opts Options) (Loaded, error) {
 		Defaults: defs, Policy: yamlconfig.DefaultCompositionPolicy(), Env: env, Explicit: explicit,
 	})
 	if err != nil {
-		return Loaded{}, fmt.Errorf("configuration: %w", err)
+		return Loaded{}, fmt.Errorf("configuration%s: %w. Run 'ambix config' to see every key and its value",
+			inFile(file), err)
+	}
+	if err := checkKinds(res, known, file); err != nil {
+		return Loaded{}, err
 	}
 	var c Config
 	if err := res.DecodeStrict(&c); err != nil {
@@ -253,4 +257,23 @@ func fileLayer(ctx context.Context, opts Options) ([]yamlconfig.Fragment, string
 		return nil, "", fmt.Errorf("config file %s: %w", abs, err)
 	}
 	return frags, abs, nil
+}
+
+// checkKinds refuses a setting whose value is not the kind its default is.
+// Decoding would turn null into 0 or false without a word (Astra's R1
+// review), and a value the user gave must not silently become another.
+func checkKinds(res yamlconfig.Resolved, known map[ashlar.Pointer]ashlar.Kind, file string) error {
+	var errs []error
+	for ptr, kind := range known {
+		v := res.Root().At(ptr)
+		if v.Kind() != kind {
+			errs = append(errs, fmt.Errorf("%s is %v (from %s): give it a %v, or remove it to use the default",
+				Key(ptr), v.Kind(), v.Provenance().Effective, kind))
+		}
+	}
+	if len(errs) > 0 {
+		slices.SortFunc(errs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
+		return fmt.Errorf("configuration%s: %w", inFile(file), errors.Join(errs...))
+	}
+	return nil
 }

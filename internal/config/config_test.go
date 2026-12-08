@@ -125,6 +125,13 @@ func TestMistakesSayWhereAndWhat(t *testing.T) {
 		{"median mode", Options{Sets: []string{"analysis.median=mean"}}, []string{`"file" or "window"`}},
 		{"exclude range", Options{Sets: []string{"tracker.exclude_hz=1900-1850"}}, []string{"lo-hi"}},
 		{"empty band", Options{Sets: []string{"analysis.f_lo_hz=6000"}}, []string{"f_lo_hz < f_hi_hz"}},
+		// Astra's R1 review: null decoded to 0 or false, NaN and Inf passed.
+		{"null number", Options{File: writeFile(t, "analysis:\n  snr_db: null\n")},
+			[]string{"analysis.snr_db is null", "config.yaml:2"}},
+		{"null bool", Options{File: writeFile(t, "server:\n  open_browser: null\n")}, []string{"server.open_browser is null"}},
+		{"section replaced by a number", Options{File: writeFile(t, "analysis: 3\n")}, []string{"config.yaml:1", "(/analysis)", "ambix config"}},
+		{"NaN range", Options{Sets: []string{"tracker.exclude_hz=NaN-1900"}}, []string{"lo-hi"}},
+		{"infinite range", Options{Environ: []string{"AMBIX_TRACKER_EXCLUDE_HZ=1850-+Inf"}}, []string{"lo-hi"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

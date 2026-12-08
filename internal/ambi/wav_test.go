@@ -240,6 +240,8 @@ func TestDamagedHeadersSayWhatIsWrong(t *testing.T) {
 		{"8-byte float", "unsupported sample size 8", newWAV("RIFF").fmtRaw(3, 4, 48000, 32, 64).data(1, 4)},
 		{"short EXTENSIBLE", "EXTENSIBLE", newWAV("RIFF").fmtRaw(0xFFFE, 4, 48000, 8, 16).data(1, 4)},
 		{"mu-law", "format tag 7", newWAV("RIFF").fmtRaw(7, 4, 48000, 4, 8).data(1, 4)},
+		// Astra's R1 review: decoded as 16-bit while info said 24.
+		{"depth contradicts block align", "contradicts itself", newWAV("RIFF").fmtRaw(1, 4, 48000, 8, 24).data(1, 4)},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -357,5 +359,40 @@ func TestReadFramesFromManyGoroutines(t *testing.T) {
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
 		t.Error(err)
+	}
+}
+
+// A second bext, damaged, must not leave the first one's layout looking
+// sound (Astra's R1 review): two declarations, so neither is used.
+func TestRepeatedBextIsAProblem(t *testing.T) {
+	t.Parallel()
+	w := newWAV("RIFF").zoomBext("FLU", "FRD", "BLD", "BRU").fmtChunk(48000, 4).data(1, 4)
+	w.b = append(binary.LittleEndian.AppendUint32(append(w.b, "bext"...), 602), make([]byte, 10)...)
+	i := mustOpen(t, w.write(t)).Info()
+	if _, err := i.Layout(); err == nil {
+		t.Error("a layout from a file with two bext chunks, one damaged")
+	}
+	if !slices.ContainsFunc(i.Problems, func(p Problem) bool { return strings.Contains(p.What, "2 bext chunks") }) {
+		t.Errorf("problems %v should say there are two bext chunks", i.Problems)
+	}
+}
+
+func TestRepeatedIXMLIsAProblem(t *testing.T) {
+	t.Parallel()
+	tracks := map[int]string{1: "FLU", 2: "FRD", 3: "BLD", 4: "BRU"}
+	i := mustOpen(t, newWAV("RIFF").fmtChunk(48000, 4).ixml(tracks).data(1, 4).ixml(tracks).write(t)).Info()
+	if i.IXMLTracks != nil || len(i.Problems) != 1 || !strings.Contains(i.Problems[0].What, "2 iXML chunks") {
+		t.Errorf("tracks %v, problems %v", i.IXMLTracks, i.Problems)
+	}
+}
+
+// An unnamed track cannot hide a duplicate index (Astra's R1 review: 1,1,3,4
+// with the first name empty gave the layout FLU "" BLD BRU).
+func TestIXMLUnnamedTrackIsAProblem(t *testing.T) {
+	t.Parallel()
+	i := wantProblem(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).ixml(map[int]string{1: "", 2: "FLU", 3: "BLD", 4: "BRU"}).write(t),
+		"iXML", "no name")
+	if i.IXMLTracks != nil {
+		t.Errorf("tracks %q", i.IXMLTracks)
 	}
 }

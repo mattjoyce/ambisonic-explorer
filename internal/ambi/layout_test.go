@@ -36,6 +36,8 @@ func TestDeclaredLayout(t *testing.T) {
 		{"unknown mode", with(func(i *Info) { i.RecMode = "Binaural" }), "", `"Binaural"`},
 		{"no mic position", with(func(i *Info) { i.MicPosition = "" }), "", "how the mic stood"},
 		{"tracks and channels differ", with(func(i *Info) { i.Channels = 2 }), "", "4 tracks for 2 channels"},
+		{"an unnamed track", with(func(i *Info) { i.BextTracks, i.IXMLTracks = []string{"FLU", "", "BLD", "BRU"}, nil }),
+			"", "tracks for 4 channels"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

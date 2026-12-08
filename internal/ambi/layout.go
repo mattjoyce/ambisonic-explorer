@@ -8,7 +8,7 @@ import (
 )
 
 // Layout says what each channel of a recording holds and how the mic stood.
-// It is data: a new microphone is a new entry in Layouts, not new code.
+// It is data: a new microphone is a new entry in knownLayouts, not new code.
 type Layout struct {
 	ID     string   // "h3vr-a-upright", for stating a layout by hand
 	Format string   // FormatA (capsules), FormatAmbiX or FormatFuMa (B-format)
@@ -24,10 +24,11 @@ const (
 	FormatFuMa  = "FuMa"
 )
 
-// Layouts are the layouts ambix knows, by the name used to state one by
+// knownLayouts are the layouts ambix knows, by the name used to state one by
 // hand. Only the H3-VR's A-format, mic upright, has a conversion that has
-// been checked (GOTCHAS.md, "Not verified").
-var Layouts = []Layout{
+// been checked (GOTCHAS.md, "Not verified"). Unexported, so no caller can
+// change it; LayoutByID hands out copies.
+var knownLayouts = []Layout{
 	{ID: "h3vr-a-upright", Format: FormatA, Tracks: []string{"FLU", "FRD", "BLD", "BRU"}, Mic: "Upright"},
 }
 
@@ -36,8 +37,8 @@ var capsules = [4]string{"FLU", "FRD", "BLD", "BRU"}
 
 // StateByHand is the sentence every "no usable layout" error ends with.
 func StateByHand() string {
-	ids := make([]string, len(Layouts))
-	for i, l := range Layouts {
+	ids := make([]string, len(knownLayouts))
+	for i, l := range knownLayouts {
 		ids[i] = l.ID
 	}
 	return "state the layout by hand with --layout " + strings.Join(ids, " or ")
@@ -45,7 +46,7 @@ func StateByHand() string {
 
 // LayoutByID returns a known layout, marked as stated by hand.
 func LayoutByID(id string) (Layout, error) {
-	for _, l := range Layouts {
+	for _, l := range knownLayouts {
 		if l.ID == id {
 			l.Tracks = slices.Clone(l.Tracks)
 			l.From = "stated by hand"
@@ -63,7 +64,7 @@ func (i Info) Layout() (Layout, error) {
 	if err != nil {
 		return Layout{}, err
 	}
-	if len(tracks) != i.Channels {
+	if len(tracks) != i.Channels || slices.Contains(tracks, "") {
 		return Layout{}, fmt.Errorf("the file names %d tracks for %d channels: %s", len(tracks), i.Channels, StateByHand())
 	}
 	l := Layout{Tracks: tracks, Mic: i.MicPosition, From: from}
@@ -84,7 +85,7 @@ func (i Info) Layout() (Layout, error) {
 	if l.Format == FormatA && l.Mic == "" {
 		return Layout{}, fmt.Errorf("the file is A-format but does not say how the mic stood: %s", StateByHand())
 	}
-	for _, k := range Layouts {
+	for _, k := range knownLayouts {
 		if k.Format == l.Format && k.Mic == l.Mic && sameSet(k.Tracks, l.Tracks) {
 			l.ID = k.ID
 		}

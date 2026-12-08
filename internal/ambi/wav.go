@@ -106,6 +106,8 @@ type chunkWalk struct {
 	fileSize  int64
 	dataBytes int64 // -1 until a data chunk is seen
 	ds64Data  int64 // RF64's 64-bit data size, -1 if there is no ds64 chunk
+	bexts     int   // bext chunks seen
+	ixmls     int   // iXML chunks seen
 }
 
 func (r *Reader) parse() error {
@@ -144,8 +146,24 @@ func (r *Reader) parse() error {
 	if err := r.makePlan(cw.dataBytes); err != nil {
 		return err
 	}
+	r.dropRepeats(cw)
 	r.readZoomHints()
 	return nil
+}
+
+// dropRepeats empties what a repeated bext or iXML chunk declared: with two,
+// which one is right cannot be told, and a later damaged one must not leave
+// the earlier one's fields looking sound (Astra's R1 review).
+func (r *Reader) dropRepeats(cw chunkWalk) {
+	i := &r.info
+	if cw.bexts > 1 {
+		r.problem("bext", "the file has %d bext chunks: which is right cannot be told, so none is used", cw.bexts)
+		i.Description, i.Originator, i.Date, i.Time, i.TimeReference, i.CodingHistory = "", "", "", "", 0, ""
+	}
+	if cw.ixmls > 1 {
+		r.problem("iXML", "the file has %d iXML chunks: which is right cannot be told, so none is used", cw.ixmls)
+		i.IXML, i.IXMLTracks = "", nil
+	}
 }
 
 // makePlan fixes how samples are read, and refuses a layout the decoder
@@ -160,6 +178,12 @@ func (r *Reader) makePlan(dataBytes int64) error {
 	if (i.Float && w != 4) || w < 2 || w > 4 {
 		return fmt.Errorf("unsupported sample size %d bytes (float %v): only 16, 24 and 32-bit integer and "+
 			"32-bit float samples are read", w, i.Float)
+	}
+	// The decoder follows block align; the declared depth must agree with it,
+	// or "24-bit" would be decoded as 16 (Astra's R1 review).
+	if (i.BitsPerSample+7)/8 != w {
+		return fmt.Errorf("fmt chunk says %d-bit samples but its block align gives %d bytes a sample: "+
+			"the format chunk contradicts itself", i.BitsPerSample, w)
 	}
 	i.Frames = dataBytes / int64(i.BlockAlign)
 	r.plan = readPlan{offset: i.DataOffset, frames: i.Frames, blockAlign: i.BlockAlign,
@@ -177,8 +201,10 @@ func (r *Reader) chunk(cw *chunkWalk, id string, size, body int64) (int64, error
 	case "fmt ":
 		err = r.readFmt(size, body)
 	case "bext":
+		cw.bexts++
 		r.readBext(size, body)
 	case "iXML":
+		cw.ixmls++
 		r.readIXML(size, body)
 	case "data":
 		r.info.DataOffset = body
@@ -320,13 +346,17 @@ func ixmlTracks(doc string) ([]string, error) {
 		return nil, nil
 	}
 	names := make([]string, len(x.Tracks))
+	taken := make([]bool, len(x.Tracks))
 	for _, t := range x.Tracks {
 		n, err := strconv.Atoi(strings.TrimSpace(t.Interleave))
-		if err != nil || n < 1 || n > len(names) || names[n-1] != "" {
+		if strings.TrimSpace(t.Name) == "" {
+			return nil, fmt.Errorf("track %q in the track list has no name: its names are not used", t.Interleave)
+		}
+		if err != nil || n < 1 || n > len(names) || taken[n-1] {
 			return nil, fmt.Errorf("the track list numbers its tracks oddly (INTERLEAVE_INDEX %q for %s among %d tracks): "+
 				"its names are not used", t.Interleave, strings.TrimSpace(t.Name), len(names))
 		}
-		names[n-1] = strings.TrimSpace(t.Name)
+		names[n-1], taken[n-1] = strings.TrimSpace(t.Name), true
 	}
 	return names, nil
 }
