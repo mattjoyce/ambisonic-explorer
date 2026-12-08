@@ -88,11 +88,15 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Deferred to R1.3:** when `bext` and `iXML` both name tracks and disagree, `bext` wins silently. The declared
   layout should keep both sources and refuse a conflict. Also: the capsule order is hard-coded in `fillFrame`; R1.3's
   layout value should be passed in.
+  **Done (8 December 2026, R1.3):** both lists are kept (`BextTracks`, `IXMLTracks`); `Info.Layout()` refuses a
+  conflict; `Analyse` takes the `Layout` and maps channels to capsules through it.
 - **Deferred to R1.1:** `Reader` embeds `Info` as exported, mutable fields that `ReadFrames` trusts as its read plan
   (`r.Channels = 0` then a read panics). Make `Info` a returned value and keep the read plan private before R2.2
   shares a `*Reader` across workers.
+  **Done (8 December 2026, R1.1):** `Info()` returns a copy; the read plan is private and fixed at `Open`.
 - **Deferred to R1.1, a choice to make there:** fail the open on damaged metadata (the rule now) or return the audio
   with a list of problems as data. The two reviews pull opposite ways; decide it, don't split it.
+  **Decided (8 December 2026, R1.1):** B, Matt's choice; see "R1.1 · Damaged metadata opens with its problems as data".
 - **Deferred to R2.1/R2.2:** `Analyse` takes no context and keeps nothing on a failed read. When chunks run in
   parallel, the collector is the supervisor: workers return errors and never panic, since Go has nothing above a
   goroutine to restart it.
@@ -165,3 +169,40 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Decided:** `"1850-1910, 3700-3800"`, parsed and checked by the app, not a YAML list.
 - **Why:** one form works in the file, in `AMBIX_TRACKER_EXCLUDE_HZ` and in `--set`. Ashlar binds environment
   variables to scalars only.
+
+## R1.3 · A layout is stated by hand with `--layout`, for now
+
+- **Decided:** a file with no usable declared layout is refused at the point of use with "state the layout by hand
+  with --layout h3vr-a-upright". The flag names an entry in `ambi.Layouts`; `ambix info` then shows both the stated
+  layout and what the file declares.
+- **Why:** a layout belongs to the recording, not to configuration (AGENTS.md), so it is not an Ashlar key. There is no
+  cache yet to keep it in.
+- **Revisit at:** R5, when `markers.json` exists: a stated layout is saved there with the recording's other settings.
+
+## R1.3 · The two track lists must agree, and iXML is read by index
+
+- **Decided:** `bext` and `iXML` are both read; if both name tracks and they differ, no layout is used (refused,
+  with `--layout` as the way out). iXML names go to their `INTERLEAVE_INDEX`, as `zTRKn` names go to n. A layout
+  that is a reordering of FLU FRD BLD BRU is analysed through the reordering (tested with a synthetic plane wave
+  from az +60, el +10: right when declared, az -19 el -58 when the same file declares the usual order).
+- **Why:** the R0 review found `bext` won silently, and text order could rotate every bearing. The bearing a wrong
+  order gives looks plausible, so only the declaration can catch it.
+- **Revisit if:** a real recorder writes the two lists differently on purpose.
+
+## R1.3 · A data size past the end of the file is a problem, not silent
+
+- **Decided:** the clamp stays (GOTCHAS.md 8) and is now reported as a `data` problem with both numbers. The header
+  fixture shows it ("the header says 1284238848 bytes of audio, the file holds 0").
+- **Why:** problems are data (R1.1); a truncated recording is worth knowing about.
+
+## R1.3 · AmbiX and FuMa are recognised by the recording mode, unverified
+
+- **Decided:** a `Rec Mode` containing "AmbiX" or "FuMa" (any case) declares that B-format; `Analyse` refuses it as
+  card R8's. How the H3-VR actually writes these modes has not been seen (GOTCHAS.md, "Not verified").
+- **Revisit at:** R8, with a real file recorded in each mode.
+
+## R1.3 · `ambix info` exits 1 when there is no usable layout, after printing everything
+
+- **Decided:** everything the file says is printed first; then the layout's error goes to stderr and the exit is 1.
+  With `--layout`, or a declared layout, the exit is 0. A B-format file has a usable declared layout and exits 0.
+- **Why:** the card asks for a refusal; a script can see it, and a person still sees what the file is.

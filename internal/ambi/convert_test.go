@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-// capsules returns what four ideal cardioids at the H3-VR directions record
+// capsuleSignals returns what four ideal cardioids at the H3-VR directions record
 // for a unit plane wave arriving FROM (az, el).
-func capsules(az, el, s float64) (flu, frd, bld, bru float32) {
+func capsuleSignals(az, el, s float64) (flu, frd, bld, bru float32) {
 	ux, uy, uz := Unit(az, el)
 	g := func(nx, ny, nz float64) float32 {
 		return float32(s * 0.5 * (1 + (ux*nx+uy*ny+uz*nz)/sqrt3))
@@ -25,7 +25,7 @@ func angDiff(a, b float64) float64 {
 func TestAToBDirection(t *testing.T) {
 	t.Parallel()
 	for _, c := range [][2]float64{{0, 0}, {90, 0}, {-90, 0}, {180, 0}, {45, 30}, {-120, -20}, {10, 80}} {
-		flu, frd, bld, bru := capsules(c[0], c[1], 1)
+		flu, frd, bld, bru := capsuleSignals(c[0], c[1], 1)
 		w, x, y, z := AToB(flu, frd, bld, bru)
 		// intensity for a real in-phase signal is just W*[X,Y,Z]
 		az, el := AzEl(float64(w*x), float64(w*y), float64(w*z))
@@ -43,7 +43,7 @@ func TestAToBDirection(t *testing.T) {
 
 func TestBeamRejectsTheBack(t *testing.T) {
 	t.Parallel()
-	flu, frd, bld, bru := capsules(180, 0, 1) // source directly behind
+	flu, frd, bld, bru := capsuleSignals(180, 0, 1) // source directly behind
 	w, x, y, z := AToB(flu, frd, bld, bru)
 	if got := Beam(w, x, y, z, 0, 0, 0.5); math.Abs(float64(got)) > 1e-6 {
 		t.Errorf("cardioid aimed front should null the back, got %v", got)

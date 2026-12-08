@@ -49,14 +49,22 @@ func newFlags(name, usage string, stderr io.Writer) *flag.FlagSet {
 	return fs
 }
 
-// parse parses args, and returns an exit code when the command should stop.
+// exitCode is the exit for a flag parse error: -h is not a failure, and
+// flag has already said what was wrong with anything else.
+func exitCode(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return exitOK
+	}
+	return exitBadUsage
+}
+
+// parse parses args for a command that takes no arguments, and returns an
+// exit code when the command should stop.
 func parse(fs *flag.FlagSet, args []string, stderr io.Writer) (int, bool) {
 	err := fs.Parse(args)
 	switch {
-	case errors.Is(err, flag.ErrHelp):
-		return exitOK, true
 	case err != nil:
-		return exitBadUsage, true // flag has already said what was wrong
+		return exitCode(err), true
 	case fs.NArg() > 0:
 		_, _ = fmt.Fprintf(stderr, "ambix %s: unexpected argument %q. Run 'ambix %s -h'.\n", fs.Name(), fs.Arg(0), fs.Name())
 		return exitBadUsage, true

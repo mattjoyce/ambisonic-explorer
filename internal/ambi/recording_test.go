@@ -63,7 +63,10 @@ func TestFullRecordingMatchesItsHeader(t *testing.T) {
 	if len(full.Problems) > 0 {
 		t.Errorf("problems %v", full.Problems)
 	}
-	full.Frames, head.Frames = 0, 0
+	if len(head.Problems) != 1 {
+		t.Errorf("header problems %v, want only the data size", head.Problems)
+	}
+	full.Frames, head.Frames, head.Problems = 0, 0, nil
 	if !reflect.DeepEqual(full, head) {
 		t.Errorf("the recording and its header disagree:\n%+v\n%+v", full, head)
 	}

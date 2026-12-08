@@ -82,9 +82,16 @@ func newGrid(nfr, nb int) grid {
 // vector points TOWARD the source. I and the energy E are averaged over three
 // frames before the direction is taken: a single frame is too noisy
 // (GOTCHAS.md 16).
-func Analyse(r *Reader, p Params) ([]Point, error) {
+//
+// The layout says which channel holds which capsule; one without a checked
+// conversion is refused, never guessed.
+func Analyse(r *Reader, l Layout, p Params) ([]Point, error) {
 	if r.plan.channels != 4 {
 		return nil, fmt.Errorf("the file has %d channels: direction finding needs the 4 capsule channels of an A-format recording", r.plan.channels)
+	}
+	caps, err := l.capsuleChannels()
+	if err != nil {
+		return nil, err
 	}
 	if err := p.check(r.info.SampleRate); err != nil {
 		return nil, err
@@ -101,7 +108,7 @@ func Analyse(r *Reader, p Params) ([]Point, error) {
 			r.plan.frames, int64(p.N)+3*int64(p.Hop))
 	}
 	g := newGrid(nfr, nb)
-	if err := g.fill(r, p, k0); err != nil {
+	if err := g.fill(r, caps, p, k0); err != nil {
 		return nil, err
 	}
 	s := grid{nfr: nfr, nb: nb,
@@ -115,7 +122,8 @@ func Analyse(r *Reader, p Params) ([]Point, error) {
 }
 
 // fill computes the unsmoothed intensity, energy and power of every bin.
-func (g *grid) fill(r *Reader, p Params, k0 int) error {
+// caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU.
+func (g *grid) fill(r *Reader, caps [4]int, p Params, k0 int) error {
 	win := Hann(p.N)
 	raw := make([]float32, p.N*4)
 	var c [4][]complex128
@@ -136,13 +144,14 @@ func (g *grid) fill(r *Reader, p Params, k0 int) error {
 				return err
 			}
 		}
-		g.fillFrame(f, k0, &c)
+		byCapsule := [4][]complex128{c[caps[0]], c[caps[1]], c[caps[2]], c[caps[3]]}
+		g.fillFrame(f, k0, &byCapsule)
 	}
 	return nil
 }
 
-// fillFrame converts one frame's capsule spectra to B-format per bin and
-// stores the intensity terms.
+// fillFrame converts one frame's capsule spectra (FLU, FRD, BLD, BRU) to
+// B-format per bin and stores the intensity terms.
 func (g *grid) fillFrame(f, k0 int, c *[4][]complex128) {
 	for b := range g.nb {
 		k := k0 + b

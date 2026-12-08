@@ -2,6 +2,7 @@ package ambi
 
 import (
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -33,7 +34,10 @@ type Info struct {
 
 	IXML string // raw iXML chunk, if present
 
-	TrackNames  []string // from bext zTRKn= or iXML <NAME>; e.g. FLU FRD BLD BRU
+	// Track names in channel order, from each place the file gives them.
+	// Layout() checks that they agree.
+	BextTracks  []string // bext description, zTRKn=NAME
+	IXMLTracks  []string // iXML TRACK_LIST, by INTERLEAVE_INDEX
 	RecMode     string   // "Ambisonics A", "FuMa", "AmbiX", ... as written by the recorder
 	MicPosition string   // "Upright", "Upside Down", "Endfire", ...
 
@@ -45,7 +49,7 @@ type Info struct {
 
 // Problem is one fault in a file's metadata, as data.
 type Problem struct {
-	Chunk string // the chunk it was found in: "bext", "iXML"
+	Chunk string // the chunk it was found in: "bext", "iXML", "data"
 	What  string // what is wrong and what is missing because of it
 }
 
@@ -88,7 +92,8 @@ func Open(path string) (*Reader, error) {
 // Info returns what the file says about itself, as a copy.
 func (r *Reader) Info() Info {
 	i := r.info
-	i.TrackNames = slices.Clone(i.TrackNames)
+	i.BextTracks = slices.Clone(i.BextTracks)
+	i.IXMLTracks = slices.Clone(i.IXMLTracks)
 	i.Problems = slices.Clone(i.Problems)
 	return i
 }
@@ -182,8 +187,10 @@ func (r *Reader) chunk(cw *chunkWalk, id string, size, body int64) (int64, error
 			cw.dataBytes = cw.ds64Data
 		}
 		// A recorder that lost power can leave size 0 or a size past the
-		// end of the file. Clamp to what is really there (GOTCHAS.md 8).
+		// end of the file. Read what is really there (GOTCHAS.md 8), and say so.
 		if cw.dataBytes <= 0 || body+cw.dataBytes > cw.fileSize {
+			r.problem("data", "the header says %d bytes of audio, the file holds %d: the recording was cut short "+
+				"or never finished; what is there is read", cw.dataBytes, cw.fileSize-body)
 			cw.dataBytes = cw.fileSize - body
 		}
 		// Keep walking: Zoom puts iXML before data, others after.
@@ -288,12 +295,44 @@ func (r *Reader) readIXML(size, body int64) {
 		r.problem("iXML", "unreadable (%v): no track names from it", err)
 	default:
 		r.info.IXML = cstr(b)
+		names, err := ixmlTracks(r.info.IXML)
+		if err != nil {
+			r.problem("iXML", "%v", err)
+		}
+		r.info.IXMLTracks = names
 	}
+}
+
+// ixmlTracks reads TRACK_LIST and places each NAME at its INTERLEAVE_INDEX,
+// the track's position in the file. The order the tracks are written in is
+// not used: it is not what decides the channel.
+func ixmlTracks(doc string) ([]string, error) {
+	var x struct {
+		Tracks []struct {
+			Interleave string `xml:"INTERLEAVE_INDEX"`
+			Name       string `xml:"NAME"`
+		} `xml:"TRACK_LIST>TRACK"`
+	}
+	if err := xml.Unmarshal([]byte(doc), &x); err != nil {
+		return nil, fmt.Errorf("not readable as XML (%w): no track names from it", err)
+	}
+	if len(x.Tracks) == 0 {
+		return nil, nil
+	}
+	names := make([]string, len(x.Tracks))
+	for _, t := range x.Tracks {
+		n, err := strconv.Atoi(strings.TrimSpace(t.Interleave))
+		if err != nil || n < 1 || n > len(names) || names[n-1] != "" {
+			return nil, fmt.Errorf("the track list numbers its tracks oddly (INTERLEAVE_INDEX %q for %s among %d tracks): "+
+				"its names are not used", t.Interleave, strings.TrimSpace(t.Name), len(names))
+		}
+		names[n-1] = strings.TrimSpace(t.Name)
+	}
+	return names, nil
 }
 
 var (
 	reTrk  = regexp.MustCompile(`zTRK(\d+)=([A-Za-z0-9]+)`)
-	reName = regexp.MustCompile(`<NAME>([^<]*)</NAME>`)
 	reMode = regexp.MustCompile(`Rec Mode=([^;]+);`)
 	reMic  = regexp.MustCompile(`Mic Position=([^;]+);`)
 )
@@ -304,12 +343,7 @@ func (r *Reader) readZoomHints() {
 	if err != nil {
 		r.problem("bext", "%v", err)
 	}
-	i.TrackNames = names
-	if len(i.TrackNames) == 0 {
-		for _, m := range reName.FindAllStringSubmatch(i.IXML, -1) {
-			i.TrackNames = append(i.TrackNames, strings.TrimSpace(m[1]))
-		}
-	}
+	i.BextTracks = names
 	if m := reMode.FindStringSubmatch(i.CodingHistory); m != nil {
 		i.RecMode = strings.TrimSpace(m[1])
 	}
@@ -336,12 +370,6 @@ func trackNamesByIndex(ms [][]string) ([]string, error) {
 		names[n-1] = m[2]
 	}
 	return names, nil
-}
-
-// IsAFormat reports whether the file declares the raw capsule layout this
-// code knows how to convert: FLU, FRD, BLD, BRU.
-func (i Info) IsAFormat() bool {
-	return i.Channels == 4 && slices.Equal(i.TrackNames, []string{"FLU", "FRD", "BLD", "BRU"})
 }
 
 // ReadFrames fills dst (interleaved, len = n*Channels) with n frames starting

@@ -3,6 +3,8 @@ package ambi
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -72,10 +74,36 @@ func (w *wavFile) fmtExtensible(sub, channels, rate, width int) *wavFile {
 }
 
 // bext appends a bext chunk whose description is desc.
-func (w *wavFile) bext(desc string) *wavFile {
-	b := make([]byte, 602)
+func (w *wavFile) bext(desc string) *wavFile { return w.bextHistory(desc, "") }
+
+// bextHistory appends a bext chunk with a description and coding history.
+func (w *wavFile) bextHistory(desc, history string) *wavFile {
+	b := make([]byte, 602, 602+len(history))
 	copy(b, desc)
+	b = append(b, history...)
 	return w.chunk("bext", uint32(len(b)), b)
+}
+
+// zoomBext is the H3-VR's declaration of tracks in the given order, in
+// A-format with the mic upright.
+func (w *wavFile) zoomBext(tracks ...string) *wavFile {
+	var d strings.Builder
+	for i, t := range tracks {
+		fmt.Fprintf(&d, "zTRK%d=%s\r\n", i+1, t)
+	}
+	return w.bextHistory(d.String(), "A=PCM,F=48000,W=16;Rec Mode=Ambisonics A;Mic Position=Upright;")
+}
+
+// ixml appends an iXML chunk whose TRACK_LIST names tracks, given as
+// interleave index to name.
+func (w *wavFile) ixml(tracks map[int]string) *wavFile {
+	var d strings.Builder
+	d.WriteString("<BWFXML><TRACK_LIST>")
+	for _, n := range slices.Sorted(maps.Keys(tracks)) {
+		fmt.Fprintf(&d, "<TRACK><INTERLEAVE_INDEX>%d</INTERLEAVE_INDEX><NAME>%s</NAME></TRACK>", n, tracks[n])
+	}
+	d.WriteString("</TRACK_LIST></BWFXML>")
+	return w.chunk("iXML", uint32(d.Len()), []byte(d.String()))
 }
 
 func (w *wavFile) data(frames, channels int) *wavFile {
@@ -110,12 +138,24 @@ func wantOpenError(t *testing.T, path, mention string) {
 	}
 }
 
-func TestIXMLIsRead(t *testing.T) {
+// iXML names go to their INTERLEAVE_INDEX, not the order they are written
+// in, as zTRK names go to their number.
+func TestIXMLTracksArePlacedByIndex(t *testing.T) {
 	t.Parallel()
-	x := "<NAME>FLU</NAME><NAME>FRD</NAME><NAME>BLD</NAME><NAME>BRU</NAME>"
-	r := mustOpen(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).chunk("iXML", uint32(len(x)), []byte(x)).write(t))
-	if i := r.Info(); !i.IsAFormat() {
-		t.Errorf("tracks %v, want FLU FRD BLD BRU from iXML", i.TrackNames)
+	w := newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).ixml(map[int]string{2: "FRD", 1: "FLU", 4: "BRU", 3: "BLD"})
+	if got := mustOpen(t, w.write(t)).Info().IXMLTracks; strings.Join(got, " ") != "FLU FRD BLD BRU" {
+		t.Errorf("iXML tracks %v", got)
+	}
+}
+
+func TestIXMLWithOddIndicesIsAProblem(t *testing.T) {
+	t.Parallel()
+	x := "<BWFXML><TRACK_LIST><TRACK><INTERLEAVE_INDEX>1</INTERLEAVE_INDEX><NAME>FLU</NAME></TRACK>" +
+		"<TRACK><INTERLEAVE_INDEX>1</INTERLEAVE_INDEX><NAME>FRD</NAME></TRACK></TRACK_LIST></BWFXML>"
+	i := wantProblem(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).chunk("iXML", uint32(len(x)), []byte(x)).write(t),
+		"iXML", "INTERLEAVE_INDEX")
+	if i.IXMLTracks != nil {
+		t.Errorf("tracks %v from a list that numbers its tracks oddly", i.IXMLTracks)
 	}
 }
 
@@ -149,8 +189,8 @@ func TestTruncatedIXMLIsAProblem(t *testing.T) {
 	t.Parallel()
 	i := wantProblem(t, newWAV("RIFF").fmtChunk(48000, 4).data(1, 4).chunk("iXML", 5000, []byte("<NAME>FLU</NAME>")).write(t),
 		"iXML", "cut short")
-	if i.IXML != "" || i.TrackNames != nil {
-		t.Errorf("iXML %q, tracks %v: a partial iXML must not declare a layout", i.IXML, i.TrackNames)
+	if i.IXML != "" || i.IXMLTracks != nil {
+		t.Errorf("iXML %q, tracks %v: a partial iXML must not declare a layout", i.IXML, i.IXMLTracks)
 	}
 }
 
@@ -169,11 +209,8 @@ func TestShortBextIsAProblem(t *testing.T) {
 func TestTrackNumbersPlaceTheNames(t *testing.T) {
 	t.Parallel()
 	i := mustOpen(t, newWAV("RIFF").bext("zTRK2=FLU\nzTRK1=FRD\nzTRK3=BLD\nzTRK4=BRU\n").fmtChunk(48000, 4).data(1, 4).write(t)).Info()
-	if got := strings.Join(i.TrackNames, " "); got != "FRD FLU BLD BRU" {
+	if got := strings.Join(i.BextTracks, " "); got != "FRD FLU BLD BRU" {
 		t.Errorf("tracks %q, want FRD FLU BLD BRU", got)
-	}
-	if i.IsAFormat() {
-		t.Error("FRD first is not the FLU FRD BLD BRU layout")
 	}
 }
 
@@ -181,8 +218,8 @@ func TestDuplicateTrackNumbersAreAProblem(t *testing.T) {
 	t.Parallel()
 	i := wantProblem(t, newWAV("RIFF").bext("zTRK1=FLU\nzTRK1=FRD\nzTRK3=BLD\nzTRK4=BRU\n").fmtChunk(48000, 4).data(1, 4).write(t),
 		"bext", "zTRK")
-	if i.TrackNames != nil {
-		t.Errorf("tracks %v from a list that numbers its tracks oddly", i.TrackNames)
+	if i.BextTracks != nil {
+		t.Errorf("tracks %v from a list that numbers its tracks oddly", i.BextTracks)
 	}
 }
 
@@ -275,10 +312,10 @@ func TestOddChunkIsWordAligned(t *testing.T) {
 // review, deferred to R1.1). Before, r.Channels = 0 made the next read panic.
 func TestInfoIsACopy(t *testing.T) {
 	t.Parallel()
-	r := mustOpen(t, newWAV("RIFF").bext("zTRK1=FLU\nzTRK2=FRD\nzTRK3=BLD\nzTRK4=BRU\n").fmtChunk(48000, 4).data(2, 4).write(t))
+	r := mustOpen(t, newWAV("RIFF").zoomBext("FLU", "FRD", "BLD", "BRU").fmtChunk(48000, 4).data(2, 4).write(t))
 	i := r.Info()
 	i.Channels, i.Frames, i.BlockAlign = 0, 0, 0
-	i.TrackNames[0] = "BRU"
+	i.BextTracks[0] = "BRU"
 	if err := r.ReadFrames(0, make([]float32, 8)); err != nil {
 		t.Fatal(err)
 	}

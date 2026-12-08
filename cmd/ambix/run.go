@@ -24,7 +24,7 @@ type command struct {
 }
 
 var commands = []command{
-	{"info", "print what the file says about itself", "R1.3", nil},
+	{"info", "print what the file says about itself", "R1.3", infoCmd},
 	{"analyse", "find directions in the whole file and write the cache", "R2.5", nil},
 	{"track", "follow one harmonic source and print its bearing", "R3.2", nil},
 	{"beam", "render a virtual microphone to a WAV", "R3.4", nil},

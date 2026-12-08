@@ -33,7 +33,12 @@ var fixturePoints = sync.OnceValues(func() ([]Point, error) {
 		return nil, err
 	}
 	defer func() { _ = r.Close() }()
-	return Analyse(r, DefaultParams(r.Info().SampleRate))
+	i := r.Info()
+	l, err := i.Layout()
+	if err != nil {
+		return nil, err
+	}
+	return Analyse(r, l, DefaultParams(i.SampleRate))
 })
 
 func mustFixturePoints(t *testing.T) []Point {
@@ -177,8 +182,10 @@ func TestHeaderOfOriginal(t *testing.T) {
 	}
 	defer func() { _ = r.Close() }()
 	i := r.Info()
-	if !i.IsAFormat() || i.MicPosition != "Upright" || i.RecMode != "Ambisonics A" {
-		t.Errorf("got tracks %v, mode %q, mic %q", i.TrackNames, i.RecMode, i.MicPosition)
+	l, err := i.Layout()
+	if err != nil || l.ID != "h3vr-a-upright" || l.From != "bext and iXML" || !i.IsAFormat() ||
+		i.MicPosition != "Upright" || i.RecMode != "Ambisonics A" {
+		t.Errorf("layout %+v (%v), mode %q, mic %q", l, err, i.RecMode, i.MicPosition)
 	}
 	if i.DataOffset != 32768 {
 		t.Errorf("data offset %d, want 32768", i.DataOffset)
@@ -186,10 +193,10 @@ func TestHeaderOfOriginal(t *testing.T) {
 	if i.Date != "2026-12-06" || i.Time != "07:07:35" || i.TimeReference != 1231440000 {
 		t.Errorf("bext clock %q %q %d", i.Date, i.Time, i.TimeReference)
 	}
-	if len(i.Problems) > 0 {
-		t.Errorf("problems %v, want none", i.Problems)
+	// The 1.28 GB data size is read as the nothing actually there, and said.
+	if len(i.Problems) != 1 || i.Problems[0].Chunk != "data" || !strings.Contains(i.Problems[0].What, "1284238848") {
+		t.Errorf("problems %v, want the one about the data size", i.Problems)
 	}
-	// The 1.28 GB data size is clamped to the 32 KB actually there: nothing.
 	if i.Frames != 0 {
 		t.Errorf("frames %d, want 0: the header fixture holds no samples", i.Frames)
 	}
