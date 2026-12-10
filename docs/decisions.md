@@ -224,3 +224,54 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   With `--layout`, or a declared layout, the exit is 0. A B-format file has a usable declared layout and exits 0.
 - **Why:** the card asks for a refusal; a script can see it, and a person still sees what the file is.
 - **Kept (8 December 2026, R1 close).**
+
+## R2 · Start R2 as the cards stand
+
+- **Asked (10 December 2026, after the R1 close):** A, start R2 with cards R2.1 to R2.6 as written; or B, change the
+  scope first. Recommended A: nothing R1 found argues for a different rung.
+- **Decided (Matt, 10 December 2026):** "take recommendation": A.
+- **Revisit if:** R2.1's streaming shows the rung's order is wrong (for example, `points.bin` needed before parallel
+  chunks).
+
+## R2 · The R2 close review is by Fable
+
+- **Asked (10 December 2026):** who runs the Hickey × Armstrong After pass at R2.6. The options were:
+  - Fable: in-process, can run Go and the gate, Anthropic-lineage, the costliest.
+  - Astra: cross-vendor, but at R1 its sandbox could not run Go.
+  - Sol: cross-vendor, the R0 reviewer, likely the same sandbox limit.
+  - Opus: ruled out, since R2 is built on Opus and Opus does not audit work Opus built.
+- **Recommended:** Fable. R2's risks are concurrency and byte-identical output for any worker count, and those bugs
+  show up when the code runs, not when it is read. Both earlier reviews could only read.
+- **Decided (Matt, 10 December 2026):** "take recommendation": Fable. This changes the R1 choice (Astra) for this
+  rung only; the R1 entry stands as history.
+- **Revisit if:** Fable cannot run the gate in its session, or Matt wants a cross-vendor eye again (Astra is the
+  fallback).
+
+## R2.1 · Each bin's median level comes from a histogram, not a sorted column
+
+- **The problem (found 10 December 2026, reading R2.1 against SPEC.md 5.3):** the reference takes the exact median
+  of every frame's power per bin, which needs every frame of the file in memory. SPEC.md says not to hold the whole
+  file and suggests sampling every 5th frame. The R2.1 card says peak memory must not grow with file length. An
+  exact median, even of every 5th frame, still grows with the file, so the spec's suggestion and the card's
+  criterion conflict.
+- **Options put to Matt.** Sizes for the 37-minute recording were worked out by hand, not measured:
+  - A: exact median of every 5th frame, as the spec words it. About 7.6 MB at 600 to 5600 Hz and 17 MB at 12 kHz,
+    growing about 0.5 MB a minute. Points move against the golden set.
+  - B: a histogram per bin over every frame, in 0.05 dB steps. About 8 MB, whatever the file length. Each median is
+    within 0.05 dB of exact, so only points at the SNR threshold can change.
+  - C: an exact median of every frame, as now. About 38 MB, or 87 MB at 12 kHz, growing with the file. It keeps the
+    golden set bit-exact.
+- **Recommended:** B, the only option whose memory is fixed. It should come with a test that runs the exact path beside
+  it and counts every point that differs, so the change is measured.
+- **Decided (Matt, 10 December 2026):** "take recommendation": B.
+- **What this changes:** R2.1's criterion "equals the reference's 1,790 points, or every difference is explained" is
+  met by the explanation branch. The differences are counted and listed on the card, and the golden set is not
+  silently regenerated.
+- **Revisit if:** the counted differences are more than a handful of threshold cases, or a 0.05 dB step proves too
+  coarse or too costly when measured.
+
+## R2.5 · The full recording is also timed from a cold cache
+
+- **Decided (10 December 2026, no input needed):** R2.5 times the full recording cold as well as warm. At R1, a 20 s
+  read off the external volume took 1.4 to 1.9 s cold and 11 ms warm. The 15 s budget is still checked on Matt's PC
+  in R8.2.

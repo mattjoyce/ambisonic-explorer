@@ -111,3 +111,16 @@ sided with B.
 **Not checked.** A real RF64 file. AmbiX or FuMa files from the H3-VR. Windows. Reading a 20 s window cold off the
 external volume took 1.4 to 1.9 s once; the same read warm takes 11 ms. That is the disk, not the reader, but R2's
 15 s budget for the whole file should be measured cold.
+
+## 10 December 2026: R2 opened
+
+**Decided by Matt before starting**, all three as recommended ("take recommendation"). The options and reasons are in
+`docs/decisions.md`:
+- Start R2 with the cards as written.
+- Fable reviews the R2 close, because it can run the code. At R0 and R1 the reviewers could only read.
+- R2.1 takes each bin's median from a fixed-size histogram (0.05 dB steps) instead of a sorted column, so memory
+  stays the same for any file length. The cost is a few points at the SNR threshold that can differ from the
+  reference. They will be counted against an exact run and recorded on R2.1.
+
+**Found while reading the card:** SPEC.md's "sample every 5th frame" does not deliver R2.1's own memory criterion.
+That is why the median question went to Matt.
