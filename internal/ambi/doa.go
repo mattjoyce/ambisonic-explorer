@@ -1,6 +1,7 @@
 package ambi
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sort"
@@ -61,31 +62,24 @@ type Point struct {
 	Direct  float32
 }
 
-// grid holds one value per (frame, bin) of the analysed band, frame-major.
-type grid struct {
-	nfr, nb            int
-	ix, iy, iz, en, pw []float32
+// chunkSeconds is about how much audio pass 2 holds at once (SPEC.md 5.3).
+const chunkSeconds = 60
+
+// analysis is one run of the two passes: what both need, fixed before either
+// starts.
+type analysis struct {
+	r     *Reader
+	p     Params
+	caps  [4]int // caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU
+	sr    float64
+	k0    int // the band's first FFT bin
+	nb    int // bins in the band
+	nfr   int // frames in the file
+	chunk int // frames per pass-2 chunk
 }
 
-func newGrid(nfr, nb int) grid {
-	return grid{nfr: nfr, nb: nb,
-		ix: make([]float32, nfr*nb), iy: make([]float32, nfr*nb), iz: make([]float32, nfr*nb),
-		en: make([]float32, nfr*nb), pw: make([]float32, nfr*nb)}
-}
-
-// Analyse runs the whole file. It keeps five float32 per bin per frame in
-// memory (about 190 MB for 37 minutes): card R2.1 replaces this with two
-// streaming passes.
-//
-// Method: STFT of the four capsules, A to B per bin, then the active
-// intensity vector I = Re(conj(W) * [X, Y, Z]). With this code's scaling the
-// vector points TOWARD the source. I and the energy E are averaged over three
-// frames before the direction is taken: a single frame is too noisy
-// (GOTCHAS.md 16).
-//
-// The layout says which channel holds which capsule; one without a checked
-// conversion is refused, never guessed.
-func Analyse(r *Reader, l Layout, p Params) ([]Point, error) {
+// newAnalysis checks that the file, layout and settings can be analysed.
+func newAnalysis(r *Reader, l Layout, p Params) (*analysis, error) {
 	if r.plan.channels != 4 {
 		return nil, fmt.Errorf("the file has %d channels: direction finding needs the 4 capsule channels of an A-format recording", r.plan.channels)
 	}
@@ -97,109 +91,271 @@ func Analyse(r *Reader, l Layout, p Params) ([]Point, error) {
 		return nil, err
 	}
 	sr := float64(r.info.SampleRate)
-	k0, k1 := int(p.FLo*float64(p.N)/sr), int(p.FHi*float64(p.N)/sr)
-	nb := k1 - k0
-	nfr := int((r.plan.frames - int64(p.N)) / int64(p.Hop))
-	if nb < 1 {
+	a := &analysis{r: r, p: p, caps: caps, sr: sr,
+		k0: int(p.FLo * float64(p.N) / sr), nfr: int((r.plan.frames - int64(p.N)) / int64(p.Hop)),
+		chunk: max(1, int(chunkSeconds*sr)/p.Hop)}
+	a.nb = int(p.FHi*float64(p.N)/sr) - a.k0
+	if a.nb < 1 {
 		return nil, fmt.Errorf("band %.0f to %.0f Hz is narrower than one FFT bin: widen it", p.FLo, p.FHi)
 	}
-	if nfr < 3 {
+	if a.nfr < 3 {
 		return nil, fmt.Errorf("the file is %d frames long; analysis needs at least %d (window plus 3 hops)",
 			r.plan.frames, int64(p.N)+3*int64(p.Hop))
 	}
-	g := newGrid(nfr, nb)
-	if err := g.fill(r, caps, p, k0); err != nil {
-		return nil, err
-	}
-	s := grid{nfr: nfr, nb: nb,
-		ix: g.smooth(g.ix), iy: g.smooth(g.iy), iz: g.smooth(g.iz), en: g.smooth(g.en), pw: g.smooth(g.pw)}
-	med := g.binMedians()
+	return a, nil
+}
+
+// Analyse runs both passes and returns every point, in time order. The
+// points are the whole file's; the working memory is not (see Stream).
+func Analyse(ctx context.Context, r *Reader, l Layout, p Params) ([]Point, error) {
 	var pts []Point
-	for f := range nfr {
-		pts = s.framePoints(pts, f, med, p, sr, k0)
+	err := Stream(ctx, r, l, p, func(c []Point) error {
+		pts = append(pts, c...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return pts, nil
 }
 
-// fill computes the unsmoothed intensity, energy and power of every bin.
-// caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU.
-func (g *grid) fill(r *Reader, caps [4]int, p Params, k0 int) error {
-	win := Hann(p.N)
-	raw := make([]float32, p.N*4)
-	var c [4][]complex128
-	for i := range c {
-		c[i] = make([]complex128, p.N)
+// Stream runs the analysis in two passes (SPEC.md 5.3) and hands each chunk's
+// points to emit, in time order, as soon as the chunk is done. An error from
+// emit, a cancelled ctx or a failed read stops the run and is returned.
+//
+// Pass 1 reads every frame and counts each bin's power in a histogram of
+// 0.05 dB steps, which gives each bin's median level over the file (the
+// "background", GOTCHAS.md 18) to within 0.025 dB in fixed memory
+// (docs/decisions.md, "R2.1 · Each bin's median level comes from a
+// histogram"). Pass 2 works through the file about 60 s at a time.
+//
+// Method: STFT of the four capsules, A to B per bin, then the active
+// intensity vector I = Re(conj(W) * [X, Y, Z]). With this code's scaling the
+// vector points TOWARD the source. I and the energy E are averaged over three
+// frames before the direction is taken: a single frame is too noisy
+// (GOTCHAS.md 16).
+//
+// The layout says which channel holds which capsule; one without a checked
+// conversion is refused, never guessed.
+func Stream(ctx context.Context, r *Reader, l Layout, p Params, emit func([]Point) error) error {
+	a, err := newAnalysis(r, l, p)
+	if err != nil {
+		return err
 	}
-	for f := range g.nfr {
-		if err := r.ReadFrames(int64(f)*int64(p.Hop), raw); err != nil {
+	return a.run(ctx, newHistogram(a.nb), emit)
+}
+
+// medianer collects each bin's power over pass 1 and gives each bin's median.
+type medianer interface {
+	add(b int, pw float32)
+	medians() []float32
+}
+
+func (a *analysis) run(ctx context.Context, m medianer, emit func([]Point) error) error {
+	med, err := a.medians(ctx, m)
+	if err != nil {
+		return err
+	}
+	return a.points(ctx, med, emit)
+}
+
+// medians is pass 1: every frame's unsmoothed power, per bin, into m.
+func (a *analysis) medians(ctx context.Context, m medianer) ([]float32, error) {
+	s := a.newSpectra()
+	for f := range a.nfr {
+		if f%a.chunk == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		c, err := s.frame(f)
+		if err != nil {
+			return nil, err
+		}
+		for b := range a.nb {
+			_, _, _, pw, _ := bformat(&c, a.k0+b)
+			m.add(b, pw)
+		}
+	}
+	return m.medians(), nil
+}
+
+// points is pass 2. Each chunk is read with one frame either side, so the
+// 3-frame smoothing at a join sees the same neighbours as a whole-file run:
+// no frame is dropped or counted twice.
+func (a *analysis) points(ctx context.Context, med []float32, emit func([]Point) error) error {
+	s := a.newSpectra()
+	raw, sm := newGrid(a.chunk+2, a.nb), newGrid(a.chunk, a.nb)
+	for c0 := 0; c0 < a.nfr; c0 += a.chunk {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for n := range p.N {
-			for ch := range 4 {
-				c[ch][n] = complex(float64(raw[n*4+ch])*win[n], 0)
-			}
+		c1 := min(c0+a.chunk, a.nfr)
+		if err := raw.fill(s, max(c0-1, 0), min(c1+1, a.nfr), a.k0); err != nil {
+			return err
 		}
-		for ch := range 4 {
-			if err := FFT(c[ch]); err != nil {
-				return err
-			}
+		a.smooth(&raw, &sm, c0, c1)
+		var pts []Point
+		for f := c0; f < c1; f++ {
+			pts = sm.framePoints(pts, f-c0, f, med, a.p, a.sr, a.k0)
 		}
-		byCapsule := [4][]complex128{c[caps[0]], c[caps[1]], c[caps[2]], c[caps[3]]}
-		g.fillFrame(f, k0, &byCapsule)
+		if err := emit(pts); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// fillFrame converts one frame's capsule spectra (FLU, FRD, BLD, BRU) to
-// B-format per bin and stores the intensity terms.
-func (g *grid) fillFrame(f, k0 int, c *[4][]complex128) {
-	for b := range g.nb {
-		k := k0 + b
-		flu, frd, bld, bru := c[0][k], c[1][k], c[2][k], c[3][k]
-		w := flu + frd + bld + bru
-		x := (flu + frd - bld - bru) * sqrt3
-		y := (flu - frd + bld - bru) * sqrt3
-		z := (flu - frd - bld + bru) * sqrt3
-		cw := complex(real(w), -imag(w))
-		o := f*g.nb + b
-		g.ix[o] = float32(real(cw * x))
-		g.iy[o] = float32(real(cw * y))
-		g.iz[o] = float32(real(cw * z))
-		g.pw[o] = float32(real(cw * w))
-		g.en[o] = float32(0.5 * (real(cw*w) + sq(x) + sq(y) + sq(z)))
-	}
+// spectra reads frames and transforms them. It reuses its buffers, so each
+// goroutine needs its own.
+type spectra struct {
+	a   *analysis
+	win []float64
+	raw []float32
+	c   [4][]complex128
 }
 
-// smooth is a 3-frame running mean along time.
-func (g *grid) smooth(v []float32) []float32 {
-	out := make([]float32, len(v))
-	for f := range g.nfr {
+func (a *analysis) newSpectra() *spectra {
+	s := &spectra{a: a, win: Hann(a.p.N), raw: make([]float32, a.p.N*4)}
+	for i := range s.c {
+		s.c[i] = make([]complex128, a.p.N)
+	}
+	return s
+}
+
+// frame returns frame f's spectra in capsule order FLU, FRD, BLD, BRU. They
+// are valid until the next call.
+func (s *spectra) frame(f int) ([4][]complex128, error) {
+	p := s.a.p
+	if err := s.a.r.ReadFrames(int64(f)*int64(p.Hop), s.raw); err != nil {
+		return [4][]complex128{}, err
+	}
+	for n := range p.N {
+		for ch := range 4 {
+			s.c[ch][n] = complex(float64(s.raw[n*4+ch])*s.win[n], 0)
+		}
+	}
+	for ch := range 4 {
+		if err := FFT(s.c[ch]); err != nil {
+			return [4][]complex128{}, err
+		}
+	}
+	k := s.a.caps
+	return [4][]complex128{s.c[k[0]], s.c[k[1]], s.c[k[2]], s.c[k[3]]}, nil
+}
+
+// bformat converts bin k of the capsule spectra (FLU, FRD, BLD, BRU) to
+// B-format and returns the intensity terms, the power |W|^2 and the energy.
+// Both passes use it, so pass 1's power is bit-for-bit pass 2's.
+func bformat(c *[4][]complex128, k int) (ix, iy, iz, pw, en float32) {
+	flu, frd, bld, bru := c[0][k], c[1][k], c[2][k], c[3][k]
+	w := flu + frd + bld + bru
+	x := (flu + frd - bld - bru) * sqrt3
+	y := (flu - frd + bld - bru) * sqrt3
+	z := (flu - frd - bld + bru) * sqrt3
+	cw := complex(real(w), -imag(w))
+	return float32(real(cw * x)), float32(real(cw * y)), float32(real(cw * z)), float32(real(cw * w)),
+		float32(0.5 * (real(cw*w) + sq(x) + sq(y) + sq(z)))
+}
+
+// grid holds one value per (frame, bin) of the band for rows frames starting
+// at frame first, frame-major.
+type grid struct {
+	rows, nb, first    int
+	ix, iy, iz, en, pw []float32
+}
+
+func newGrid(rows, nb int) grid {
+	return grid{rows: rows, nb: nb,
+		ix: make([]float32, rows*nb), iy: make([]float32, rows*nb), iz: make([]float32, rows*nb),
+		en: make([]float32, rows*nb), pw: make([]float32, rows*nb)}
+}
+
+// fill computes the unsmoothed intensity, energy and power of frames lo to hi.
+func (g *grid) fill(s *spectra, lo, hi, k0 int) error {
+	g.first, g.rows = lo, hi-lo
+	for f := lo; f < hi; f++ {
+		c, err := s.frame(f)
+		if err != nil {
+			return err
+		}
+		o := (f - lo) * g.nb
 		for b := range g.nb {
-			s := v[f*g.nb+b]
-			if f > 0 {
-				s += v[(f-1)*g.nb+b]
-			}
-			if f < g.nfr-1 {
-				s += v[(f+1)*g.nb+b]
-			}
-			out[f*g.nb+b] = s / 3
+			g.ix[o+b], g.iy[o+b], g.iz[o+b], g.pw[o+b], g.en[o+b] = bformat(&c, k0+b)
 		}
 	}
-	return out
+	return nil
 }
 
-// binMedians is the median power per bin over the whole file: the
-// "background" each bin is compared with (GOTCHAS.md 18). Over a long file
-// this is the steady soundscape.
-func (g *grid) binMedians() []float32 {
-	med := make([]float32, g.nb)
-	col := make([]float32, g.nfr)
-	for b := range g.nb {
-		for f := range g.nfr {
-			col[f] = g.pw[f*g.nb+b]
+// smooth writes the 3-frame running mean of frames c0 to c1 of raw into sm.
+// The file's first and last frames have one neighbour and still divide by
+// 3, as the reference does.
+func (a *analysis) smooth(raw, sm *grid, c0, c1 int) {
+	sm.first, sm.rows = c0, c1-c0
+	pairs := [5][2][]float32{{raw.ix, sm.ix}, {raw.iy, sm.iy}, {raw.iz, sm.iz}, {raw.en, sm.en}, {raw.pw, sm.pw}}
+	for f := c0; f < c1; f++ {
+		o, d := (f-raw.first)*a.nb, (f-c0)*a.nb
+		for _, pr := range pairs {
+			v, out := pr[0], pr[1]
+			for b := range a.nb {
+				s := v[o+b]
+				if f > 0 {
+					s += v[o-a.nb+b]
+				}
+				if f < a.nfr-1 {
+					s += v[o+a.nb+b]
+				}
+				out[d+b] = s / 3
+			}
 		}
-		sort.Slice(col, func(i, j int) bool { return col[i] < col[j] })
-		med[b] = col[g.nfr/2]
+	}
+}
+
+// The pass-1 histogram: its range and step (docs/decisions.md, "R2.1 · Each
+// bin's median level comes from a histogram").
+const (
+	histLoDB   = -160.0 // quieter counts here; 24-bit silence sits near -127 dB
+	histHiDB   = 100.0  // louder counts here; full-scale capsules reach about 78 dB
+	histStepDB = 0.05
+)
+
+// histogram counts each bin's power in histStepDB steps. Its size is fixed by
+// the band, whatever the file's length: about 8.9 MB at 600 to 5600 Hz.
+type histogram struct {
+	nb, steps int
+	counts    []uint32
+}
+
+func newHistogram(nb int) *histogram {
+	steps := int(math.Round((histHiDB - histLoDB) / histStepDB))
+	return &histogram{nb: nb, steps: steps, counts: make([]uint32, nb*steps)}
+}
+
+func (h *histogram) add(b int, pw float32) {
+	db := 10 * math.Log10(math.Max(float64(pw), 1e-30))
+	i := min(max(int(math.Floor((db-histLoDB)/histStepDB)), 0), h.steps-1)
+	h.counts[b*h.steps+i]++
+}
+
+// medians gives, per bin, the centre of the step holding the frame of rank
+// n/2 (the reference takes the sorted column's [n/2]): within 0.025 dB of the
+// exact median when it lies inside the range.
+func (h *histogram) medians() []float32 {
+	med := make([]float32, h.nb)
+	for b := range h.nb {
+		row := h.counts[b*h.steps : (b+1)*h.steps]
+		var n uint64
+		for _, c := range row {
+			n += uint64(c)
+		}
+		var seen uint64
+		for i, c := range row {
+			seen += uint64(c)
+			if seen > n/2 {
+				med[b] = float32(math.Pow(10, (histLoDB+(float64(i)+0.5)*histStepDB)/10))
+				break
+			}
+		}
 	}
 	return med
 }
@@ -210,11 +366,12 @@ type cand struct {
 }
 
 // framePoints appends frame f's kept bins to pts: those above their median
-// by SNRdB and at least MinDirect, the strongest TopPerFrame of them.
-func (g *grid) framePoints(pts []Point, f int, med []float32, p Params, sr float64, k0 int) []Point {
+// by SNRdB and at least MinDirect, the strongest TopPerFrame of them. Frame f
+// is row row of g.
+func (g *grid) framePoints(pts []Point, row, f int, med []float32, p Params, sr float64, k0 int) []Point {
 	var cs []cand
 	for b := range g.nb {
-		o := f*g.nb + b
+		o := row*g.nb + b
 		in := g.intensity(o)
 		direct := in / math.Max(float64(g.en[o]), 1e-30)
 		snr := 10 * math.Log10(math.Max(float64(g.pw[o]), 1e-30)/math.Max(float64(med[b]), 1e-30))
@@ -227,7 +384,7 @@ func (g *grid) framePoints(pts []Point, f int, med []float32, p Params, sr float
 		cs = cs[:p.TopPerFrame]
 	}
 	for _, cnd := range cs {
-		o := f*g.nb + cnd.b
+		o := row*g.nb + cnd.b
 		in := g.intensity(o)
 		pts = append(pts, Point{
 			T:       (float64(f)*float64(p.Hop) + float64(p.N)/2) / sr,

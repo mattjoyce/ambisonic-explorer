@@ -275,3 +275,23 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Decided (10 December 2026, no input needed):** R2.5 times the full recording cold as well as warm. At R1, a 20 s
   read off the external volume took 1.4 to 1.9 s cold and 11 ms warm. The 15 s budget is still checked on Matt's PC
   in R8.2.
+
+## R2.1 · Measured: the histogram costs 3 fixture points, and two passes double the reading over the share
+
+- **Measured (10 December 2026, R2.1):**
+  - With exact medians, the streaming passes give the 1,790 golden points bit for bit, with chunks of 1, 2, 7, 100 and
+    600 frames (`TestFixtureMatchesReference`).
+  - With the histogram they give 1,791. One point is only in the exact set: 24.743 s, 2918.0 Hz, SNR 10.021 dB. Two
+    are only in the histogram set: 15.743 s, 3738.3 Hz, SNR 10.004 dB, and 3.943 s, 3949.2 Hz, SNR 10.004 dB. All
+    three sit within 0.03 dB of the 10 dB threshold, and no SNR moved by more than 0.0250 dB.
+  - On the full recording: 165,608 points against the reference's 165,615. Peak live heap is 22.0 MB, against
+    21.1 MB on the 25 s fixture.
+  - The histogram is 8.9 MB at 600 to 5600 Hz. Its size goes with the band: about 20 MB at 12 kHz (R2.4). The
+    earlier estimate of "about 8 MB" held only for today's band.
+  - Time, single-threaded, both passes: 15.4 s from a local copy, and 350 s over the SMB share
+    (`/Volumes/Projects`). The share moves about 8 MB/s; `cp` of the file alone took 162 s. Each pass reads 85% of
+    the file (a 4096-sample window every 4800), so two passes read it twice. CPU was 19 s.
+- **Not decided, for Matt:** pass 1 could read every 5th frame, as SPEC.md 5.3 suggests. The histogram keeps memory
+  fixed either way, and pass 1's reading over the share would drop to a fifth (about 350 s to about 210 s,
+  estimated). The cost is a median from a fifth of the frames. This was not part of the choice made before R2.
+- **Revisit at:** R2.2 (parallel chunks) and R2.5 (timings), where the share time and the 15 s budget are faced.

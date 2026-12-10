@@ -2,6 +2,7 @@ package ambi
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"math"
@@ -38,7 +39,7 @@ var fixturePoints = sync.OnceValues(func() ([]Point, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Analyse(r, l, DefaultParams(i.SampleRate))
+	return Analyse(context.Background(), r, l, DefaultParams(i.SampleRate))
 })
 
 func mustFixturePoints(t *testing.T) []Point {
@@ -50,23 +51,30 @@ func mustFixturePoints(t *testing.T) []Point {
 	return pts
 }
 
-// The lifted package must give the reference package's points exactly. The
-// CSV was written by examples/go's Analyse (card R0.2). If this fails after a
-// deliberate change to the maths, say why in the card and regenerate it.
+// With exact medians, the streaming passes must give the reference
+// package's points exactly, whatever the chunk size: chunk joins drop and
+// double nothing (card R2.1). The CSV was written by examples/go's Analyse
+// (card R0.2). If this fails after a deliberate change to the maths, say why
+// in the card and regenerate it.
 func TestFixtureMatchesReference(t *testing.T) {
 	t.Parallel()
-	pts := mustFixturePoints(t)
-	if *update {
-		writeReference(t, pts)
-	}
 	ref := readReference(t)
-	if len(pts) != len(ref) {
-		t.Fatalf("%d points, reference has %d", len(pts), len(ref))
-	}
-	for i := range pts {
-		if pts[i] != ref[i] {
-			t.Fatalf("point %d differs:\n got %+v\nwant %+v", i, pts[i], ref[i])
-		}
+	for _, chunk := range []int{0, 1, 2, 7, 100} { // 0: the default, 600 frames, one chunk for the fixture
+		t.Run(fmt.Sprintf("chunk %d", chunk), func(t *testing.T) {
+			t.Parallel()
+			pts := exactPoints(t, chunk)
+			if *update && chunk == 0 {
+				writeReference(t, pts)
+			}
+			if len(pts) != len(ref) {
+				t.Fatalf("%d points, reference has %d", len(pts), len(ref))
+			}
+			for i := range pts {
+				if pts[i] != ref[i] {
+					t.Fatalf("point %d differs:\n got %+v\nwant %+v", i, pts[i], ref[i])
+				}
+			}
+		})
 	}
 }
 

@@ -51,7 +51,7 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			r := mustOpen(t, newWAV("RIFF").fmtChunk(48000, c.channels).data(c.frames, c.channels).write(t))
-			_, err := Analyse(r, c.l, c.p)
+			_, err := Analyse(t.Context(), r, c.l, c.p)
 			if err == nil || !strings.Contains(err.Error(), c.mention) {
 				t.Errorf("want an error mentioning %q, got %v", c.mention, err)
 			}
@@ -106,7 +106,7 @@ func TestLayoutDecidesTheCapsules(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pts, err := Analyse(r, l, DefaultParams(48000))
+			pts, err := Analyse(t.Context(), r, l, DefaultParams(48000))
 			if err != nil {
 				t.Fatal(err)
 			}
