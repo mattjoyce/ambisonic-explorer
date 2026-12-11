@@ -30,6 +30,7 @@ func (c Config) Check() error {
 	bad(!powerOfTwo(a.FFTSizeAt48k, 256, 65536), "analysis.fft_size_at_48k", a.FFTSizeAt48k,
 		"set a power of two from 256 to 65536 (4096 worked)")
 	bad(a.Median != "file" && a.Median != "window", "analysis.median", strconv.Quote(a.Median), `set "file" or "window"`)
+	bad(a.MedianStride < 1, "analysis.median_stride", a.MedianStride, "set 1 (every frame) or more")
 	bad(a.MedianWindowS <= 0, "analysis.median_window_s", a.MedianWindowS, "set a positive number of seconds")
 	bad(t.F0LoHz <= 0 || t.F0HiHz <= t.F0LoHz, "tracker.f0_lo_hz to f0_hi_hz", fmt.Sprintf("%g to %g Hz", t.F0LoHz, t.F0HiHz),
 		"set a range with 0 < f0_lo_hz < f0_hi_hz")
@@ -80,12 +81,13 @@ func (t Tracker) Excludes() ([]Range, error) {
 // rounded to a power of two.
 func (a Analysis) Params(sampleRate int) ambi.Params {
 	return ambi.Params{
-		N:           ambi.NearestPow2(a.FFTSizeAt48k * sampleRate / 48000),
-		Hop:         int(math.Round(float64(sampleRate) / a.FrameRateHz)),
-		FLo:         a.FLoHz,
-		FHi:         a.FHiHz,
-		SNRdB:       a.SNRdB,
-		MinDirect:   a.MinDirect,
-		TopPerFrame: a.Top,
+		N:            ambi.NearestPow2(a.FFTSizeAt48k * sampleRate / 48000),
+		Hop:          int(math.Round(float64(sampleRate) / a.FrameRateHz)),
+		FLo:          a.FLoHz,
+		FHi:          a.FHiHz,
+		SNRdB:        a.SNRdB,
+		MinDirect:    a.MinDirect,
+		TopPerFrame:  a.Top,
+		MedianStride: a.MedianStride,
 	}
 }

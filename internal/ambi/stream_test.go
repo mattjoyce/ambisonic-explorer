@@ -41,91 +41,125 @@ func (e *exactMedian) medians() []float32 {
 	return med
 }
 
-// exactPoints analyses the fixture with exact medians and chunks of chunk
-// frames (0: the default).
+// exactPoints analyses the fixture as the reference did: exact medians over
+// every frame. chunk is the pass-2 chunk in frames (0: the default).
 func exactPoints(t *testing.T, chunk int) []Point {
+	t.Helper()
+	return fixtureRun(t, &exactMedian{}, 1, chunk)
+}
+
+// fixtureRun analyses the fixture at default settings with medians from m,
+// sampled every stride frames, in chunks of chunk frames (0: the default).
+func fixtureRun(t *testing.T, m medianer, stride, chunk int) []Point {
 	t.Helper()
 	r := mustOpen(t, fixtureWAV)
 	l, err := r.Info().Layout()
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := newAnalysis(r, l, DefaultParams(r.Info().SampleRate))
+	p := DefaultParams(r.Info().SampleRate)
+	p.MedianStride = stride
+	a, err := newAnalysis(r, l, p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if chunk > 0 {
 		a.chunk = chunk
 	}
+	if m == nil {
+		m = newHistogram(a.nb)
+	}
 	var pts []Point
-	if err := a.run(t.Context(), &exactMedian{}, func(c []Point) error { pts = append(pts, c...); return nil }); err != nil {
+	if err := a.run(t.Context(), m, func(c []Point) error { pts = append(pts, c...); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	return pts
 }
 
+type pointKey struct {
+	t float64
+	f float32
+}
+
+func byKey(pts []Point) map[pointKey]Point {
+	m := make(map[pointKey]Point, len(pts))
+	for _, p := range pts {
+		m[pointKey{p.T, p.Freq}] = p
+	}
+	return m
+}
+
+// onlyIn returns the points of a that b does not have, by time and frequency.
+func onlyIn(a, b []Point) []Point {
+	in := byKey(b)
+	var out []Point
+	for _, p := range a {
+		if _, ok := in[pointKey{p.T, p.Freq}]; !ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // The histogram median moves each bin's background by at most 0.025 dB, so
-// it can only change which points are kept in a frame that has a point that
-// close to the SNR threshold (docs/decisions.md, "R2.1 · Each bin's median
-// level comes from a histogram"). Every difference is counted and logged.
+// over the same frames it can only change which points are kept in a frame
+// that has a point that close to the SNR threshold (docs/decisions.md, "R2.1
+// · Each bin's median level comes from a histogram"). Every difference is
+// logged.
 func TestHistogramMedianMovesOnlyThresholdPoints(t *testing.T) {
 	t.Parallel()
-	exact, hist := exactPoints(t, 0), mustFixturePoints(t)
+	exact, hist := exactPoints(t, 0), fixtureRun(t, nil, 1, 0)
 	threshold := DefaultParams(48000).SNRdB
-	type key struct {
-		t float64
-		f float32
-	}
-	byKey := func(pts []Point) map[key]Point {
-		m := make(map[key]Point, len(pts))
-		for _, p := range pts {
-			m[key{p.T, p.Freq}] = p
-		}
-		return m
-	}
-	e, h := byKey(exact), byKey(hist)
 	nearThreshold := map[float64]bool{} // frames with a point within 0.05 dB of the threshold
 	for _, p := range slices.Concat(exact, hist) {
 		if math.Abs(float64(p.SNRdB)-threshold) < 0.05 {
 			nearThreshold[p.T] = true
 		}
 	}
-	var gone, added, maxShift int
-	var worst float64
-	check := func(p Point, from string) {
-		t.Logf("%s: %.3f s, %.1f Hz, SNR %.4f dB, direct %.3f", from, p.T, p.Freq, p.SNRdB, p.Direct)
-		if !nearThreshold[p.T] {
-			t.Errorf("%s point at %.3f s, %.1f Hz (SNR %.3f dB) is in a frame with nothing near the threshold",
-				from, p.T, p.Freq, p.SNRdB)
+	gone, added := onlyIn(exact, hist), onlyIn(hist, exact)
+	for from, pts := range map[string][]Point{"exact-only": gone, "histogram-only": added} {
+		for _, p := range pts {
+			t.Logf("%s: %.3f s, %.1f Hz, SNR %.4f dB, direct %.3f", from, p.T, p.Freq, p.SNRdB, p.Direct)
+			if !nearThreshold[p.T] {
+				t.Errorf("%s point at %.3f s, %.1f Hz is in a frame with nothing near the threshold", from, p.T, p.Freq)
+			}
 		}
 	}
-	for k, p := range e {
-		q, ok := h[k]
+	var worst float64
+	h := byKey(hist)
+	for _, p := range exact {
+		q, ok := h[pointKey{p.T, p.Freq}]
 		if !ok {
-			gone++
-			check(p, "exact-only")
 			continue
 		}
-		if d := math.Abs(float64(p.SNRdB - q.SNRdB)); d > worst {
-			worst = d
-		}
+		worst = max(worst, math.Abs(float64(p.SNRdB-q.SNRdB)))
 		p.SNRdB, q.SNRdB = 0, 0
 		if p != q {
-			maxShift++
-			t.Errorf("point at %.3f s, %.1f Hz differs in more than SNR:\n%+v\n%+v", k.t, k.f, p, q)
-		}
-	}
-	for k, p := range h {
-		if _, ok := e[k]; !ok {
-			added++
-			check(p, "histogram-only")
+			t.Errorf("point at %.3f s, %.1f Hz differs in more than SNR:\n%+v\n%+v", p.T, p.Freq, p, q)
 		}
 	}
 	if worst > 0.026 {
 		t.Errorf("SNR moved by up to %.4f dB, want at most half a step (0.025 dB)", worst)
 	}
 	t.Logf("exact %d points, histogram %d: %d only in exact, %d only in histogram; SNR moved by up to %.4f dB",
-		len(exact), len(hist), gone, added, worst)
+		len(exact), len(hist), len(gone), len(added), worst)
+}
+
+// Pass 1 steps by MedianStride only when that still samples
+// minMedianSamples frames: the 25 s fixture (249 frames) is read in full,
+// a 37 minute file (22,296 frames) every 5th frame. On the fixture, every
+// 5th frame moved 219 of 1,791 points (docs/decisions.md, "R2.1 · Pass 1
+// reads every 5th frame").
+func TestMedianStrideKeepsEnoughSamples(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ nfr, stride, want int }{
+		{249, 5, 1}, {3999, 5, 1}, {4000, 5, 2}, {9999, 5, 4}, {10000, 5, 5}, {22296, 5, 5}, {22296, 1, 1}, {22296, 3, 3},
+	} {
+		a := analysis{nfr: c.nfr, p: Params{MedianStride: c.stride}}
+		if got := a.medianStride(); got != c.want {
+			t.Errorf("%d frames, stride %d: step %d, want %d", c.nfr, c.stride, got, c.want)
+		}
+	}
 }
 
 // A cancelled context and an error from emit each stop the run and come
@@ -226,4 +260,43 @@ func TestPeakMemoryDoesNotGrowWithTheFile(t *testing.T) { //nolint:paralleltest 
 		t.Errorf("peak heap %.1f MB on the recording against %.1f MB on the fixture: it grows with the file",
 			float64(peaks[1])/1e6, float64(peaks[0])/1e6)
 	}
+}
+
+// With -analyse-recording: every frame against every 5th for the medians, on
+// the full recording, where pass 1 sees about 4,500 frames rather than the
+// fixture's 50.
+func TestMedianStrideOnTheRecording(t *testing.T) {
+	t.Parallel()
+	if !*analyseRecording {
+		t.Skip("needs -analyse-recording")
+	}
+	run := func(stride int) []Point {
+		r := mustOpen(t, *recording)
+		l, err := r.Info().Layout()
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := DefaultParams(r.Info().SampleRate)
+		p.MedianStride = stride
+		start := time.Now()
+		pts, err := Analyse(t.Context(), r, l, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("stride %d: %d points, %.1f s", stride, len(pts), time.Since(start).Seconds())
+		return pts
+	}
+	all, fifth := run(1), run(5)
+	gone, added := onlyIn(all, fifth), onlyIn(fifth, all)
+	var shifts []float64
+	f := byKey(fifth)
+	for _, p := range all {
+		if q, ok := f[pointKey{p.T, p.Freq}]; ok {
+			shifts = append(shifts, math.Abs(float64(p.SNRdB-q.SNRdB)))
+		}
+	}
+	slices.Sort(shifts)
+	t.Logf("recording: %d only in every-frame, %d only in every-5th (%.2f%% of %d); SNR shift median %.3f dB, 95th %.3f dB, max %.3f dB",
+		len(gone), len(added), 100*float64(len(gone)+len(added))/float64(len(all)), len(all),
+		shifts[len(shifts)/2], shifts[len(shifts)*95/100], shifts[len(shifts)-1])
 }

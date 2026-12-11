@@ -44,6 +44,7 @@ type Analysis struct {
 	FrameRateHz   float64 `yaml:"frame_rate_hz"`
 	FFTSizeAt48k  int     `yaml:"fft_size_at_48k"`
 	Median        string  `yaml:"median"`
+	MedianStride  int     `yaml:"median_stride"`
 	MedianWindowS float64 `yaml:"median_window_s"`
 }
 

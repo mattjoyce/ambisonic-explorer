@@ -12,6 +12,8 @@ analysis:
   frame_rate_hz: 10
   fft_size_at_48k: 4096   # scaled to the file's rate (85 ms); a power of two
   median: file            # each bin's background: "file" or "window" (GOTCHAS.md 18)
+  median_stride: 5        # pass 1 samples at most every 5th frame for the medians,
+                          # fewer steps when a file is short; 1 = every frame
   median_window_s: 60     # used when median is "window"; not measured
 
 tracker:

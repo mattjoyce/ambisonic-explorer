@@ -16,6 +16,10 @@ type Params struct {
 	SNRdB       float64 // a bin must stand this far above that bin's median level
 	MinDirect   float64 // 0..1; 1 = one clean plane wave, 0 = fully diffuse
 	TopPerFrame int     // keep at most this many bins per frame (the strongest)
+	// MedianStride is the most frames pass 1 steps between samples for the
+	// bin medians: 5 reads every 5th frame (SPEC.md 5.3), 1 reads them all.
+	// A shorter file steps less, so pass 1 still sees minMedianSamples.
+	MedianStride int
 }
 
 // DefaultParams returns the settings that worked on the Bark Huts recording
@@ -24,7 +28,7 @@ type Params struct {
 // and 44.1 kHz gives 4096 too.
 func DefaultParams(sampleRate int) Params {
 	return Params{N: NearestPow2(4096 * sampleRate / 48000), Hop: sampleRate / 10, FLo: 600, FHi: 5600,
-		SNRdB: 10, MinDirect: 0.7, TopPerFrame: 12}
+		SNRdB: 10, MinDirect: 0.7, TopPerFrame: 12, MedianStride: 5}
 }
 
 // NearestPow2 is the power of two nearest n, rounding up at the midpoint.
@@ -44,6 +48,8 @@ func (p Params) check(sampleRate int) error {
 	switch {
 	case p.N <= 0 || p.N&(p.N-1) != 0:
 		return fmt.Errorf("FFT length %d is not a power of two: set it to one, such as 4096", p.N)
+	case p.MedianStride < 1:
+		return fmt.Errorf("median stride %d: set 1 (every frame) or more (5 samples every 5th frame)", p.MedianStride)
 	case p.Hop <= 0:
 		return fmt.Errorf("hop %d samples: set a positive hop (4800 at 48 kHz is 10 frames a second)", p.Hop)
 	case p.FLo < 0 || p.FHi <= p.FLo || p.FHi > float64(sampleRate)/2:
@@ -60,6 +66,18 @@ type Point struct {
 	LevelDB float32 // 10*log10(|W|^2), uncalibrated
 	SNRdB   float32
 	Direct  float32
+}
+
+// minMedianSamples is the fewest frames pass 1 samples per bin when the file
+// has them. With 50 (the fixture at every 5th frame) points' SNR moved by a
+// median 0.55 dB; with about 4,500 (the full recording) by 0.05 dB
+// (docs/decisions.md, "R2.1 · Pass 1 reads every 5th frame").
+const minMedianSamples = 2000
+
+// medianStride is the step pass 1 actually takes: MedianStride, or less, so
+// that at least minMedianSamples frames are sampled.
+func (a *analysis) medianStride() int {
+	return min(max(a.nfr/minMedianSamples, 1), a.p.MedianStride)
 }
 
 // chunkSeconds is about how much audio pass 2 holds at once (SPEC.md 5.3).
@@ -123,11 +141,12 @@ func Analyse(ctx context.Context, r *Reader, l Layout, p Params) ([]Point, error
 // points to emit, in time order, as soon as the chunk is done. An error from
 // emit, a cancelled ctx or a failed read stops the run and is returned.
 //
-// Pass 1 reads every frame and counts each bin's power in a histogram of
-// 0.05 dB steps, which gives each bin's median level over the file (the
-// "background", GOTCHAS.md 18) to within 0.025 dB in fixed memory
-// (docs/decisions.md, "R2.1 · Each bin's median level comes from a
-// histogram"). Pass 2 works through the file about 60 s at a time.
+// Pass 1 reads every MedianStride-th frame (fewer steps in a short file) and counts each bin's power in a
+// histogram of 0.05 dB steps, which gives each bin's median level over the
+// file (the "background", GOTCHAS.md 18) to within 0.025 dB of those frames'
+// exact median, in fixed memory (docs/decisions.md, "R2.1 · Each bin's median
+// level comes from a histogram" and "R2.1 · Pass 1 reads every 5th frame").
+// Pass 2 works through the file about 60 s at a time.
 //
 // Method: STFT of the four capsules, A to B per bin, then the active
 // intensity vector I = Re(conj(W) * [X, Y, Z]). With this code's scaling the
@@ -159,11 +178,12 @@ func (a *analysis) run(ctx context.Context, m medianer, emit func([]Point) error
 	return a.points(ctx, med, emit)
 }
 
-// medians is pass 1: every frame's unsmoothed power, per bin, into m.
+// medians is pass 1: the unsmoothed power of every medianStride-th frame,
+// per bin, into m.
 func (a *analysis) medians(ctx context.Context, m medianer) ([]float32, error) {
-	s := a.newSpectra()
-	for f := range a.nfr {
-		if f%a.chunk == 0 {
+	s, step := a.newSpectra(), a.medianStride()
+	for i, f := 0, 0; f < a.nfr; i, f = i+1, f+step {
+		if i%a.chunk == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}

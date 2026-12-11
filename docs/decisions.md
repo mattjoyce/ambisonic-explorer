@@ -295,3 +295,45 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   fixed either way, and pass 1's reading over the share would drop to a fifth (about 350 s to about 210 s,
   estimated). The cost is a median from a fifth of the frames. This was not part of the choice made before R2.
 - **Revisit at:** R2.2 (parallel chunks) and R2.5 (timings), where the share time and the 15 s budget are faced.
+- **Decided (Matt, 11 December 2026):** "proceed as your recommend": every 5th frame, measured first. See "R2.1 ·
+  Pass 1 reads every 5th frame". The share estimate above (about 210 s) proved wrong.
+
+## R2.1 · Pass 1 reads every 5th frame, but never fewer than 2,000 frames
+
+- **Decided (Matt, 11 December 2026):** pass 1 samples every 5th frame (`analysis.median_stride: 5`, the most it
+  steps; 1 reads every frame). He chose it ("proceed as your recommend") after the R2.1 share timing, on the
+  condition that its effect was measured first.
+- **Measured before keeping it**, against every frame, both with the histogram:
+  - On the full recording, pass 1 sees about 4,500 frames. 1,127 points drop and 1,085 appear: 1.34% of 165,608. On
+    the points both runs keep, SNR moves by a median of 0.05 dB (95th percentile 0.20 dB, at most 0.35 dB). The
+    total goes from 165,608 to 165,566.
+  - On the 25 s fixture, pass 1 sees only 50 frames. 219 of 1,791 points change (12%), and SNR moves by a median of
+    0.55 dB, at most 3.55 dB. `TestFixtureBearingsMatchTheReadme` failed.
+- **Changed on the way (my call, recorded here for Matt):** the stride shrinks so that pass 1 samples at least
+  2,000 frames. That number is the step `min(MedianStride, max(1, frames/2000))`.
+  - A file shorter than about 6.7 minutes is read in full (that is under 4,000 frames at 10 a second).
+  - The fixture is read in full, so its points are unchanged.
+  - The full recording still steps by 5.
+  - 2,000 was picked, not measured. The median error falls roughly as one over the square root of the number of
+    frames: 0.55 dB at 50 frames and 0.05 dB at 4,500 fit that. By the same rule, 2,000 frames should give about
+    0.08 dB.
+- **Time, measured:**
+  - Local copy: 15.3 s at every frame, 9.6 to 10.1 s at every 5th.
+  - Over the SMB share: 384.8 s at every 5th, against 350 s at every frame. No faster. My "about 210 s" assumed the
+    share was limited by its bandwidth. It is not:
+    - Pass 2 alone reads 85% of the file, which at the 7.9 MB/s that `cp` gets would take about 140 s.
+    - The run makes about 27,000 separate reads of 49 KB each, which works out to about 14 ms per read. That fits a
+      share limited by the round trip of each read.
+    - This is one run each, and the share's load was not controlled.
+- **Revisit at:** R2.2. Reading in larger blocks (several frames per call), or reading in parallel, should be the
+  fix for the share, not the stride. Also revisit if a short file's medians prove noisy, or the 2,000 floor proves
+  too costly.
+
+## R2.1 · Go 1.27.5, for an encoding/json vulnerability
+
+- **Decided (11 December 2026):** `go.mod` now says `go 1.27.5`. govulncheck failed the gate on GO-2026-7038
+  (excessive memory from unused JSON errors in `encoding/json`, fixed in 1.27.5). It is reached through
+  `yamlconfig.DecodeStrict`. With `GOTOOLCHAIN=auto` the toolchain downloaded on its own. The lint tools still pass,
+  and the golden points are still bit-exact on arm64 and amd64.
+- **Revisit if:** the next patch release, or the lint tools breaking on a newer Go (go-quality's README, "Toolchain
+  traps").

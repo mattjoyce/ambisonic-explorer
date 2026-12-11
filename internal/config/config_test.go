@@ -49,7 +49,7 @@ func TestDefaultsAreTheSpecsNumbers(t *testing.T) {
 	c := mustLoad(t, Options{CacheDir: "/cache"}).Config
 	want := Config{
 		Analysis: Analysis{FLoHz: 600, FHiHz: 5600, SNRdB: 10, MinDirect: 0.7, Top: 12, FrameRateHz: 10,
-			FFTSizeAt48k: 4096, Median: "file", MedianWindowS: 60},
+			FFTSizeAt48k: 4096, Median: "file", MedianStride: 5, MedianWindowS: 60},
 		Tracker: Tracker{F0LoHz: 700, F0HiHz: 2600, Threshold: 3.4, MinDirect: 0.35},
 		Audio:   Audio{HighpassHz: 150, AutoGainPercentile: 99.9, LimitDBFS: -1},
 		Server:  Server{Port: 0, OpenBrowser: true},
@@ -122,6 +122,7 @@ func TestMistakesSayWhereAndWhat(t *testing.T) {
 		{"out of range", Options{Sets: []string{"analysis.min_direct=1.5", "server.port=70000"}},
 			[]string{"analysis.min_direct is 1.5", "server.port is 70000"}},
 		{"FFT size", Options{Sets: []string{"analysis.fft_size_at_48k=3000"}}, []string{"power of two"}},
+		{"median stride", Options{Sets: []string{"analysis.median_stride=0"}}, []string{"analysis.median_stride is 0"}},
 		{"median mode", Options{Sets: []string{"analysis.median=mean"}}, []string{`"file" or "window"`}},
 		{"exclude range", Options{Sets: []string{"tracker.exclude_hz=1900-1850"}}, []string{"lo-hi"}},
 		{"empty band", Options{Sets: []string{"analysis.f_lo_hz=6000"}}, []string{"f_lo_hz < f_hi_hz"}},
