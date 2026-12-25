@@ -1,7 +1,9 @@
 package ambi
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"math"
@@ -10,6 +12,7 @@ import (
 	"runtime/metrics"
 	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,12 +48,13 @@ func (e *exactMedian) medians() []float32 {
 // every frame. chunk is the pass-2 chunk in frames (0: the default).
 func exactPoints(t *testing.T, chunk int) []Point {
 	t.Helper()
-	return fixtureRun(t, &exactMedian{}, 1, chunk)
+	return fixtureRun(t, &exactMedian{}, 1, chunk, 0)
 }
 
-// fixtureRun analyses the fixture at default settings with medians from m,
-// sampled every stride frames, in chunks of chunk frames (0: the default).
-func fixtureRun(t *testing.T, m medianer, stride, chunk int) []Point {
+// fixtureRun analyses the fixture at default settings with medians from m
+// (nil: the histogram), sampled every stride frames, in chunks of chunk
+// frames (0: the default), on workers goroutines (0: one per CPU).
+func fixtureRun(t *testing.T, m medianer, stride, chunk, workers int) []Point {
 	t.Helper()
 	r := mustOpen(t, fixtureWAV)
 	l, err := r.Info().Layout()
@@ -59,7 +63,7 @@ func fixtureRun(t *testing.T, m medianer, stride, chunk int) []Point {
 	}
 	p := DefaultParams(r.Info().SampleRate)
 	p.MedianStride = stride
-	a, err := newAnalysis(r, l, p)
+	a, err := newAnalysis(r, l, p, workers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +112,7 @@ func onlyIn(a, b []Point) []Point {
 // logged.
 func TestHistogramMedianMovesOnlyThresholdPoints(t *testing.T) {
 	t.Parallel()
-	exact, hist := exactPoints(t, 0), fixtureRun(t, nil, 1, 0)
+	exact, hist := exactPoints(t, 0), fixtureRun(t, nil, 1, 0, 0)
 	threshold := DefaultParams(48000).SNRdB
 	nearThreshold := map[float64]bool{} // frames with a point within 0.05 dB of the threshold
 	for _, p := range slices.Concat(exact, hist) {
@@ -174,12 +178,12 @@ func TestStreamStopsAndKeepsOrder(t *testing.T) {
 	p := DefaultParams(48000)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := Stream(ctx, r, l, p, func([]Point) error { return nil }); !errors.Is(err, context.Canceled) {
+	if err := Stream(ctx, r, l, p, 0, func([]Point) error { return nil }); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled: got %v, want context.Canceled", err)
 	}
 	stop := errors.New("full")
 	calls := 0
-	if err := Stream(t.Context(), r, l, p, func([]Point) error { calls++; return stop }); !errors.Is(err, stop) || calls != 1 {
+	if err := Stream(t.Context(), r, l, p, 0, func([]Point) error { calls++; return stop }); !errors.Is(err, stop) || calls != 1 {
 		t.Errorf("emit error: got %v after %d calls, want %v after 1", err, calls, stop)
 	}
 	pts := mustFixturePoints(t)
@@ -247,7 +251,7 @@ func TestPeakMemoryDoesNotGrowWithTheFile(t *testing.T) { //nolint:paralleltest 
 		n, start := 0, time.Now()
 		var runErr error
 		peak := peakHeap(func() {
-			runErr = Stream(t.Context(), r, l, DefaultParams(r.Info().SampleRate), func(c []Point) error { n += len(c); return nil })
+			runErr = Stream(t.Context(), r, l, DefaultParams(r.Info().SampleRate), 0, func(c []Point) error { n += len(c); return nil })
 		})
 		if runErr != nil {
 			t.Fatal(runErr)
@@ -299,4 +303,132 @@ func TestMedianStrideOnTheRecording(t *testing.T) {
 	t.Logf("recording: %d only in every-frame, %d only in every-5th (%.2f%% of %d); SNR shift median %.3f dB, 95th %.3f dB, max %.3f dB",
 		len(gone), len(added), 100*float64(len(gone)+len(added))/float64(len(all)), len(all),
 		shifts[len(shifts)/2], shifts[len(shifts)*95/100], shifts[len(shifts)-1])
+}
+
+// encode is the points' bytes, little-endian, field by field.
+func encode(t *testing.T, pts []Point) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := binary.Write(&b, binary.LittleEndian, pts); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// The output is byte-identical for 1, 2 and 8 workers (card R2.2), with
+// small chunks so the fixture's 249 frames make many of them, for both the
+// histogram and the exact medians, whose frames arrive in any order.
+func TestOutputDoesNotDependOnWorkers(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		exact bool
+		chunk int
+	}{{"histogram, chunk 7", false, 7}, {"histogram, chunk 1", false, 1}, {"exact, chunk 7", true, 7}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			var want []byte
+			for _, w := range []int{1, 2, 8} {
+				var m medianer
+				if c.exact {
+					m = &exactMedian{}
+				}
+				got := encode(t, fixtureRun(t, m, 1, c.chunk, w))
+				if want == nil {
+					want = got
+					continue
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("%d workers: %d bytes differ from 1 worker's %d", w, len(got), len(want))
+				}
+			}
+		})
+	}
+}
+
+// A job that panics, or fails, stops the run and comes back as the error,
+// and every worker has stopped by the time fanOut returns.
+func TestFanOutSupervisesItsJobs(t *testing.T) {
+	t.Parallel()
+	var running atomic.Int64
+	run := func(fail func(i int) error) error {
+		return fanOut(t.Context(), 4, 100, func(ctx context.Context, _, i int) error {
+			running.Add(1)
+			defer running.Add(-1)
+			return fail(i)
+		})
+	}
+	err := run(func(i int) error {
+		if i == 17 {
+			panic("test panic")
+		}
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "job 17 stopped on a bug") {
+		t.Errorf("panic: got %v", err)
+	}
+	broken := errors.New("disk gone")
+	if err := run(func(i int) error {
+		if i == 3 {
+			return broken
+		}
+		return nil
+	}); !errors.Is(err, broken) {
+		t.Errorf("error: got %v, want %v", err, broken)
+	}
+	if n := running.Load(); n != 0 {
+		t.Errorf("%d jobs still running after fanOut returned", n)
+	}
+	if err := run(func(int) error { return nil }); err != nil {
+		t.Errorf("no failures: got %v", err)
+	}
+}
+
+// A bug inside a pass-2 worker (here, medians that do not cover the band)
+// comes back from the analysis as an error, not a crash.
+func TestAWorkerPanicIsAnError(t *testing.T) {
+	t.Parallel()
+	r := mustOpen(t, fixtureWAV)
+	l, err := r.Info().Layout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := newAnalysis(r, l, DefaultParams(48000), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.chunk = 7
+	err = a.points(t.Context(), nil, func([]Point) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "bug in ambix") {
+		t.Errorf("got %v, want the panic as an error", err)
+	}
+}
+
+// With -analyse-recording: time and peak heap for 1, 2, 4 and 8 workers on
+// the full recording (card R2.2's speed-up).
+func TestWorkersSpeedUpOnTheRecording(t *testing.T) { //nolint:paralleltest // times the whole process
+	if !*analyseRecording {
+		t.Skip("needs -analyse-recording")
+	}
+	r := mustOpen(t, *recording)
+	l, err := r.Info().Layout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var one float64
+	for _, w := range []int{1, 2, 4, 8} {
+		n, start := 0, time.Now()
+		var runErr error
+		peak := peakHeap(func() {
+			runErr = Stream(t.Context(), r, l, DefaultParams(48000), w, func(c []Point) error { n += len(c); return nil })
+		})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+		secs := time.Since(start).Seconds()
+		if w == 1 {
+			one = secs
+		}
+		t.Logf("%d workers: %d points, %.1f s (x%.2f), peak heap %.1f MB", w, n, secs, one/secs, float64(peak)/1e6)
+	}
 }

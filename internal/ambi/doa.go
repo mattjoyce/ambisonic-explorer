@@ -2,9 +2,12 @@ package ambi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
+	"sync"
 )
 
 // Params are the analysis settings. DefaultParams gives the ones that worked
@@ -86,18 +89,20 @@ const chunkSeconds = 60
 // analysis is one run of the two passes: what both need, fixed before either
 // starts.
 type analysis struct {
-	r     *Reader
-	p     Params
-	caps  [4]int // caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU
-	sr    float64
-	k0    int // the band's first FFT bin
-	nb    int // bins in the band
-	nfr   int // frames in the file
-	chunk int // frames per pass-2 chunk
+	r       *Reader
+	p       Params
+	caps    [4]int // caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU
+	sr      float64
+	k0      int // the band's first FFT bin
+	nb      int // bins in the band
+	nfr     int // frames in the file
+	chunk   int // frames per pass-2 chunk
+	workers int // goroutines for each pass; the output does not depend on it
 }
 
 // newAnalysis checks that the file, layout and settings can be analysed.
-func newAnalysis(r *Reader, l Layout, p Params) (*analysis, error) {
+// workers below 1 means one per CPU.
+func newAnalysis(r *Reader, l Layout, p Params, workers int) (*analysis, error) {
 	if r.plan.channels != 4 {
 		return nil, fmt.Errorf("the file has %d channels: direction finding needs the 4 capsule channels of an A-format recording", r.plan.channels)
 	}
@@ -111,7 +116,10 @@ func newAnalysis(r *Reader, l Layout, p Params) (*analysis, error) {
 	sr := float64(r.info.SampleRate)
 	a := &analysis{r: r, p: p, caps: caps, sr: sr,
 		k0: int(p.FLo * float64(p.N) / sr), nfr: int((r.plan.frames - int64(p.N)) / int64(p.Hop)),
-		chunk: max(1, int(chunkSeconds*sr)/p.Hop)}
+		chunk: max(1, int(chunkSeconds*sr)/p.Hop), workers: workers}
+	if a.workers < 1 {
+		a.workers = runtime.GOMAXPROCS(0)
+	}
 	a.nb = int(p.FHi*float64(p.N)/sr) - a.k0
 	if a.nb < 1 {
 		return nil, fmt.Errorf("band %.0f to %.0f Hz is narrower than one FFT bin: widen it", p.FLo, p.FHi)
@@ -123,11 +131,12 @@ func newAnalysis(r *Reader, l Layout, p Params) (*analysis, error) {
 	return a, nil
 }
 
-// Analyse runs both passes and returns every point, in time order. The
-// points are the whole file's; the working memory is not (see Stream).
+// Analyse runs both passes on every CPU and returns every point, in time
+// order. The points are the whole file's; the working memory is not (see
+// Stream).
 func Analyse(ctx context.Context, r *Reader, l Layout, p Params) ([]Point, error) {
 	var pts []Point
-	err := Stream(ctx, r, l, p, func(c []Point) error {
+	err := Stream(ctx, r, l, p, 0, func(c []Point) error {
 		pts = append(pts, c...)
 		return nil
 	})
@@ -137,9 +146,12 @@ func Analyse(ctx context.Context, r *Reader, l Layout, p Params) ([]Point, error
 	return pts, nil
 }
 
-// Stream runs the analysis in two passes (SPEC.md 5.3) and hands each chunk's
-// points to emit, in time order, as soon as the chunk is done. An error from
-// emit, a cancelled ctx or a failed read stops the run and is returned.
+// Stream runs the analysis in two passes (SPEC.md 5.3) on workers goroutines
+// (below 1: one per CPU) and hands each chunk's points to emit, in time
+// order, as soon as that chunk and every one before it are done. emit runs on
+// the caller's goroutine. The points are the same, byte for byte, for any
+// number of workers. An error from emit, a cancelled ctx or a failed read
+// stops the run and is returned.
 //
 // Pass 1 reads every MedianStride-th frame (fewer steps in a short file) and counts each bin's power in a
 // histogram of 0.05 dB steps, which gives each bin's median level over the
@@ -156,8 +168,8 @@ func Analyse(ctx context.Context, r *Reader, l Layout, p Params) ([]Point, error
 //
 // The layout says which channel holds which capsule; one without a checked
 // conversion is refused, never guessed.
-func Stream(ctx context.Context, r *Reader, l Layout, p Params, emit func([]Point) error) error {
-	a, err := newAnalysis(r, l, p)
+func Stream(ctx context.Context, r *Reader, l Layout, p Params, workers int, emit func([]Point) error) error {
+	a, err := newAnalysis(r, l, p, workers)
 	if err != nil {
 		return err
 	}
@@ -165,6 +177,8 @@ func Stream(ctx context.Context, r *Reader, l Layout, p Params, emit func([]Poin
 }
 
 // medianer collects each bin's power over pass 1 and gives each bin's median.
+// Frames may arrive in any order; the medians must not depend on it. Calls
+// are not concurrent.
 type medianer interface {
 	add(b int, pw float32)
 	medians() []float32
@@ -178,61 +192,137 @@ func (a *analysis) run(ctx context.Context, m medianer, emit func([]Point) error
 	return a.points(ctx, med, emit)
 }
 
+// blockFrames is how many frames are read in one call where frames are
+// read in a row: one read of about 5 s of audio, not 50 of 85 ms. Over a
+// network share each read costs a round trip (docs/decisions.md, "R2.1 ·
+// Pass 1 reads every 5th frame").
+const blockFrames = 50
+
 // medians is pass 1: the unsmoothed power of every medianStride-th frame,
-// per bin, into m.
+// per bin, into m. Workers take blocks of blockFrames samples and add each
+// block to m under a lock.
 func (a *analysis) medians(ctx context.Context, m medianer) ([]float32, error) {
-	s, step := a.newSpectra(), a.medianStride()
-	for i, f := 0, 0; f < a.nfr; i, f = i+1, f+step {
-		if i%a.chunk == 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+	step := a.medianStride()
+	n := (a.nfr + step - 1) / step // frames sampled
+	specs, pws := make([]*spectra, a.workers), make([][]float32, a.workers)
+	var mu sync.Mutex // guards m
+	err := fanOut(ctx, a.workers, (n+blockFrames-1)/blockFrames, func(ctx context.Context, w, j int) error {
+		if specs[w] == nil {
+			specs[w], pws[w] = a.newSpectra(), make([]float32, blockFrames*a.nb)
+		}
+		s, pw := specs[w], pws[w]
+		lo, hi := j*blockFrames, min((j+1)*blockFrames, n)
+		if step == 1 {
+			if err := s.load(lo, hi); err != nil {
+				return err
 			}
 		}
-		c, err := s.frame(f)
-		if err != nil {
-			return nil, err
+		for i := lo; i < hi; i++ {
+			c, err := s.frame(i * step)
+			if err != nil {
+				return err
+			}
+			for b := range a.nb {
+				_, _, _, pw[(i-lo)*a.nb+b], _ = bformat(&c, a.k0+b)
+			}
 		}
-		for b := range a.nb {
-			_, _, _, pw, _ := bformat(&c, a.k0+b)
-			m.add(b, pw)
+		mu.Lock()
+		defer mu.Unlock()
+		for i := range hi - lo {
+			for b := range a.nb {
+				m.add(b, pw[i*a.nb+b])
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return m.medians(), nil
 }
 
-// points is pass 2. Each chunk is read with one frame either side, so the
-// 3-frame smoothing at a join sees the same neighbours as a whole-file run:
-// no frame is dropped or counted twice.
+// chunker is one pass-2 worker's buffers.
+type chunker struct {
+	s       *spectra
+	raw, sm grid
+}
+
+// points is pass 2. Workers make chunks in any order; they are emitted by
+// index, so the output is the same for any number of workers. Each chunk
+// is read with one frame either side, so the 3-frame smoothing at a join
+// sees the same neighbours as a whole-file run: no frame is dropped or
+// counted twice.
 func (a *analysis) points(ctx context.Context, med []float32, emit func([]Point) error) error {
-	s := a.newSpectra()
-	raw, sm := newGrid(a.chunk+2, a.nb), newGrid(a.chunk, a.nb)
-	for c0 := 0; c0 < a.nfr; c0 += a.chunk {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		c1 := min(c0+a.chunk, a.nfr)
-		if err := raw.fill(s, max(c0-1, 0), min(c1+1, a.nfr), a.k0); err != nil {
-			return err
-		}
-		a.smooth(&raw, &sm, c0, c1)
-		var pts []Point
-		for f := c0; f < c1; f++ {
-			pts = sm.framePoints(pts, f-c0, f, med, a.p, a.sr, a.k0)
-		}
-		if err := emit(pts); err != nil {
-			return err
+	n := (a.nfr + a.chunk - 1) / a.chunk
+	out := make([]chan []Point, n)
+	for i := range out {
+		out[i] = make(chan []Point, 1) // each written once, so a worker never waits
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ws := make([]*chunker, a.workers)
+	errc := make(chan error, 1)
+	go func() {
+		errc <- fanOut(ctx, a.workers, n, func(ctx context.Context, w, i int) error {
+			if ws[w] == nil {
+				ws[w] = &chunker{s: a.newSpectra(), raw: newGrid(a.chunk+2, a.nb), sm: newGrid(a.chunk, a.nb)}
+			}
+			pts, err := a.chunkPoints(ctx, ws[w], i, med)
+			if err != nil {
+				return err
+			}
+			out[i] <- pts
+			return nil
+		})
+	}()
+	for i := 0; i < n; {
+		select {
+		case pts := <-out[i]:
+			if err := emit(pts); err != nil {
+				cancel()
+				if werr := <-errc; werr != nil && !errors.Is(werr, context.Canceled) {
+					return errors.Join(err, werr) // a worker failed at the same moment: keep both
+				}
+				return err
+			}
+			i++
+		case err := <-errc:
+			if err != nil {
+				return err
+			}
+			errc = nil // every chunk is done; read the rest
 		}
 	}
+	if errc != nil {
+		return <-errc
+	}
 	return nil
+}
+
+// chunkPoints makes chunk i's points with k's buffers.
+func (a *analysis) chunkPoints(ctx context.Context, k *chunker, i int, med []float32) ([]Point, error) {
+	c0 := i * a.chunk
+	c1 := min(c0+a.chunk, a.nfr)
+	if err := k.raw.fill(ctx, k.s, max(c0-1, 0), min(c1+1, a.nfr), a.k0); err != nil {
+		return nil, err
+	}
+	a.smooth(&k.raw, &k.sm, c0, c1)
+	var pts []Point
+	for f := c0; f < c1; f++ {
+		pts = k.sm.framePoints(pts, f-c0, f, med, a.p, a.sr, a.k0)
+	}
+	return pts, nil
 }
 
 // spectra reads frames and transforms them. It reuses its buffers, so each
 // goroutine needs its own.
 type spectra struct {
-	a   *analysis
-	win []float64
-	raw []float32
-	c   [4][]complex128
+	a        *analysis
+	win      []float64
+	raw      []float32 // one frame's samples, for a frame outside the block
+	block    []float32 // the samples of frames blo to bhi, read in one call
+	blo, bhi int
+	c        [4][]complex128
 }
 
 func (a *analysis) newSpectra() *spectra {
@@ -243,16 +333,37 @@ func (a *analysis) newSpectra() *spectra {
 	return s
 }
 
-// frame returns frame f's spectra in capsule order FLU, FRD, BLD, BRU. They
-// are valid until the next call.
+// load reads the samples of frames lo to hi in one call. Samples past the
+// end of the file are zero, as ReadFrames gives them frame by frame.
+func (s *spectra) load(lo, hi int) error {
+	p := s.a.p
+	need := ((hi-1-lo)*p.Hop + p.N) * 4
+	if cap(s.block) < need {
+		s.block = make([]float32, need)
+	}
+	s.block = s.block[:need]
+	s.blo, s.bhi = 0, 0
+	if err := s.a.r.ReadFrames(int64(lo)*int64(p.Hop), s.block); err != nil {
+		return err
+	}
+	s.blo, s.bhi = lo, hi
+	return nil
+}
+
+// frame returns frame f's spectra in capsule order FLU, FRD, BLD, BRU, from
+// the loaded block if f is in it. They are valid until the next call.
 func (s *spectra) frame(f int) ([4][]complex128, error) {
 	p := s.a.p
-	if err := s.a.r.ReadFrames(int64(f)*int64(p.Hop), s.raw); err != nil {
+	raw := s.raw
+	if f >= s.blo && f < s.bhi {
+		o := (f - s.blo) * p.Hop * 4
+		raw = s.block[o : o+p.N*4]
+	} else if err := s.a.r.ReadFrames(int64(f)*int64(p.Hop), s.raw); err != nil {
 		return [4][]complex128{}, err
 	}
 	for n := range p.N {
 		for ch := range 4 {
-			s.c[ch][n] = complex(float64(s.raw[n*4+ch])*s.win[n], 0)
+			s.c[ch][n] = complex(float64(raw[n*4+ch])*s.win[n], 0)
 		}
 	}
 	for ch := range 4 {
@@ -291,17 +402,27 @@ func newGrid(rows, nb int) grid {
 		en: make([]float32, rows*nb), pw: make([]float32, rows*nb)}
 }
 
-// fill computes the unsmoothed intensity, energy and power of frames lo to hi.
-func (g *grid) fill(s *spectra, lo, hi, k0 int) error {
+// fill computes the unsmoothed intensity, energy and power of frames lo to
+// hi, reading blockFrames frames at a time.
+func (g *grid) fill(ctx context.Context, s *spectra, lo, hi, k0 int) error {
 	g.first, g.rows = lo, hi-lo
-	for f := lo; f < hi; f++ {
-		c, err := s.frame(f)
-		if err != nil {
+	for b0 := lo; b0 < hi; b0 += blockFrames {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		o := (f - lo) * g.nb
-		for b := range g.nb {
-			g.ix[o+b], g.iy[o+b], g.iz[o+b], g.pw[o+b], g.en[o+b] = bformat(&c, k0+b)
+		b1 := min(b0+blockFrames, hi)
+		if err := s.load(b0, b1); err != nil {
+			return err
+		}
+		for f := b0; f < b1; f++ {
+			c, err := s.frame(f)
+			if err != nil {
+				return err
+			}
+			o := (f - lo) * g.nb
+			for b := range g.nb {
+				g.ix[o+b], g.iy[o+b], g.iz[o+b], g.pw[o+b], g.en[o+b] = bformat(&c, k0+b)
+			}
 		}
 	}
 	return nil

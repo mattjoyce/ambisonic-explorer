@@ -337,3 +337,36 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   and the golden points are still bit-exact on arm64 and amd64.
 - **Revisit if:** the next patch release, or the lint tools breaking on a newer Go (go-quality's README, "Toolchain
   traps").
+
+## R2.2 · Workers, a supervisor, and reads of 50 frames
+
+- **Decided (25 December 2026, R2.2):**
+  - Both passes run on one worker per CPU by default. `Stream` takes the worker count as an argument; it is not in
+    `Params`, because it does not change the result.
+  - Pass 2's chunks are emitted by index. Pass 1's frames go into the median under a lock; a histogram's counts do
+    not depend on the order frames arrive.
+  - `fanOut` is the supervisor. The first error cancels the other jobs and is returned. A panic in a job comes back
+    as an error that says it is a bug. It returns only once every worker has stopped.
+  - Frames that are read in a row are read 50 at a time (about 5 s of audio in one call).
+- **Why:** the deferred R0 finding (workers return errors and never panic), and SPEC.md's rule that output must not
+  depend on scheduling. The 50-frame reads are for the share: one round trip per 5 s, not per 85 ms.
+- **Measured:**
+  - Output is byte-identical for 1, 2 and 8 workers. The test covers the histogram and exact medians, with chunks of
+    1 and 7 frames.
+  - Full recording, 165,566 points every time:
+
+    | Workers | Local copy | Over the share | Peak heap |
+    |---|---|---|---|
+    | 1 | 11.1 s | 337.4 s | 37 MB |
+    | 2 | 6.2 s (×1.80) | 271.0 s (×1.25) | 70 MB |
+    | 4 | 3.7 s (×2.99) | 242.2 s (×1.39) | 139 MB |
+    | 8 | 2.7 s (×4.07) | 232.7 s (×1.45) | 277 to 288 MB |
+
+  - Copying the file from the share took 223 s that day, against 162 s on 11 December. With 8 workers the analysis
+    over the share now takes about as long as copying the file. The share is the limit, not the analysis.
+  - Peak heap is about 35 MB per worker and still does not grow with the file. It does grow with the number of
+    workers: two chunk grids, a 3.8 MB block and GC slack each.
+- **Revisit if:**
+  - Memory matters on Matt's PC (R8.2): smaller chunks, or fewer workers by default.
+  - The share needs to be faster than copying the file: the only gain left is reading it once, by caching it locally
+    or by a different design for pass 1.
