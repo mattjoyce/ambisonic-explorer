@@ -370,3 +370,21 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   - Memory matters on Matt's PC (R8.2): smaller chunks, or fewer workers by default.
   - The share needs to be faster than copying the file: the only gain left is reading it once, by caching it locally
     or by a different design for pass 1.
+
+## R2.3 · points.bin has a fixed level floor
+
+- **Decided (27 December 2026, R2.3):** `level_min_db` is always -40 dB, so a level byte covers -40 to +87.5 dB.
+  `meta.json` (R5) records it, and `ReadPoints` takes it as an argument.
+- **Why:** SPEC.md does not say how to choose it. The quietest point is known only at the end, and chunks are written
+  as they are made. Values outside the byte are written at the nearest end and counted (`Clipped`), never wrapped.
+- **Measured:** levels on the full recording run from 1.2 to 41.7 dB in today's band and from -18.2 to 41.7 dB up to
+  12 kHz. SNR reaches 46.8 dB; its byte holds 63.75. Nothing in the recording clips.
+- **Revisit if:** a real recording reports clipped points.
+
+## R2.3 · points.bin appears only when it is complete
+
+- **Decided (27 December 2026, R2.3):** the writer works in a temporary file beside the target and renames it once the
+  count is in the header. A failed run leaves the earlier file as it was. The reader refuses a file whose size does
+  not match its count.
+- **Not done:** no fsync. After a power cut the file could be damaged; it can be rebuilt from the recording.
+- **Revisit at:** R5, where the UI shows points as chunks arrive: those come from `Stream`, not from this file.
