@@ -48,7 +48,7 @@ func TestDefaultsAreTheSpecsNumbers(t *testing.T) {
 	t.Parallel()
 	c := mustLoad(t, Options{CacheDir: "/cache"}).Config
 	want := Config{
-		Analysis: Analysis{FLoHz: 600, FHiHz: 5600, SNRdB: 10, MinDirect: 0.7, Top: 12, FrameRateHz: 10,
+		Analysis: Analysis{FLoHz: 600, FHiHz: 12000, SNRdB: 10, MinDirect: 0.7, Top: 12, FrameRateHz: 10,
 			FFTSizeAt48k: 4096, Median: "file", MedianStride: 5, MedianWindowS: 60},
 		Tracker: Tracker{F0LoHz: 700, F0HiHz: 2600, Threshold: 3.4, MinDirect: 0.35},
 		Audio:   Audio{HighpassHz: 150, AutoGainPercentile: 99.9, LimitDBFS: -1},
@@ -62,6 +62,11 @@ func TestDefaultsAreTheSpecsNumbers(t *testing.T) {
 		if got, ref := c.Analysis.Params(rate), ambi.DefaultParams(rate); got != ref {
 			t.Errorf("%d Hz: params %+v, the reference's %+v", rate, got, ref)
 		}
+	}
+	win := c.Analysis
+	win.Median, win.MedianWindowS = "window", 30
+	if got := win.Params(48000).MedianWindowS; got != 30 {
+		t.Errorf("window mode: MedianWindowS %v, want 30", got)
 	}
 }
 
@@ -124,8 +129,9 @@ func TestMistakesSayWhereAndWhat(t *testing.T) {
 		{"FFT size", Options{Sets: []string{"analysis.fft_size_at_48k=3000"}}, []string{"power of two"}},
 		{"median stride", Options{Sets: []string{"analysis.median_stride=0"}}, []string{"analysis.median_stride is 0"}},
 		{"median mode", Options{Sets: []string{"analysis.median=mean"}}, []string{`"file" or "window"`}},
+		{"median window", Options{Sets: []string{"analysis.median_window_s=0"}}, []string{"analysis.median_window_s is 0"}},
 		{"exclude range", Options{Sets: []string{"tracker.exclude_hz=1900-1850"}}, []string{"lo-hi"}},
-		{"empty band", Options{Sets: []string{"analysis.f_lo_hz=6000"}}, []string{"f_lo_hz < f_hi_hz"}},
+		{"empty band", Options{Sets: []string{"analysis.f_lo_hz=12000"}}, []string{"f_lo_hz < f_hi_hz"}},
 		// Astra's R1 review: null decoded to 0 or false, NaN and Inf passed.
 		{"null number", Options{File: writeFile(t, "analysis:\n  snr_db: null\n")},
 			[]string{"analysis.snr_db is null", "config.yaml:2"}},

@@ -5,7 +5,7 @@
 
 analysis:
   f_lo_hz: 600            # band analysed for directions
-  f_hi_hz: 5600
+  f_hi_hz: 12000          # SPEC.md 5.3; points above 6 kHz are marked lower confidence (GOTCHAS.md 21)
   snr_db: 10              # a bin must stand this far above its own median level
   min_direct: 0.7         # directness 0..1; 0.7 keeps about the clearest tenth
   top: 12                 # keep at most this many bins a frame
@@ -14,7 +14,7 @@ analysis:
   median: file            # each bin's background: "file" or "window" (GOTCHAS.md 18)
   median_stride: 5        # pass 1 samples at most every 5th frame for the medians,
                           # fewer steps when a file is short; 1 = every frame
-  median_window_s: 60     # used when median is "window"; not measured
+  median_window_s: 60     # used when median is "window"
 
 tracker:
   f0_lo_hz: 700           # range of the fundamental to follow

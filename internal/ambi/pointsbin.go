@@ -18,6 +18,9 @@ import (
 //	record  t_ms u32, freq_hz u16, x y z i8 (unit vector x 127),
 //	        level u8 (0.5 dB steps above level_min_db), snr u8 (0.25 dB
 //	        steps), direct u8 (x 255)
+//
+// Confidence above SpatialAliasingHz (6 kHz, GOTCHAS.md 21) is derived from
+// freq_hz via Point.LowConfidence rather than stored as a separate flag byte.
 const (
 	pointsMagic      = "AMBP"
 	pointsVersion    = 1

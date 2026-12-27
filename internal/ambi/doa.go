@@ -23,14 +23,25 @@ type Params struct {
 	// bin medians: 5 reads every 5th frame (SPEC.md 5.3), 1 reads them all.
 	// A shorter file steps less, so pass 1 still sees minMedianSamples.
 	MedianStride int
+	// MedianWindowS is the sliding-window width in seconds for each bin's
+	// background median (GOTCHAS.md 18). Zero uses the whole file (pass 1).
+	MedianWindowS float64
 }
 
-// DefaultParams returns the settings that worked on the Bark Huts recording
-// (NOTES.md, "Numbers worth keeping"), scaled to the sample rate.
+// SpatialAliasingHz is the frequency above which first-order A-format
+// directions are marked as lower confidence (SPEC.md 5.3, GOTCHAS.md 21).
+// The H3-VR's capsules sit a centimetre or two apart, so the point-source
+// assumption degrades as wavelength approaches that spacing; the exact
+// limit for the H3-VR has not been measured.
+const SpatialAliasingHz = 6000
+
+// DefaultParams returns the settings from SPEC.md 5.3 and NOTES.md ("Numbers
+// worth keeping"), scaled to the sample rate: up to 12 kHz, with points above
+// SpatialAliasingHz marked as lower confidence.
 // N is the power of two nearest to an 85 ms window, so 48 kHz gives 4096
 // and 44.1 kHz gives 4096 too.
 func DefaultParams(sampleRate int) Params {
-	return Params{N: NearestPow2(4096 * sampleRate / 48000), Hop: sampleRate / 10, FLo: 600, FHi: 5600,
+	return Params{N: NearestPow2(4096 * sampleRate / 48000), Hop: sampleRate / 10, FLo: 600, FHi: 12000,
 		SNRdB: 10, MinDirect: 0.7, TopPerFrame: 12, MedianStride: 5}
 }
 
@@ -53,9 +64,11 @@ func (p Params) check(sampleRate int) error {
 		return fmt.Errorf("FFT length %d is not a power of two: set it to one, such as 4096", p.N)
 	case p.MedianStride < 1:
 		return fmt.Errorf("median stride %d: set 1 (every frame) or more (5 samples every 5th frame)", p.MedianStride)
+	case p.MedianWindowS < 0 || math.IsNaN(p.MedianWindowS) || math.IsInf(p.MedianWindowS, 0):
+		return fmt.Errorf("median window %v s: set 0 (whole file) or a positive number of seconds", p.MedianWindowS)
 	case p.Hop <= 0:
 		return fmt.Errorf("hop %d samples: set a positive hop (4800 at 48 kHz is 10 frames a second)", p.Hop)
-	case p.FLo < 0 || p.FHi <= p.FLo || p.FHi > float64(sampleRate)/2:
+	case !(p.FLo >= 0 && p.FHi > p.FLo && p.FHi <= float64(sampleRate)/2):
 		return fmt.Errorf("band %.0f to %.0f Hz is empty or outside 0 to %d Hz: set a band inside it", p.FLo, p.FHi, sampleRate/2)
 	}
 	return nil
@@ -71,6 +84,14 @@ type Point struct {
 	Direct  float32
 }
 
+// LowConfidence reports whether p lies above SpatialAliasingHz, where spatial
+// aliasing degrades first-order directions (GOTCHAS.md 21). Because it depends
+// only on Freq, points.bin carries no separate flag byte: readers derive it
+// from freq_hz with the same threshold.
+func (p Point) LowConfidence() bool {
+	return p.Freq > SpatialAliasingHz
+}
+
 // minMedianSamples is the fewest frames pass 1 samples per bin when the file
 // has them. With 50 (the fixture at every 5th frame) points' SNR moved by a
 // median 0.55 dB; with about 4,500 (the full recording) by 0.05 dB
@@ -78,26 +99,31 @@ type Point struct {
 const minMedianSamples = 2000
 
 // medianStride is the step pass 1 actually takes: MedianStride, or less, so
-// that at least minMedianSamples frames are sampled.
+// that at least minMedianSamples frames are sampled. A window that covers the
+// whole file reads every frame.
 func (a *analysis) medianStride() int {
+	if a.winFrames > 0 {
+		return 1
+	}
 	return min(max(a.nfr/minMedianSamples, 1), a.p.MedianStride)
 }
 
 // chunkSeconds is about how much audio pass 2 holds at once (SPEC.md 5.3).
 const chunkSeconds = 60
 
-// analysis is one run of the two passes: what both need, fixed before either
-// starts.
+// analysis is one run of the passes: what they need, fixed before they start.
 type analysis struct {
-	r       *Reader
-	p       Params
-	caps    [4]int // caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU
-	sr      float64
-	k0      int // the band's first FFT bin
-	nb      int // bins in the band
-	nfr     int // frames in the file
-	chunk   int // frames per pass-2 chunk
-	workers int // goroutines for each pass; the output does not depend on it
+	r         *Reader
+	p         Params
+	caps      [4]int // caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU
+	sr        float64
+	k0        int       // the band's first FFT bin
+	nb        int       // bins in the band
+	nfr       int       // frames in the file
+	chunk     int       // frames per pass-2 chunk
+	workers   int       // goroutines for each pass; the output does not depend on it
+	winFrames int       // 0: whole file; >0: sliding median window in frames (clamped to nfr)
+	histPow   []float32 // power at the centre of each histogram step (window mode)
 }
 
 // newAnalysis checks that the file, layout and settings can be analysed.
@@ -127,6 +153,18 @@ func newAnalysis(r *Reader, l Layout, p Params, workers int) (*analysis, error) 
 	if a.nfr < 3 {
 		return nil, fmt.Errorf("the file is %d frames long; analysis needs at least %d (window plus 3 hops)",
 			r.plan.frames, int64(p.N)+3*int64(p.Hop))
+	}
+	if p.MedianWindowS > 0 {
+		wf := math.Round(p.MedianWindowS * sr / float64(p.Hop))
+		if wf < 3 {
+			return nil, fmt.Errorf("median window %.3g s is fewer than 3 frames: widen it, or set 0 for the whole file", p.MedianWindowS)
+		}
+		if wf >= float64(a.nfr) {
+			a.winFrames = a.nfr
+		} else {
+			a.winFrames = int(wf)
+			a.histPow = newHistPowers()
+		}
 	}
 	return a, nil
 }
@@ -173,8 +211,14 @@ func Stream(ctx context.Context, r *Reader, l Layout, p Params, workers int, emi
 	if err != nil {
 		return err
 	}
-	return a.run(ctx, newHistogram(a.nb), emit)
+	var m medianer
+	if !a.windowed() {
+		m = newHistogram(a.nb)
+	}
+	return a.run(ctx, m, emit)
 }
+
+func (a *analysis) windowed() bool { return a.winFrames > 0 && a.winFrames < a.nfr }
 
 // medianer collects each bin's power over pass 1 and gives each bin's median.
 // Frames may arrive in any order; the medians must not depend on it. Calls
@@ -185,6 +229,9 @@ type medianer interface {
 }
 
 func (a *analysis) run(ctx context.Context, m medianer, emit func([]Point) error) error {
+	if a.windowed() {
+		return a.points(ctx, nil, emit)
+	}
 	med, err := a.medians(ctx, m)
 	if err != nil {
 		return err
@@ -245,6 +292,17 @@ func (a *analysis) medians(ctx context.Context, m medianer) ([]float32, error) {
 type chunker struct {
 	s       *spectra
 	raw, sm grid
+	buckets []uint16    // histogram step per (frame, bin) for window mode
+	wmed    []float32   // per-frame medians for the chunk in window mode
+	sh      slidingHist // reused across bins in window mode
+}
+
+func (a *analysis) newChunker() *chunker {
+	rawRows := 3 // 3-frame ring for smoothing in file mode (about 58 KB at 12 kHz)
+	if a.windowed() {
+		rawRows = a.chunk + 2 // kept so windowMedians reuses raw.pw without re-FFTing
+	}
+	return &chunker{s: a.newSpectra(), raw: newGrid(rawRows, a.nb), sm: newGrid(1, a.nb)}
 }
 
 // points is pass 2. Workers make chunks in any order; they are emitted by
@@ -265,7 +323,7 @@ func (a *analysis) points(ctx context.Context, med []float32, emit func([]Point)
 	go func() {
 		errc <- fanOut(ctx, a.workers, n, func(ctx context.Context, w, i int) error {
 			if ws[w] == nil {
-				ws[w] = &chunker{s: a.newSpectra(), raw: newGrid(a.chunk+2, a.nb), sm: newGrid(a.chunk, a.nb)}
+				ws[w] = a.newChunker()
 			}
 			pts, err := a.chunkPoints(ctx, ws[w], i, med)
 			if err != nil {
@@ -303,13 +361,59 @@ func (a *analysis) points(ctx context.Context, med []float32, emit func([]Point)
 func (a *analysis) chunkPoints(ctx context.Context, k *chunker, i int, med []float32) ([]Point, error) {
 	c0 := i * a.chunk
 	c1 := min(c0+a.chunk, a.nfr)
+	if a.windowed() {
+		return a.windowChunkPoints(ctx, k, c0, c1)
+	}
+	return a.fileChunkPoints(ctx, k, c0, c1, med)
+}
+
+// fileChunkPoints streams frames [c0, c1) through k.raw's 3-frame ring and
+// k.sm's single row against fixed medians med.
+func (a *analysis) fileChunkPoints(ctx context.Context, k *chunker, c0, c1 int, med []float32) ([]Point, error) {
+	rlo, rhi := max(c0-1, 0), min(c1+1, a.nfr)
+	var pts []Point
+	for b0 := rlo; b0 < rhi; b0 += blockFrames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		b1 := min(b0+blockFrames, rhi)
+		if err := k.s.load(b0, b1); err != nil {
+			return nil, err
+		}
+		for f := b0; f < b1; f++ {
+			if err := k.raw.fillFrame(k.s, f, f%3, a.k0); err != nil {
+				return nil, err
+			}
+			if f > c0 {
+				e := f - 1
+				a.smoothFrame(&k.raw, &k.sm, e, e%3, (e+2)%3, f%3)
+				pts = k.sm.framePoints(pts, 0, e, med, a.p, a.sr, a.k0)
+			}
+		}
+	}
+	if c1 == a.nfr {
+		e := c1 - 1
+		a.smoothFrame(&k.raw, &k.sm, e, e%3, (e+2)%3, 0)
+		pts = k.sm.framePoints(pts, 0, e, med, a.p, a.sr, a.k0)
+	}
+	return pts, nil
+}
+
+// windowChunkPoints fills k.raw once, derives per-frame sliding-window medians
+// reusing k.raw.pw, and smooths each frame into k.sm's single row.
+func (a *analysis) windowChunkPoints(ctx context.Context, k *chunker, c0, c1 int) ([]Point, error) {
 	if err := k.raw.fill(ctx, k.s, max(c0-1, 0), min(c1+1, a.nfr), a.k0); err != nil {
 		return nil, err
 	}
-	a.smooth(&k.raw, &k.sm, c0, c1)
+	wmed, err := a.windowMedians(ctx, k, c0, c1)
+	if err != nil {
+		return nil, err
+	}
 	var pts []Point
 	for f := c0; f < c1; f++ {
-		pts = k.sm.framePoints(pts, f-c0, f, med, a.p, a.sr, a.k0)
+		cur := f - k.raw.first
+		a.smoothFrame(&k.raw, &k.sm, f, cur, max(cur-1, 0), min(cur+1, k.raw.rows-1))
+		pts = k.sm.framePoints(pts, 0, f, wmed[(f-c0)*a.nb:(f-c0+1)*a.nb], a.p, a.sr, a.k0)
 	}
 	return pts, nil
 }
@@ -415,90 +519,47 @@ func (g *grid) fill(ctx context.Context, s *spectra, lo, hi, k0 int) error {
 			return err
 		}
 		for f := b0; f < b1; f++ {
-			c, err := s.frame(f)
-			if err != nil {
+			if err := g.fillFrame(s, f, f-lo, k0); err != nil {
 				return err
-			}
-			o := (f - lo) * g.nb
-			for b := range g.nb {
-				g.ix[o+b], g.iy[o+b], g.iz[o+b], g.pw[o+b], g.en[o+b] = bformat(&c, k0+b)
 			}
 		}
 	}
 	return nil
 }
 
-// smooth writes the 3-frame running mean of frames c0 to c1 of raw into sm.
-// The file's first and last frames have one neighbour and still divide by
-// 3, as the reference does.
-func (a *analysis) smooth(raw, sm *grid, c0, c1 int) {
-	sm.first, sm.rows = c0, c1-c0
+// fillFrame writes frame f's unsmoothed intensity, power and energy into row.
+func (g *grid) fillFrame(s *spectra, f, row, k0 int) error {
+	c, err := s.frame(f)
+	if err != nil {
+		return err
+	}
+	o := row * g.nb
+	for b := range g.nb {
+		g.ix[o+b], g.iy[o+b], g.iz[o+b], g.pw[o+b], g.en[o+b] = bformat(&c, k0+b)
+	}
+	return nil
+}
+
+// smoothFrame writes the 3-frame running mean around frame f into row 0 of sm.
+// cur, prev and next are the rows in raw holding frames f, f-1 and f+1 (prev
+// is ignored at f == 0, next at f == a.nfr-1). The file's first and last
+// frames still divide by 3, as the reference does.
+func (a *analysis) smoothFrame(raw, sm *grid, f, cur, prev, next int) {
 	pairs := [5][2][]float32{{raw.ix, sm.ix}, {raw.iy, sm.iy}, {raw.iz, sm.iz}, {raw.en, sm.en}, {raw.pw, sm.pw}}
-	for f := c0; f < c1; f++ {
-		o, d := (f-raw.first)*a.nb, (f-c0)*a.nb
-		for _, pr := range pairs {
-			v, out := pr[0], pr[1]
-			for b := range a.nb {
-				s := v[o+b]
-				if f > 0 {
-					s += v[o-a.nb+b]
-				}
-				if f < a.nfr-1 {
-					s += v[o+a.nb+b]
-				}
-				out[d+b] = s / 3
+	co, po, no := cur*a.nb, prev*a.nb, next*a.nb
+	for _, pr := range pairs {
+		v, out := pr[0], pr[1]
+		for b := range a.nb {
+			s := v[co+b]
+			if f > 0 {
+				s += v[po+b]
 			}
+			if f < a.nfr-1 {
+				s += v[no+b]
+			}
+			out[b] = s / 3
 		}
 	}
-}
-
-// The pass-1 histogram: its range and step (docs/decisions.md, "R2.1 · Each
-// bin's median level comes from a histogram").
-const (
-	histLoDB   = -160.0 // quieter counts here; 24-bit silence sits near -127 dB
-	histHiDB   = 100.0  // louder counts here; full-scale capsules reach about 78 dB
-	histStepDB = 0.05
-)
-
-// histogram counts each bin's power in histStepDB steps. Its size is fixed by
-// the band, whatever the file's length: about 8.9 MB at 600 to 5600 Hz.
-type histogram struct {
-	nb, steps int
-	counts    []uint32
-}
-
-func newHistogram(nb int) *histogram {
-	steps := int(math.Round((histHiDB - histLoDB) / histStepDB))
-	return &histogram{nb: nb, steps: steps, counts: make([]uint32, nb*steps)}
-}
-
-func (h *histogram) add(b int, pw float32) {
-	db := 10 * math.Log10(math.Max(float64(pw), 1e-30))
-	i := min(max(int(math.Floor((db-histLoDB)/histStepDB)), 0), h.steps-1)
-	h.counts[b*h.steps+i]++
-}
-
-// medians gives, per bin, the centre of the step holding the frame of rank
-// n/2 (the reference takes the sorted column's [n/2]): within 0.025 dB of the
-// exact median when it lies inside the range.
-func (h *histogram) medians() []float32 {
-	med := make([]float32, h.nb)
-	for b := range h.nb {
-		row := h.counts[b*h.steps : (b+1)*h.steps]
-		var n uint64
-		for _, c := range row {
-			n += uint64(c)
-		}
-		var seen uint64
-		for i, c := range row {
-			seen += uint64(c)
-			if seen > n/2 {
-				med[b] = float32(math.Pow(10, (histLoDB+(float64(i)+0.5)*histStepDB)/10))
-				break
-			}
-		}
-	}
-	return med
 }
 
 type cand struct {

@@ -159,6 +159,9 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   placeholders: SPEC.md asks for the settings but gives no numbers. `defaults.yaml` says "not measured" beside each.
 - **Revisit at:** R2.3 (windowed median) and R6 (audio), where each is used and can be measured.
 - **Deferred (8 December 2026, R1 close):** to R2.3 and R6, as written.
+- **Kept `median_window_s: 60` (27 December 2026, R2.4):** measured at 10, 30, 60 and 120 s on the full recording;
+  60 s keeps Pack 2 circling (1,141 points against 1,087 in file mode) while suppressing the 170 s steady 1.88 kHz
+  tone by 89% (1,129 -> 120). The two audio defaults still wait for R6.
 
 ## R1.2 · The analysis band default stays 600 to 5600 Hz for now
 
@@ -167,6 +170,9 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   12 kHz, mark above 6 kHz as low confidence) is R2.4's, with the golden regenerated there on purpose.
 - **Revisit at:** R2.4.
 - **Deferred (8 December 2026, R1 close):** to R2.4.
+- **Changed (27 December 2026, R2.4):** default is now 600 to 12000 Hz, with `testdata/fixture_points.bin` regenerated
+  (1,801 points, 11 above 6 kHz) and `testdata/fixture_points_reference.csv` still pinned at `examples/go`'s 5600 Hz
+  band. See "R2.4 · Default band is 600 to 12000 Hz".
 
 ## R1.2 · The FFT size is given at 48 kHz and scaled
 
@@ -388,3 +394,67 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   not match its count.
 - **Not done:** no fsync. After a power cut the file could be damaged; it can be rebuilt from the recording.
 - **Revisit at:** R5, where the UI shows points as chunks arrive: those come from `Stream`, not from this file.
+
+## R2.4 · Default band is 600 to 12000 Hz; low confidence is derived from `freq_hz`
+
+- **Decided (27 December 2026, R2.4):**
+  - `ambi.DefaultParams` and `internal/config/defaults.yaml` now analyse up to 12 kHz (`SPEC.md` 5.3).
+  - Lower confidence above spatial aliasing (`SpatialAliasingHz = 6000`, `GOTCHAS.md` 21) is derived from `Point.Freq`
+    via `Point.LowConfidence()` (`p.Freq > 6000`), not stored as a separate flag byte in `points.bin`.
+  - `testdata/fixture_points_reference.csv` stays pinned to `examples/go`'s 600 to 5600 Hz band (1,790 points bit for
+    bit), while `testdata/fixture_points.bin` is regenerated at the 12 kHz default (1,801 points, 11 above 6 kHz).
+- **Why:** `points.bin` is fixed at 12 bytes by `SPEC.md` section 6 and already carries `freq_hz`. Deriving the flag
+  keeps one source of truth and makes it impossible for the flag and frequency to disagree. At 48 kHz / N=4096 bin 512
+  is 6000.0 Hz exact and bin 513 is 6011.7 Hz, so 1 Hz rounding in `points.bin` preserves `LowConfidence()` for every
+  point.
+- **Measured:** on the fixture, 1,801 points (11 above 6 kHz, 0.6%); 1 point below 5.6 kHz was displaced by the
+  `TopPerFrame` cap at 13.843 s, and all 16 README half-second bearings still match. On the full recording, 176,791
+  points (10,599 above 6 kHz, 6.0%).
+- **Revisit if:** the H3-VR's real spatial-aliasing limit is measured and differs materially from 6 kHz, or another
+  cause of low confidence (not a function of frequency) is added.
+
+## R2.4 · Sliding-window median uses a clamped window and the same power histogram
+
+- **Decided (27 December 2026, R2.4):**
+  - `ambi.Params.MedianWindowS` selects the mode: `0` is whole-file (pass 1), `> 0` is a sliding window of that width
+    in seconds (refused if narrower than 3 frames). `internal/config` maps `analysis.median: "window"` +
+    `median_window_s` to `MedianWindowS`, and `"file"` to `0`.
+  - Each frame `f` takes the per-bin median over `[lo, hi)` of constant width `min(winFrames, nfr)` centred on `f` and
+    clamped to `[0, nfr)`, so start and end frames keep a full background sample rather than shrinking to half-width.
+    When `winFrames >= nfr`, analysis runs pass 1 at stride 1; otherwise each pass-2 chunk computes its window medians
+    independently with a per-bin sliding cursor over the same 0.05 dB power histogram (no pass 1).
+  - `analysis.median_window_s` stays `60` s, now measured on the recording (resolving the R1.2 "not measured" note).
+- **Why:** one histogram model makes window mode byte-identical to file mode (stride 1) when the window covers the
+  file, and independent chunks keep output byte-identical across chunk sizes and worker counts.
+- **Measured:**
+  - Fixture (25 s, circling 5 to 21 s, moving off 21 to 25 s):
+    - File (25 s): 1,801 total (`0..5 s`: 167, `5..21 s`: 1,559, `21..25 s`: 75; >6 kHz: 11).
+    - Window 10 s: 1,632 total (`0..5 s`: 125, `5..21 s`: 1,399, `21..25 s`: 108; >6 kHz: 28).
+    - Window 5 s: 1,588 total (`0..5 s`: 181, `5..21 s`: 1,292, `21..25 s`: 115; >6 kHz: 18).
+    - Short windows track the continuous circling (fewer points in 5 to 21 s and overall) and exclude it in the quiet
+      tail (more points in 21 to 25 s).
+  - Full recording (37.2 min, local copy, 8 workers):
+
+    | Mode | Total | >6 kHz | Pack 2 circle (802..818 s) | 1.88 kHz tone (1826..1996 s) | Time | Peak heap |
+    |---|---|---|---|---|---|---|
+    | file | 176,791 | 10,599 (6.0%) | 1,087 | 1,129 | 2.2 s | 104 MB |
+    | window 10 s | 158,696 | 8,500 (5.4%) | 980 | 115 | 2.5 s | 363 MB |
+    | window 30 s | 164,263 | 8,405 (5.1%) | 1,110 | 112 | 3.3 s | 360 MB |
+    | window 60 s | 166,277 | 8,263 (5.0%) | 1,141 | 120 | 4.1 s | 372 MB |
+    | window 120 s | 167,662 | 8,521 (5.1%) | 1,130 | 128 | 5.4 s | 391 MB |
+
+  - 60 s preserves and slightly lifts the 17 s circling (`1,087 -> 1,141`), suppresses the 170 s steady 1.88 kHz tone
+    by 89% (`1,129 -> 120`), and runs locally in 4.1 s.
+- **Revisit if:** window mode is used over a slow network share with a very wide window (each chunk reads its own halo),
+  or if a user wants to follow a long steady tone in window mode (a wider window or `median: file` keeps it).
+
+## R2.4 · File mode streams pass 2 through a 3-frame ring buffer
+
+- **Decided (27 December 2026, R2.4):** pass 2's file mode keeps only 3 raw frames and 1 smoothed frame per worker
+  instead of two full 600-frame grids; window mode keeps the raw chunk (to reuse power without re-FFTing) and 1
+  smoothed frame.
+- **Why:** doubling the band to 12 kHz (427 -> 973 bins) pushed 8-worker peak live heap on the full recording to
+  477 MB, failing `TestPeakMemoryDoesNotGrowWithTheFile` against the 1-chunk fixture (81 MB). The 3-frame ring drops
+  8-worker file-mode peak heap to 105.5 MB (75.7 MB on the fixture; pass) with no change to any number or runtime.
+- **Revisit if:** window mode's ~370 MB heap across 8 workers matters on Matt's PC (R8.2).
+

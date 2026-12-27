@@ -46,6 +46,10 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 		{"empty band", "band", 4, 48000, h3vr, bad(func(p *Params) { p.FLo, p.FHi = 2000, 1000 })},
 		{"band past Nyquist", "band", 4, 48000, h3vr, bad(func(p *Params) { p.FHi = 30000 })},
 		{"band under a bin", "narrower than one FFT bin", 4, 48000, h3vr, bad(func(p *Params) { p.FLo, p.FHi = 1000, 1005 })},
+		{"negative median window", "median window", 4, 48000, h3vr, bad(func(p *Params) { p.MedianWindowS = -5 })},
+		{"NaN median window", "median window", 4, 48000, h3vr, bad(func(p *Params) { p.MedianWindowS = math.NaN() })},
+		{"infinite median window", "median window", 4, 48000, h3vr, bad(func(p *Params) { p.MedianWindowS = math.Inf(1) })},
+		{"window under 3 frames", "fewer than 3 frames", 4, 48000, h3vr, bad(func(p *Params) { p.MedianWindowS = 0.1 })},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -57,6 +61,40 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Points above SpatialAliasingHz (6 kHz) are lower confidence (GOTCHAS.md 21),
+// and the flag survives a points.bin round trip because it comes from Freq.
+func TestPointLowConfidence(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		freq float32
+		want bool
+	}{
+		{600, false}, {5999, false}, {SpatialAliasingHz, false}, {SpatialAliasingHz + 0.1, true}, {12000, true},
+	} {
+		if got := (Point{Freq: c.freq}).LowConfidence(); got != c.want {
+			t.Errorf("%.1f Hz: LowConfidence %v, want %v", c.freq, got, c.want)
+		}
+	}
+	pts := mustFixturePoints(t)
+	back, err := ReadPoints(writePoints(t, pts), PointLevelMinDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var low int
+	for i, p := range pts {
+		if p.LowConfidence() {
+			low++
+		}
+		if p.LowConfidence() != back[i].LowConfidence() {
+			t.Errorf("point %d (%.1f Hz -> %.1f Hz): LowConfidence changed across points.bin", i, p.Freq, back[i].Freq)
+		}
+	}
+	if low == 0 {
+		t.Error("expected low-confidence points above 6 kHz on the fixture at default 12 kHz band")
+	}
+	t.Logf("fixture at default 12 kHz: %d points, %d above %d Hz (low confidence)", len(pts), low, SpatialAliasingHz)
 }
 
 // planeWave is a 16-bit A-format recording of a 1 kHz tone arriving from

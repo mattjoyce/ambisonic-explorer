@@ -21,7 +21,7 @@ func (c Config) Check() error {
 			errs = append(errs, fmt.Errorf("%s is %v: %s", key, val, want))
 		}
 	}
-	bad(a.FLoHz < 0 || a.FHiHz <= a.FLoHz, "analysis.f_lo_hz to f_hi_hz", fmt.Sprintf("%g to %g Hz", a.FLoHz, a.FHiHz),
+	bad(!(a.FLoHz >= 0 && a.FHiHz > a.FLoHz && !math.IsInf(a.FHiHz, 0)), "analysis.f_lo_hz to f_hi_hz", fmt.Sprintf("%g to %g Hz", a.FLoHz, a.FHiHz),
 		"set a band with 0 <= f_lo_hz < f_hi_hz")
 	bad(a.SNRdB < 0, "analysis.snr_db", a.SNRdB, "set 0 or more (10 worked)")
 	bad(a.MinDirect <= 0 || a.MinDirect > 1, "analysis.min_direct", a.MinDirect, "set a value in (0, 1] (0.7 worked)")
@@ -31,7 +31,7 @@ func (c Config) Check() error {
 		"set a power of two from 256 to 65536 (4096 worked)")
 	bad(a.Median != "file" && a.Median != "window", "analysis.median", strconv.Quote(a.Median), `set "file" or "window"`)
 	bad(a.MedianStride < 1, "analysis.median_stride", a.MedianStride, "set 1 (every frame) or more")
-	bad(a.MedianWindowS <= 0, "analysis.median_window_s", a.MedianWindowS, "set a positive number of seconds")
+	bad(!(a.MedianWindowS > 0 && !math.IsInf(a.MedianWindowS, 0)), "analysis.median_window_s", a.MedianWindowS, "set a positive number of seconds")
 	bad(t.F0LoHz <= 0 || t.F0HiHz <= t.F0LoHz, "tracker.f0_lo_hz to f0_hi_hz", fmt.Sprintf("%g to %g Hz", t.F0LoHz, t.F0HiHz),
 		"set a range with 0 < f0_lo_hz < f0_hi_hz")
 	if _, err := t.Excludes(); err != nil {
@@ -80,14 +80,19 @@ func (t Tracker) Excludes() ([]Range, error) {
 // length keeps the window's duration: fft_size_at_48k scaled to the rate and
 // rounded to a power of two.
 func (a Analysis) Params(sampleRate int) ambi.Params {
+	var winS float64
+	if a.Median == "window" {
+		winS = a.MedianWindowS
+	}
 	return ambi.Params{
-		N:            ambi.NearestPow2(a.FFTSizeAt48k * sampleRate / 48000),
-		Hop:          int(math.Round(float64(sampleRate) / a.FrameRateHz)),
-		FLo:          a.FLoHz,
-		FHi:          a.FHiHz,
-		SNRdB:        a.SNRdB,
-		MinDirect:    a.MinDirect,
-		TopPerFrame:  a.Top,
-		MedianStride: a.MedianStride,
+		N:             ambi.NearestPow2(a.FFTSizeAt48k * sampleRate / 48000),
+		Hop:           int(math.Round(float64(sampleRate) / a.FrameRateHz)),
+		FLo:           a.FLoHz,
+		FHi:           a.FHiHz,
+		SNRdB:         a.SNRdB,
+		MinDirect:     a.MinDirect,
+		TopPerFrame:   a.Top,
+		MedianStride:  a.MedianStride,
+		MedianWindowS: winS,
 	}
 }

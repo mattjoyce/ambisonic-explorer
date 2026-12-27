@@ -44,25 +44,27 @@ func (e *exactMedian) medians() []float32 {
 	return med
 }
 
-// exactPoints analyses the fixture as the reference did: exact medians over
-// every frame. chunk is the pass-2 chunk in frames (0: the default).
+// exactPoints analyses the fixture as examples/go did: exact medians over
+// every frame, at the reference's 600 to 5600 Hz band. chunk is the pass-2
+// chunk in frames (0: the default).
 func exactPoints(t *testing.T, chunk int) []Point {
 	t.Helper()
-	return fixtureRun(t, &exactMedian{}, 1, chunk, 0)
+	p := DefaultParams(48000)
+	p.FHi = 5600
+	p.MedianStride = 1
+	return fixtureRun(t, &exactMedian{}, p, chunk, 0)
 }
 
-// fixtureRun analyses the fixture at default settings with medians from m
-// (nil: the histogram), sampled every stride frames, in chunks of chunk
-// frames (0: the default), on workers goroutines (0: one per CPU).
-func fixtureRun(t *testing.T, m medianer, stride, chunk, workers int) []Point {
+// fixtureRun analyses the fixture with params p and medians from m (nil: the
+// histogram when pass 1 runs), in chunks of chunk frames (0: the default), on
+// workers goroutines (0: one per CPU).
+func fixtureRun(t *testing.T, m medianer, p Params, chunk, workers int) []Point {
 	t.Helper()
 	r := mustOpen(t, fixtureWAV)
 	l, err := r.Info().Layout()
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := DefaultParams(r.Info().SampleRate)
-	p.MedianStride = stride
 	a, err := newAnalysis(r, l, p, workers)
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +72,7 @@ func fixtureRun(t *testing.T, m medianer, stride, chunk, workers int) []Point {
 	if chunk > 0 {
 		a.chunk = chunk
 	}
-	if m == nil {
+	if m == nil && (a.winFrames == 0 || a.winFrames >= a.nfr) {
 		m = newHistogram(a.nb)
 	}
 	var pts []Point
@@ -112,7 +114,9 @@ func onlyIn(a, b []Point) []Point {
 // logged.
 func TestHistogramMedianMovesOnlyThresholdPoints(t *testing.T) {
 	t.Parallel()
-	exact, hist := exactPoints(t, 0), fixtureRun(t, nil, 1, 0, 0)
+	p := DefaultParams(48000)
+	p.MedianStride = 1
+	exact, hist := fixtureRun(t, &exactMedian{}, p, 0, 0), fixtureRun(t, nil, p, 0, 0)
 	threshold := DefaultParams(48000).SNRdB
 	nearThreshold := map[float64]bool{} // frames with a point within 0.05 dB of the threshold
 	for _, p := range slices.Concat(exact, hist) {
@@ -316,24 +320,33 @@ func encode(t *testing.T, pts []Point) []byte {
 }
 
 // The output is byte-identical for 1, 2 and 8 workers (card R2.2), with
-// small chunks so the fixture's 249 frames make many of them, for both the
-// histogram and the exact medians, whose frames arrive in any order.
+// small chunks so the fixture's 249 frames make many of them, for the
+// histogram, the exact medians and the sliding-window median.
 func TestOutputDoesNotDependOnWorkers(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		name  string
 		exact bool
+		winS  float64
 		chunk int
-	}{{"histogram, chunk 7", false, 7}, {"histogram, chunk 1", false, 1}, {"exact, chunk 7", true, 7}} {
+	}{
+		{"histogram, chunk 7", false, 0, 7},
+		{"histogram, chunk 1", false, 0, 1},
+		{"exact, chunk 7", true, 0, 7},
+		{"window 5s, chunk 7", false, 5, 7},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
+			p := DefaultParams(48000)
+			p.MedianStride = 1
+			p.MedianWindowS = c.winS
 			var want []byte
 			for _, w := range []int{1, 2, 8} {
 				var m medianer
 				if c.exact {
 					m = &exactMedian{}
 				}
-				got := encode(t, fixtureRun(t, m, 1, c.chunk, w))
+				got := encode(t, fixtureRun(t, m, p, c.chunk, w))
 				if want == nil {
 					want = got
 					continue

@@ -51,11 +51,11 @@ func mustFixturePoints(t *testing.T) []Point {
 	return pts
 }
 
-// With exact medians, the streaming passes must give the reference
-// package's points exactly, whatever the chunk size: chunk joins drop and
-// double nothing (card R2.1). The CSV was written by examples/go's Analyse
-// (card R0.2). If this fails after a deliberate change to the maths, say why
-// in the card and regenerate it.
+// With exact medians at the reference's 600 to 5600 Hz band, the streaming
+// passes must give the reference package's points exactly, whatever the chunk
+// size: chunk joins drop and double nothing (card R2.1). The CSV was written
+// by examples/go's Analyse (card R0.2). If this fails after a deliberate
+// change to the maths, say why in the card and regenerate it.
 func TestFixtureMatchesReference(t *testing.T) {
 	t.Parallel()
 	ref := readReference(t)
