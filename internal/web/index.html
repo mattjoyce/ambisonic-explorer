@@ -63,6 +63,17 @@ details summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}
 #marks button{font-size:12px}
 #t{flex:1;min-width:160px}
 #note{color:var(--dim);font-size:11.5px}
+.listenBox{border-top:1px solid var(--line);padding-top:8px;display:flex;flex-direction:column;gap:6px}
+.listenHead{display:flex;justify-content:space-between;align-items:baseline;font-size:12px;color:var(--dim)}
+.listenHead strong{color:var(--ink);font-weight:600}
+#audAim{font:11.5px/1.35 var(--mono);color:var(--high)}
+#audState{display:none;font:11.5px/1.35 var(--mono);padding:4px 6px;border-radius:4px;border:1px solid var(--line);background:#12202d}
+#audState.warn{display:block;border-color:#6b5320;color:var(--warn);background:rgba(52,38,10,.7)}
+#audState.err{display:block;border-color:var(--err);color:var(--err);background:rgba(60,16,22,.85)}
+#audState.info{display:block;border-color:#2d5672;color:var(--high)}
+.chkRow{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim);cursor:pointer;user-select:none}
+.gainRow{display:flex;align-items:center;gap:6px}
+.gainRow input[type=range]{flex:1}
 #fail{position:absolute;inset:0;display:none;align-items:center;justify-content:center;padding:24px;text-align:center}
 </style>
 </head>
@@ -77,6 +88,28 @@ details summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}
     <div id="statusProg"><i id="statusBar"></i></div>
   </div>
   <div id="problems" role="status"></div>
+
+  <div class="listenBox" aria-label="Listen">
+    <div class="listenHead"><strong>Listen</strong><span id="audGainv">Gain: auto</span></div>
+    <div class="seg" role="group" aria-label="Listening mode">
+      <button id="audOmni" type="button" aria-pressed="true">Omni</button>
+      <button id="audStereoW" type="button" aria-pressed="false">Stereo W</button>
+      <button id="audStereoN" type="button" aria-pressed="false">Stereo N</button>
+      <button id="audBeam" type="button" aria-pressed="false">Beam</button>
+    </div>
+    <div id="audAim">Listening omni (W channel) · click sphere to aim beam</div>
+    <div id="audState" role="status" aria-live="polite"></div>
+    <div class="row"><label for="audPattern">Beam pattern <b id="audPatternv">0.50 (cardioid)</b></label><input id="audPattern" type="range" min="0.25" max="1" step="0.05" value="0.5"></div>
+    <div class="row"><label for="audHp">High-pass <b id="audHpv">150 Hz</b></label><input id="audHp" type="range" min="0" max="500" step="10" value="150"></div>
+    <label class="chkRow"><input id="audMatchPitch" type="checkbox"> Match pitch filter (band-pass)</label>
+    <div class="row">
+      <label for="audGain">Gain <b id="audGainCtrl">Auto</b></label>
+      <div class="gainRow">
+        <button id="audGainAuto" class="btn" type="button" aria-pressed="true">Auto</button>
+        <input id="audGain" type="range" min="-12" max="36" step="0.5" value="0" aria-label="Manual gain in dB">
+      </div>
+    </div>
+  </div>
 
   <div class="key"><span>600 Hz</span><i></i><span>6 kHz+</span></div>
   <div class="row"><label for="win">Trail length <b id="winv"></b></label><input id="win" type="range" min="0" max="100" value="38"></div>
@@ -105,7 +138,7 @@ details summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}
   <div id="read" aria-live="off"></div>
 
   <p class="honest"><strong>Direction is measured. Distance is not.</strong>
-    <small>"Louder = closer" is a guess assuming constant loudness. Bearings are relative to the mic's front.</small>
+    <small>"Louder = closer" is a guess assuming constant loudness. First-order beam listens toward a direction (~6 dB directivity), not isolating it. Bearings are relative to the mic's front.</small>
   </p>
 
   <details>
@@ -142,9 +175,16 @@ details summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}
     <span id="clock">00:00.0</span>
     <input id="t" type="range" min="0" max="1" step="0.1" value="0" aria-label="Time in the recording">
     <label for="speed" class="key">Speed
-      <select id="speed"><option value="1">1×</option><option value="4" selected>4×</option><option value="16">16×</option><option value="60">60×</option></select>
+      <select id="speed">
+        <option value="0.5">0.5× (sound)</option>
+        <option value="1" selected>1× (sound)</option>
+        <option value="2">2× (sound)</option>
+        <option value="4">4× (silent)</option>
+        <option value="16">16× (silent)</option>
+        <option value="60">60× (silent)</option>
+      </select>
     </label>
-    <span id="note">Space plays (visual scrub; audio arrives in R6), arrow keys step 5 s.</span>
+    <span id="note">Space plays with sound, arrow keys step 5 s, click sphere to steer beam.</span>
   </div>
 </section>
 
@@ -152,6 +192,7 @@ details summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}
 
 <script src="/vendor/three.min.js"></script>
 <script src="/vendor/OrbitControls.js"></script>
+<script src="/player.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

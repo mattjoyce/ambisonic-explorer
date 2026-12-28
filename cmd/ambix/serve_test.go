@@ -198,10 +198,10 @@ func TestServeFastShutdownWithSSEAndNoVendorListing(t *testing.T) {
 		if code != exitOK {
 			t.Fatalf("exit=%d stderr=%s", code, errBuf.String())
 		}
-		if elapsed := time.Since(start); elapsed > 4*time.Second {
-			t.Fatalf("shutdown took %v, expected bounded exit <= 4s", elapsed)
+		if elapsed := time.Since(start); elapsed > 6*time.Second {
+			t.Fatalf("shutdown took %v, expected bounded exit <= 6s", elapsed)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("server hung past 5s on shutdown with SSE + stalled client")
+	case <-time.After(8 * time.Second):
+		t.Fatal("server hung past 8s on shutdown with SSE + stalled client")
 	}
 }

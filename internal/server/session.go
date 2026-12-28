@@ -59,6 +59,16 @@ type FileResponse struct {
 	Problems      []string          `json:"problems"`
 	Cache         CacheInfo         `json:"cache"`
 	Markers       cache.MarkersData `json:"markers"`
+	Audio         AudioInfo         `json:"audio"`
+}
+
+// AudioInfo reports the active audio defaults and cached per-file auto-gain
+// (once computed) for the open recording.
+type AudioInfo struct {
+	HighpassHz         float64  `json:"highpass_hz"`
+	AutoGainPercentile float64  `json:"auto_gain_percentile"`
+	LimitDBFS          float64  `json:"limit_dbfs"`
+	AutoGainDB         *float64 `json:"auto_gain_db,omitempty"`
 }
 
 // FileFormatInfo summarises the recording's audio format.
@@ -111,6 +121,17 @@ type session struct {
 	appVersion string
 	markersErr error
 
+	// audioCtx is canceled when the session stops or closes so any blocked
+	// /api/audio render or auto-gain estimation unblocks promptly.
+	audioCtx    context.Context
+	audioCancel context.CancelFunc
+
+	// autoGainMu serialises and caches per-file EstimateAutoGain so chunked
+	// audio playback computes auto-gain at most once per recording.
+	autoGainMu    sync.Mutex
+	autoGainReady bool
+	autoGainDB    float64
+
 	// Ref-counting ensures reader is closed only after all in-flight HTTP
 	// handlers and background analysis goroutines finish.
 	refMu  sync.Mutex
@@ -154,21 +175,24 @@ func newSession(id, path string, r *ambi.Reader, info ambi.Info, layout ambi.Lay
 	folder cache.Folder, fp cache.SourceFingerprint, loaded config.Loaded, appVersion string,
 	markers cache.MarkersData, markersErr error,
 ) *session {
+	audioCtx, audioCancel := context.WithCancel(context.Background())
 	s := &session{
-		id:         id,
-		path:       path,
-		reader:     r,
-		info:       info,
-		layout:     layout,
-		folder:     folder,
-		fp:         fp,
-		loaded:     loaded,
-		appVersion: appVersion,
-		markers:    markers,
-		markersErr: markersErr,
-		refs:       1, // held by Server until close()
-		state:      "idle",
-		subs:       make(map[chan AnalysisEvent]struct{}),
+		id:          id,
+		path:        path,
+		reader:      r,
+		info:        info,
+		layout:      layout,
+		folder:      folder,
+		fp:          fp,
+		loaded:      loaded,
+		appVersion:  appVersion,
+		markers:     markers,
+		markersErr:  markersErr,
+		audioCtx:    audioCtx,
+		audioCancel: audioCancel,
+		refs:        1, // held by Server until close()
+		state:       "idle",
+		subs:        make(map[chan AnalysisEvent]struct{}),
 	}
 	s.wg.Add(1)
 	return s
@@ -197,6 +221,7 @@ func (s *session) release() {
 }
 
 func (s *session) stopStreams() {
+	s.audioCancel()
 	s.mu.Lock()
 	cancel := s.cancelRun
 	s.subsClosed = true
@@ -221,6 +246,8 @@ func (s *session) close() {
 	done := s.refs == 0
 	s.refMu.Unlock()
 
+	s.audioCancel()
+
 	s.startMu.Lock()
 	s.cancelCurrentRun()
 	s.startMu.Unlock()
@@ -241,6 +268,42 @@ func (s *session) close() {
 	} else {
 		s.wg.Wait()
 	}
+}
+
+func (s *session) ensureAutoGain(ctx context.Context) (float64, error) {
+	s.mu.RLock()
+	if s.autoGainReady {
+		g := s.autoGainDB
+		s.mu.RUnlock()
+		return g, nil
+	}
+	s.mu.RUnlock()
+
+	s.autoGainMu.Lock()
+	defer s.autoGainMu.Unlock()
+
+	s.mu.RLock()
+	if s.autoGainReady {
+		g := s.autoGainDB
+		s.mu.RUnlock()
+		return g, nil
+	}
+	s.mu.RUnlock()
+
+	audioCfg := s.loaded.Config.Audio
+	g, err := ambi.EstimateAutoGain(ctx, s.reader, s.layout, ambi.AutoGainParams{
+		HighpassHz: audioCfg.HighpassHz,
+		Percentile: audioCfg.AutoGainPercentile,
+		LimitDBFS:  audioCfg.LimitDBFS,
+	})
+	if err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	s.autoGainDB = g
+	s.autoGainReady = true
+	s.mu.Unlock()
+	return g, nil
 }
 
 func (s *session) cancelCurrentRun() {
@@ -510,11 +573,9 @@ func (s *session) statusLocked() AnalysisStatus {
 
 func (s *session) fileResponse() FileResponse {
 	s.mu.RLock()
-	cacheHit := s.cacheHit
-	cacheReason := s.cacheReason
-	state := s.state
-	markers := s.markers
-	markersErr := s.markersErr
+	cacheHit, cacheReason, state := s.cacheHit, s.cacheReason, s.state
+	markers, markersErr := s.markers, s.markersErr
+	autoGainReady, autoGainDB := s.autoGainReady, s.autoGainDB
 	s.mu.RUnlock()
 
 	probs := make([]string, 0, len(s.info.Problems)+1)
@@ -561,7 +622,22 @@ func (s *session) fileResponse() FileResponse {
 			State:    state,
 		},
 		Markers: markers,
+		Audio:   s.audioInfoSummary(autoGainReady, autoGainDB),
 	}
+}
+
+func (s *session) audioInfoSummary(autoGainReady bool, autoGainDB float64) AudioInfo {
+	audioCfg := s.loaded.Config.Audio
+	info := AudioInfo{
+		HighpassHz:         audioCfg.HighpassHz,
+		AutoGainPercentile: audioCfg.AutoGainPercentile,
+		LimitDBFS:          audioCfg.LimitDBFS,
+	}
+	if autoGainReady {
+		g := autoGainDB
+		info.AutoGainDB = &g
+	}
+	return info
 }
 
 func (s *session) subscribe() (chan AnalysisEvent, AnalysisStatus) {

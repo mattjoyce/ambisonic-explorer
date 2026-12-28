@@ -318,6 +318,12 @@ func planRender(ctx context.Context, r *Reader, l Layout, p RenderParams) (*rend
 	}, nil
 }
 
+// Validate checks that p's audio rendering parameters (mode, beam angles,
+// pattern, filter cutoffs, gain, limiter) are valid for info.
+func (p RenderParams) Validate(info Info) error {
+	return p.check(info)
+}
+
 // Render mixes, filters, gains and limits [p.From, p.To] into 16-bit PCM in
 // memory (suited for short chunks such as HTTP audio streaming). For long
 // exports to disk use RenderToWAV, which streams in fixed memory.
@@ -325,6 +331,51 @@ func planRender(ctx context.Context, r *Reader, l Layout, p RenderParams) (*rend
 // join bit-for-bit identically at every sample rate.
 func Render(ctx context.Context, r *Reader, l Layout, p RenderParams) (RenderedAudio, error) {
 	rp, err := planRender(ctx, r, l, p)
+	if err != nil {
+		return RenderedAudio{}, err
+	}
+	out := make([]int16, 0, rp.nFrames*rp.nCh)
+	stats, err := rp.streamPCM16(ctx, r, p, func(blk []int16) error {
+		out = append(out, blk...)
+		return nil
+	})
+	if err != nil {
+		return RenderedAudio{}, err
+	}
+	return RenderedAudio{Samples: out, RenderStats: stats}, nil
+}
+
+// RenderFrames renders [startFrame, min(startFrame+frames, info.Frames)) using
+// exact integer frame indices with no float-to-sample rounding (Fable R4.3
+// lesson #2). Adjacent integer-frame renders with the same GainDB join
+// bit-for-bit identically at every sample rate.
+func RenderFrames(ctx context.Context, r *Reader, l Layout, p RenderParams, startFrame int64, frames int) (RenderedAudio, error) {
+	ch, err := l.capsuleChannels()
+	if err != nil {
+		return RenderedAudio{}, err
+	}
+	info := r.Info()
+	if info.Frames <= 0 {
+		return RenderedAudio{}, errors.New("recording has no audio frames")
+	}
+	if startFrame < 0 || startFrame >= info.Frames {
+		return RenderedAudio{}, fmt.Errorf("start_frame %d is outside recording [0, %d)", startFrame, info.Frames)
+	}
+	if frames <= 0 {
+		return RenderedAudio{}, fmt.Errorf("frames %d must be positive", frames)
+	}
+	p.From = 0
+	p.To = 0
+	if err := p.check(info); err != nil {
+		return RenderedAudio{}, err
+	}
+	endSample := min(startFrame+int64(frames), info.Frames)
+	nCh := modeChannels(p.Mode)
+	totalSamples := (endSample - startFrame) * int64(nCh)
+	if totalSamples > maxRIFFSamples {
+		return RenderedAudio{}, errors.New("rendered audio exceeds 4 GB RIFF WAV limit: render a shorter range")
+	}
+	rp, err := finalizeRenderPlan(ctx, r, l, p, ch, info, startFrame, endSample, nCh)
 	if err != nil {
 		return RenderedAudio{}, err
 	}

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -32,7 +33,8 @@ type Options struct {
 // session at a time. Switching recordings via POST /api/open cancels any
 // running analysis on the previous session cleanly.
 type Server struct {
-	opts Options
+	opts      Options
+	renderSem chan struct{}
 
 	openMu  sync.Mutex
 	mu      sync.RWMutex
@@ -49,7 +51,11 @@ func New(opts Options) *Server {
 	if opts.FallbackDir == "" {
 		opts.FallbackDir = opts.Loaded.Config.Cache.FallbackDir
 	}
-	return &Server{opts: opts}
+	slots := max(2, min(4, runtime.NumCPU()))
+	return &Server{
+		opts:      opts,
+		renderSem: make(chan struct{}, slots),
+	}
 }
 
 // ListenLoopback binds a TCP listener on a loopback address only. Any host
@@ -223,6 +229,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/analysis", s.handleAnalysisPost)
 	mux.HandleFunc("GET /api/analysis/events", s.handleAnalysisEvents)
 	mux.HandleFunc("GET /api/points", s.handlePoints)
+	mux.HandleFunc("GET /api/audio", s.handleAudio)
 	mux.HandleFunc("GET /api/markers", s.handleMarkersGet)
 	mux.HandleFunc("PUT /api/markers", s.handleMarkersPut)
 

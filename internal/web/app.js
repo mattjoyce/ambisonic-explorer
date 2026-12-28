@@ -185,8 +185,35 @@
   bearing.visible = false;
   scene.add(bearing);
 
+  /* ---- 3D beam aim marker (R6.3) ---- */
+  var beamGroup = new THREE.Group();
+  var beamLine = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, 1)]),
+    new THREE.LineBasicMaterial({ color: 0x35d0ff, transparent: true, opacity: 0.9 })
+  );
+  var beamRingPts = [];
+  for (var bk = 0; bk <= 48; bk++) {
+    var bth = (bk / 48) * 2 * Math.PI;
+    beamRingPts.push(new THREE.Vector3(Math.cos(bth), Math.sin(bth), 0));
+  }
+  var beamReticle = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints(beamRingPts),
+    new THREE.LineBasicMaterial({ color: 0x35d0ff, transparent: true, opacity: 0.95 })
+  );
+  var beamDot = new THREE.Mesh(
+    new THREE.SphereGeometry(0.028, 12, 10),
+    new THREE.MeshBasicMaterial({ color: 0xffcf5c })
+  );
+  beamGroup.add(beamLine);
+  beamGroup.add(beamReticle);
+  beamGroup.add(beamDot);
+  beamGroup.visible = false;
+  scene.add(beamGroup);
+
   /* ---- state ---- */
   var DUR = 1;
+  var fileSampleRate = 48000;
+  var fileTotalFrames = 48000;
   var now = 0;
   var playing = false;
   var flip = 1;
@@ -200,6 +227,22 @@
   var sse = null;
   var fetchInFlight = false;
   var fetchQueued = false;
+
+  /* ---- listening state (R6.1-R6.4) ---- */
+  var audioMode = "omni"; // omni | stereo-wide | stereo-narrow | beam
+  var beamAz = 0;         // mic-frame azimuth deg (positive left)
+  var beamEl = 0;         // elevation deg (positive up)
+  var beamPattern = 0.5;
+  var audioHp = 150;
+  var audioMatchPitch = false;
+  var audioAutoGain = true;
+  var audioManualGainDB = 0;
+  var audioAppliedGainDB = null;
+  var audioLimited = 0;
+  var audioSpeed = 1;
+  var sliderDragging = false;
+  var lastSyncDiffMs = 0;
+  var maxSyncDiffMs = 0;
 
   /* ---- binary AMBP v1 decoder (16-byte header + 12-byte records) ---- */
   function decodeAMBP(arrayBuf, lMin) {
@@ -428,12 +471,351 @@
     drawStrip();
   }
 
+  /* ---- listening & 3D beam reticle (R6.1-R6.4) ---- */
+  function isSoundSpeed(sp) {
+    return sp === 0.5 || sp === 1 || sp === 2;
+  }
+
+  function formatAzEl(azDeg, elDeg) {
+    var a = azDeg;
+    while (a > 180) a -= 360;
+    while (a < -180) a += 360;
+    var side = a >= 0 ? "left " : "right ";
+    var elSign = elDeg >= 0 ? "+" : "";
+    return side + Math.abs(a).toFixed(0) + "° · el " + elSign + elDeg.toFixed(0) + "°";
+  }
+
+  function patternLabel(p) {
+    if (p <= 0.27) return p.toFixed(2) + " (hypercardioid)";
+    if (Math.abs(p - 0.5) < 0.03) return p.toFixed(2) + " (cardioid)";
+    if (p >= 0.98) return p.toFixed(2) + " (omni)";
+    if (p < 0.5) return p.toFixed(2) + " (supercardioid)";
+    return p.toFixed(2) + " (subcardioid)";
+  }
+
+  function updateBeamMarker() {
+    var radAz = beamAz * Math.PI / 180;
+    var radEl = beamEl * Math.PI / 180;
+    var mx = Math.cos(radEl) * Math.cos(radAz);
+    var my = Math.cos(radEl) * Math.sin(radAz);
+    var mz = Math.sin(radEl);
+    var vx = mx * flip;
+    var vy = my * flip;
+    var vz = mz;
+
+    var dir = new THREE.Vector3(vx, vy, vz).normalize();
+    var linePos = beamLine.geometry.attributes.position;
+    linePos.setXYZ(1, dir.x, dir.y, dir.z);
+    linePos.needsUpdate = true;
+
+    beamDot.position.copy(dir);
+    beamReticle.position.copy(dir);
+    beamReticle.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+    var ringR = 0.08 + (beamPattern - 0.25) * 0.24;
+    beamReticle.scale.set(ringR, ringR, 1);
+    beamGroup.visible = audioMode === "beam";
+  }
+
+  function updateNoteText() {
+    var speedNote;
+    if (audioSpeed === 0.5 || audioSpeed === 2) {
+      speedNote = audioSpeed + "× with sound (pitch shifts with speed).";
+    } else if (!isSoundSpeed(audioSpeed)) {
+      speedNote = audioSpeed + "× silent scrub.";
+    } else {
+      speedNote = "Space plays with sound, arrows step 5 s, click sphere to steer beam.";
+    }
+    if (clockStartS !== null) {
+      var clkPrefix = clockIsRecorder
+        ? "Left: recording time. Right: recorder's own clock (may be off). "
+        : "Left: recording time. Right: real clock from markers.json. ";
+      $("note").textContent = clkPrefix + speedNote;
+    } else {
+      $("note").textContent = speedNote;
+    }
+  }
+
+  function updateGainReadout() {
+    var appliedTxt;
+    if (audioAutoGain) {
+      if (typeof audioAppliedGainDB === "number" && isFinite(audioAppliedGainDB)) {
+        appliedTxt = "Auto (" + (audioAppliedGainDB >= 0 ? "+" : "") + audioAppliedGainDB.toFixed(1) + " dB)";
+      } else {
+        appliedTxt = "Auto (measured on Play)";
+      }
+      $("audGainCtrl").textContent = "Auto";
+    } else {
+      var g = audioManualGainDB;
+      appliedTxt = "Manual (" + (g >= 0 ? "+" : "") + g.toFixed(1) + " dB)";
+      $("audGainCtrl").textContent = (g >= 0 ? "+" : "") + g.toFixed(1) + " dB";
+    }
+    if (audioLimited > 0) {
+      appliedTxt += " · limiting";
+    }
+    $("audGainv").textContent = "Gain: " + appliedTxt;
+    $("audGainAuto").setAttribute("aria-pressed", audioAutoGain ? "true" : "false");
+    $("audGain").disabled = audioAutoGain;
+  }
+
+  function updateListenUI() {
+    $("audOmni").setAttribute("aria-pressed", audioMode === "omni" ? "true" : "false");
+    $("audStereoW").setAttribute("aria-pressed", audioMode === "stereo-wide" ? "true" : "false");
+    $("audStereoN").setAttribute("aria-pressed", audioMode === "stereo-narrow" ? "true" : "false");
+    $("audBeam").setAttribute("aria-pressed", audioMode === "beam" ? "true" : "false");
+
+    $("audPatternv").textContent = patternLabel(beamPattern);
+    $("audPattern").disabled = audioMode !== "beam";
+    $("audHpv").textContent = audioHp >= 20 ? audioHp + " Hz" : "off";
+
+    if (audioMode === "omni") {
+      $("audAim").textContent = "Listening omni (W channel) · click sphere to aim beam";
+    } else if (audioMode === "stereo-wide") {
+      $("audAim").textContent = "Listening stereo wide (±90°) · click sphere to aim beam";
+    } else if (audioMode === "stereo-narrow") {
+      $("audAim").textContent = "Listening stereo narrow (±45°) · click sphere to aim beam";
+    } else {
+      var dispAz = flip < 0 ? beamAz + 180 : beamAz;
+      $("audAim").textContent = "Listening toward " + formatAzEl(dispAz, beamEl) + " · click sphere to aim";
+    }
+    updateBeamMarker();
+    updateGainReadout();
+    updateNoteText();
+  }
+
+  function showAudioState(kind, text) {
+    var el = $("audState");
+    if (!text) {
+      el.className = "";
+      el.textContent = "";
+      return;
+    }
+    el.className = kind;
+    el.textContent = text;
+  }
+
+  function currentBandPass() {
+    if (!audioMatchPitch) return { bpLo: 0, bpHi: 0 };
+    var lo = +$("flo").value, hi = +$("fhi").value;
+    if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
+    if (hi - lo < 50) return { bpLo: 0, bpHi: 0 };
+    return { bpLo: lo, bpHi: hi };
+  }
+
+  function pushAudioParams(shouldSteer) {
+    var bp = currentBandPass();
+    player.setParams({
+      mode: audioMode,
+      az: beamAz,
+      el: beamEl,
+      pattern: beamPattern,
+      hp: audioHp >= 20 ? audioHp : 0,
+      bpLo: bp.bpLo,
+      bpHi: bp.bpHi,
+      autoGain: audioAutoGain,
+      gainDB: audioManualGainDB
+    }, shouldSteer);
+  }
+
+  var player = new window.AmbixPlayer({
+    onState: function (st, errMsg, rateWarn) {
+      if (st === "buffering") {
+        showAudioState("info", "Buffering audio…");
+      } else if (st === "stalled") {
+        showAudioState("warn", errMsg || "Audio stalled; retrying…");
+      } else if (st === "failed") {
+        playing = false;
+        $("play").textContent = "Play";
+        showAudioState("err", errMsg || "Audio playback failed.");
+      } else if (st === "ended") {
+        now = DUR;
+        playing = false;
+        $("play").textContent = "Play";
+        showAudioState("", "");
+        sync();
+      } else if (rateWarn) {
+        showAudioState("warn", rateWarn);
+      } else {
+        showAudioState("", "");
+      }
+    },
+    onGain: function (gainDB, isAuto, limited) {
+      audioAppliedGainDB = gainDB;
+      audioLimited = limited || 0;
+      if (isAuto && audioAutoGain) {
+        audioManualGainDB = Math.round(gainDB * 2) / 2;
+        $("audGain").value = Math.max(-12, Math.min(36, audioManualGainDB));
+      }
+      updateGainReadout();
+    },
+    onSessionConflict: function () {
+      playing = false;
+      $("play").textContent = "Play";
+      currentRunID = 0;
+      clearPoints();
+      bootstrap();
+    }
+  });
+  window.__AMBIX_PLAYER = player;
+
+  function setAudioMode(mode) {
+    audioMode = mode;
+    updateListenUI();
+    pushAudioParams(true);
+  }
+
+  function aimBeamMic(azDeg, elDeg) {
+    while (azDeg > 180) azDeg -= 360;
+    while (azDeg < -180) azDeg += 360;
+    beamAz = Math.round(azDeg * 10) / 10;
+    beamEl = Math.round(Math.max(-90, Math.min(90, elDeg)) * 10) / 10;
+    audioMode = "beam";
+    updateListenUI();
+    pushAudioParams(true);
+  }
+
+  $("audOmni").onclick = function () { setAudioMode("omni"); };
+  $("audStereoW").onclick = function () { setAudioMode("stereo-wide"); };
+  $("audStereoN").onclick = function () { setAudioMode("stereo-narrow"); };
+  $("audBeam").onclick = function () { setAudioMode("beam"); };
+
+  $("audPattern").addEventListener("input", function () {
+    beamPattern = +this.value;
+    updateListenUI();
+    pushAudioParams(true);
+  });
+  $("audHp").addEventListener("input", function () {
+    var v = +this.value;
+    audioHp = v < 20 ? 0 : v;
+    updateListenUI();
+    pushAudioParams(true);
+  });
+  $("audMatchPitch").addEventListener("change", function () {
+    audioMatchPitch = this.checked;
+    pushAudioParams(true);
+  });
+  $("audGainAuto").onclick = function () {
+    audioAutoGain = !audioAutoGain;
+    if (!audioAutoGain && typeof audioAppliedGainDB === "number" && isFinite(audioAppliedGainDB)) {
+      audioManualGainDB = Math.round(audioAppliedGainDB * 2) / 2;
+      $("audGain").value = Math.max(-12, Math.min(36, audioManualGainDB));
+    }
+    updateGainReadout();
+    pushAudioParams(true);
+  };
+  $("audGain").addEventListener("input", function () {
+    audioAutoGain = false;
+    audioManualGainDB = +this.value;
+    updateGainReadout();
+    pushAudioParams(true);
+  });
+
+  /* ---- click the sphere to steer (R6.3) ---- */
+  var raycaster = new THREE.Raycaster();
+  var unitSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 1.0);
+  var canvasDown = null;
+
+  function pickSphereDirection(clientX, clientY) {
+    var rect = renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    var clickX = clientX - rect.left;
+    var clickY = clientY - rect.top;
+
+    // 1. Prefer clicking directly on a visible point in the cloud (within 18 px).
+    var w = U.uWin.value;
+    var a = lower(now - w), b = lower(now + 0.05);
+    var lo = U.uFlo.value, hi = U.uFhi.value;
+    var minL = U.uMinL.value, minS = U.uMinSnr.value, minD = U.uMinDir.value;
+    var useRange = U.uRange.value > 0.5;
+    var lref = U.uLref.value;
+    var bestDist2 = 18 * 18;
+    var bestVec = null;
+    var tmpV = new THREE.Vector3();
+    for (var i = a; i < b; i++) {
+      if (F[i] < lo || F[i] > hi || L[i] < minL || S[i] < minS || D[i] < minD) continue;
+      var px = P[i * 3] * flip, py = P[i * 3 + 1] * flip, pz = P[i * 3 + 2];
+      var rad = useRange ? Math.max(0.3, Math.min(4.0, Math.pow(10, (lref - L[i]) / 40))) : 1.0;
+      tmpV.set(px * rad, py * rad, pz * rad).project(cam);
+      if (tmpV.z < -1 || tmpV.z > 1) continue;
+      var sx = (tmpV.x * 0.5 + 0.5) * rect.width;
+      var sy = (-tmpV.y * 0.5 + 0.5) * rect.height;
+      var d2 = (sx - clickX) * (sx - clickX) + (sy - clickY) * (sy - clickY);
+      if (d2 < bestDist2) {
+        bestDist2 = d2;
+        bestVec = new THREE.Vector3(px, py, pz).normalize();
+      }
+    }
+    if (bestVec) return bestVec;
+
+    // 2. Otherwise intersect the unit sphere directly under the cursor.
+    var ndc = new THREE.Vector2((clickX / rect.width) * 2 - 1, -(clickY / rect.height) * 2 + 1);
+    raycaster.setFromCamera(ndc, cam);
+    var hit = new THREE.Vector3();
+    if (raycaster.ray.intersectSphere(unitSphere, hit)) {
+      return hit.normalize();
+    }
+    // 3. Click outside the sphere silhouette: project onto camera-facing plane through origin.
+    var camDir = new THREE.Vector3();
+    cam.getWorldDirection(camDir);
+    var plane = new THREE.Plane(camDir, 0);
+    if (raycaster.ray.intersectPlane(plane, hit) && hit.lengthSq() > 1e-6) {
+      return hit.normalize();
+    }
+    return null;
+  }
+
+  renderer.domElement.addEventListener("pointerdown", function (e) {
+    if (e.button !== 0) return;
+    canvasDown = { x: e.clientX, y: e.clientY };
+  });
+  renderer.domElement.addEventListener("pointerup", function (e) {
+    if (!canvasDown || e.button !== 0) return;
+    var dx = e.clientX - canvasDown.x;
+    var dy = e.clientY - canvasDown.y;
+    canvasDown = null;
+    if (dx * dx + dy * dy > 25) return; // orbit drag, not a click
+    var visDir = pickSphereDirection(e.clientX, e.clientY);
+    if (!visDir) return;
+    var mx = visDir.x * flip;
+    var my = visDir.y * flip;
+    var mz = visDir.z;
+    var az = Math.atan2(my, mx) * 180 / Math.PI;
+    var el = Math.asin(Math.max(-1, Math.min(1, mz))) * 180 / Math.PI;
+    aimBeamMic(az, el);
+  });
+
   /* ---- control bindings ---- */
   ["win"].forEach(function (id) { $(id).addEventListener("input", sync); });
-  ["flo", "fhi", "minLvl", "minSnr", "minDir"].forEach(function (id) {
+  ["flo", "fhi"].forEach(function (id) {
+    $(id).addEventListener("input", function () {
+      rebuildActivityBins();
+      sync();
+      if (audioMatchPitch) pushAudioParams(true);
+    });
+  });
+  ["minLvl", "minSnr", "minDir"].forEach(function (id) {
     $(id).addEventListener("input", function () { rebuildActivityBins(); sync(); });
   });
-  $("t").addEventListener("input", function () { now = +this.value; sync(); });
+
+  function seekTo(targetS) {
+    now = Math.max(0, Math.min(DUR, targetS));
+    sync();
+    if (playing && isSoundSpeed(audioSpeed)) {
+      player.seek(now);
+    } else {
+      player.seek(now);
+    }
+  }
+
+  $("t").addEventListener("pointerdown", function () { sliderDragging = true; });
+  $("t").addEventListener("input", function () {
+    now = +this.value;
+    sync();
+  });
+  $("t").addEventListener("change", function () {
+    sliderDragging = false;
+    seekTo(+this.value);
+  });
+  window.addEventListener("pointerup", function () { sliderDragging = false; });
 
   function press(on, off) { on.setAttribute("aria-pressed", "true"); off.setAttribute("aria-pressed", "false"); }
   $("mSphere").onclick = function () { U.uRange.value = 0; press(this, $("mRange")); };
@@ -442,18 +824,70 @@
     flip = -flip;
     U.uFlip.value = flip;
     this.setAttribute("aria-pressed", flip < 0 ? "true" : "false");
+    updateListenUI();
     sync();
   };
   $("spin").onclick = function () {
     ctl.autoRotate = !ctl.autoRotate;
     this.setAttribute("aria-pressed", ctl.autoRotate ? "true" : "false");
   };
-  $("pDefault").onclick = function () { $("flo").value = 600; $("fhi").value = 6000; rebuildActivityBins(); sync(); };
-  $("pBand").onclick = function () { $("flo").value = 900; $("fhi").value = 2200; rebuildActivityBins(); sync(); };
-  $("pAll").onclick = function () { $("flo").value = 600; $("fhi").value = 12000; rebuildActivityBins(); sync(); };
+  $("pDefault").onclick = function () {
+    $("flo").value = 600; $("fhi").value = 6000; rebuildActivityBins(); sync();
+    if (audioMatchPitch) pushAudioParams(true);
+  };
+  $("pBand").onclick = function () {
+    $("flo").value = 900; $("fhi").value = 2200; rebuildActivityBins(); sync();
+    if (audioMatchPitch) pushAudioParams(true);
+  };
+  $("pAll").onclick = function () {
+    $("flo").value = 600; $("fhi").value = 12000; rebuildActivityBins(); sync();
+    if (audioMatchPitch) pushAudioParams(true);
+  };
 
-  function setPlay(p) { playing = p; $("play").textContent = p ? "Pause" : "Play"; }
-  $("play").onclick = function () { if (now >= DUR - 0.2) now = 0; setPlay(!playing); };
+  function setPlay(p) {
+    if (p) {
+      if (now >= DUR - 0.2) now = 0;
+      playing = true;
+      $("play").textContent = "Pause";
+      if (isSoundSpeed(audioSpeed)) {
+        pushAudioParams(false);
+        player.play(now, audioSpeed);
+      } else {
+        player.stop(now);
+      }
+    } else {
+      if (playing && isSoundSpeed(audioSpeed) && player.state === "playing") {
+        now = player.currentTimeS();
+      }
+      playing = false;
+      $("play").textContent = "Play";
+      player.stop(now);
+      sync();
+    }
+  }
+  $("play").onclick = function () { setPlay(!playing); };
+
+  $("speed").addEventListener("change", function () {
+    var prevSound = isSoundSpeed(audioSpeed);
+    audioSpeed = parseFloat(this.value) || 1;
+    var nextSound = isSoundSpeed(audioSpeed);
+    updateNoteText();
+    if (!playing) {
+      if (nextSound) player.setRate(audioSpeed);
+      return;
+    }
+    if (prevSound && nextSound) {
+      now = player.currentTimeS();
+      player.setRate(audioSpeed);
+    } else if (prevSound && !nextSound) {
+      now = player.currentTimeS();
+      player.stop(now);
+      sync();
+    } else if (!prevSound && nextSound) {
+      pushAudioParams(false);
+      player.play(now, audioSpeed);
+    }
+  });
 
   window.addEventListener("keydown", function (e) {
     var tag = (e.target.tagName || "").toLowerCase();
@@ -461,20 +895,34 @@
       e.preventDefault();
       $("play").click();
     } else if (tag !== "input" && tag !== "select" && (e.code === "ArrowRight" || e.code === "ArrowLeft")) {
-      now = Math.max(0, Math.min(DUR, now + (e.code === "ArrowRight" ? 5 : -5)));
-      sync();
+      seekTo(now + (e.code === "ArrowRight" ? 5 : -5));
     }
   });
 
   var drag = false;
-  function seek(e) {
+  function seekFromStripEvent(e, commitAudio) {
     var r = strip.getBoundingClientRect();
-    now = Math.max(0, Math.min(DUR, ((e.clientX - r.left) / r.width) * DUR));
-    sync();
+    var target = Math.max(0, Math.min(DUR, ((e.clientX - r.left) / r.width) * DUR));
+    if (commitAudio) {
+      seekTo(target);
+    } else {
+      now = target;
+      sync();
+    }
   }
-  strip.addEventListener("pointerdown", function (e) { drag = true; strip.setPointerCapture(e.pointerId); seek(e); });
-  strip.addEventListener("pointermove", function (e) { if (drag) seek(e); });
-  strip.addEventListener("pointerup", function () { drag = false; });
+  strip.addEventListener("pointerdown", function (e) {
+    drag = true;
+    strip.setPointerCapture(e.pointerId);
+    seekFromStripEvent(e, false);
+  });
+  strip.addEventListener("pointermove", function (e) {
+    if (drag) seekFromStripEvent(e, false);
+  });
+  strip.addEventListener("pointerup", function (e) {
+    if (!drag) return;
+    drag = false;
+    seekFromStripEvent(e, true);
+  });
 
   /* ---- API & SSE lifecycle ---- */
   function showStatus(kind, text, prog) {
@@ -500,19 +948,22 @@
       var b = document.createElement("button");
       b.type = "button";
       b.textContent = mk.label + " " + mmss(mk.time_s).slice(0, 5);
-      b.onclick = function () { now = Math.max(0, Math.min(DUR, mk.time_s)); sync(); };
+      b.onclick = function () { seekTo(mk.time_s); };
       box.appendChild(b);
     });
   }
 
   function applyFileInfo(f) {
+    setPlay(false);
     sessionID = f.session_id;
-    DUR = Math.max(0.1, f.format.duration_s || 1);
+    fileSampleRate = f.format.sample_rate || 48000;
+    fileTotalFrames = f.format.frames || Math.round((f.format.duration_s || 1) * fileSampleRate);
+    DUR = Math.max(0.1, f.format.duration_s || (fileTotalFrames / fileSampleRate));
     $("t").max = DUR.toFixed(1);
     $("openPath").value = f.path || "";
     document.title = f.name + " — ambix";
     var cacheNote = f.cache.fallback ? "fallback cache" : ".ambix cache";
-    $("fileMeta").textContent = f.name + " · " + mmss(DUR) + " · " + f.format.sample_rate + " Hz " +
+    $("fileMeta").textContent = f.name + " · " + mmss(DUR) + " · " + fileSampleRate + " Hz " +
       f.format.bits_per_sample + "-bit · " + f.layout.id + " (" + cacheNote + ")";
 
     if (f.problems && f.problems.length > 0) {
@@ -521,6 +972,20 @@
     } else {
       $("problems").style.display = "none";
     }
+
+    var aud = f.audio || {};
+    audioHp = typeof aud.highpass_hz === "number" ? Math.round(aud.highpass_hz) : 150;
+    $("audHp").value = Math.max(0, Math.min(500, audioHp));
+    audioAppliedGainDB = typeof aud.auto_gain_db === "number" ? aud.auto_gain_db : null;
+    audioLimited = 0;
+
+    player.setFile({
+      sessionID: sessionID,
+      sampleRate: fileSampleRate,
+      totalFrames: fileTotalFrames,
+      autoGainDB: audioAppliedGainDB
+    });
+    pushAudioParams(false);
 
     var mSettings = (f.markers && f.markers.settings) || {};
     markersList = (f.markers && f.markers.markers) || [];
@@ -534,18 +999,12 @@
       clockStartS = null;
       clockIsRecorder = false;
     }
-    if (clockStartS !== null) {
-      $("note").textContent = clockIsRecorder
-        ? "Left: recording time. Right: recorder's own clock (may be off; set real start in settings). Space plays, arrows step 5 s."
-        : "Left: recording time. Right: real clock from markers.json. Space plays, arrows step 5 s.";
-    } else {
-      $("note").textContent = "Recording time. Space plays, arrows step 5 s.";
-    }
     flip = mSettings.swap_front_back ? -1 : 1;
     U.uFlip.value = flip;
     $("flip").setAttribute("aria-pressed", flip < 0 ? "true" : "false");
     renderMarkersButtons();
     if (now > DUR) now = 0;
+    updateListenUI();
     sync();
   }
 
@@ -605,7 +1064,7 @@
   function handleAnalysisUpdate(st, isChunk) {
     if (!st) return;
     if (st.session_id && sessionID && st.session_id !== sessionID) {
-      // Another tab opened a different recording: reload file metadata and points (S6).
+      setPlay(false);
       currentRunID = 0;
       clearPoints();
       bootstrap();
@@ -656,7 +1115,6 @@
   }
 
   function bootstrap() {
-    // Allow URL query parameters for reproducible positioning (e.g. ?t=801&win=10&flo=900&fhi=2200).
     var qp = new URLSearchParams(window.location.search);
     if (qp.has("flo")) $("flo").value = qp.get("flo");
     if (qp.has("fhi")) $("fhi").value = qp.get("fhi");
@@ -708,7 +1166,7 @@
       .then(function (res) {
         if (!res.ok) { showActionMsg(res.body.error || "Could not open recording."); return; }
         chunksSeen = 0;
-        setPointBuffers(0, new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0));
+        clearPoints();
         applyFileInfo(res.body);
         now = Math.min(10, DUR * 0.5);
         sync();
@@ -737,7 +1195,7 @@
       .then(function (res) {
         if (!res.ok) { showActionMsg(res.body.error || "Re-analysis rejected."); return; }
         chunksSeen = 0;
-        setPointBuffers(0, new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0));
+        clearPoints();
         handleAnalysisUpdate(res.body, false);
       })
       .catch(function (err) { showActionMsg("Re-analysis failed: " + err.message); });
@@ -760,25 +1218,64 @@
   function frame(ts) {
     var dt = Math.min(0.1, (ts - last) / 1000);
     last = ts;
-    if (playing) {
-      now += dt * (+$("speed").value);
-      if (now >= DUR) { now = DUR; setPlay(false); }
-      sync();
+    if (playing && !sliderDragging && !drag) {
+      if (isSoundSpeed(audioSpeed)) {
+        if (player.state === "playing") {
+          var audioT = player.currentTimeS();
+          now = audioT;
+          sync();
+          // Measure visual uniform against live AudioContext time right after sync.
+          var afterAudioT = player.currentTimeS();
+          lastSyncDiffMs = Math.abs(U.uNow.value - afterAudioT) * 1000;
+          if (lastSyncDiffMs > maxSyncDiffMs) maxSyncDiffMs = lastSyncDiffMs;
+        }
+      } else {
+        now += dt * audioSpeed;
+        if (now >= DUR) { now = DUR; setPlay(false); }
+        sync();
+      }
     }
     ctl.update();
     renderer.render(scene, cam);
     requestAnimationFrame(frame);
   }
 
+  window.__AMBIX_AIM = aimBeamMic;
   window.__AMBIX_STATE = function () {
+    var audioT = player.state === "playing" ? player.currentTimeS() : null;
     return {
       sessionID: sessionID,
       state: analysisState,
       points: N,
       chunksSeen: chunksSeen,
       now: now,
+      uNow: U.uNow.value,
       dur: DUR,
-      webgl: !!renderer
+      playing: playing,
+      speed: audioSpeed,
+      webgl: !!renderer,
+      playerState: player.state,
+      activeSources: player.activeSourceCount(),
+      sampleRate: fileSampleRate,
+      ctxSampleRate: player.ctx ? player.ctx.sampleRate : null,
+      audioTimeS: audioT,
+      lastSyncDiffMs: lastSyncDiffMs,
+      maxSyncDiffMs: maxSyncDiffMs,
+      mode: audioMode,
+      beamAz: beamAz,
+      beamEl: beamEl,
+      beamVisible: beamGroup.visible,
+      appliedGainDB: audioAppliedGainDB,
+      stats: {
+        chunksScheduled: player.stats.chunksScheduled,
+        lateChunks: player.stats.lateChunks,
+        droppedLateChunks: player.stats.droppedLateChunks,
+        lengthMismatches: player.stats.lengthMismatches,
+        underruns: player.stats.underruns,
+        steersCompleted: player.stats.steersCompleted,
+        lastSteerReadyMs: player.stats.lastSteerReadyMs,
+        steerReadyMs: player.stats.steerReadyMs.slice()
+      }
     };
   };
 

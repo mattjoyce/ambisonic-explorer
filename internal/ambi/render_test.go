@@ -483,3 +483,66 @@ func TestRenderValidationHugeTimesAndCancel(t *testing.T) {
 		t.Fatal("expected error on cancelled context")
 	}
 }
+
+func TestRenderFramesExactJoin(t *testing.T) {
+	t.Parallel()
+	r := mustOpen(t, fixtureWAV)
+	l, err := r.Info().Layout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := DefaultRenderParams()
+	p.Mode = RenderBeam
+	p.Az = -60
+	p.El = 3
+	p.Pattern = 0.5
+	p.AutoGain = false
+	p.GainDB = 18
+
+	const start int64 = 12345
+	const part1 = 33333
+	const part2 = 62667
+	whole, err := RenderFrames(t.Context(), r, l, p, start, part1+part2)
+	if err != nil {
+		t.Fatalf("whole RenderFrames: %v", err)
+	}
+	a, err := RenderFrames(t.Context(), r, l, p, start, part1)
+	if err != nil {
+		t.Fatalf("part1 RenderFrames: %v", err)
+	}
+	b, err := RenderFrames(t.Context(), r, l, p, start+part1, part2)
+	if err != nil {
+		t.Fatalf("part2 RenderFrames: %v", err)
+	}
+	if a.Frames != part1 || b.Frames != part2 || whole.Frames != part1+part2 {
+		t.Fatalf("frames mismatch: %d + %d vs %d", a.Frames, b.Frames, whole.Frames)
+	}
+	joined := make([]int16, 0, len(a.Samples)+len(b.Samples))
+	joined = append(joined, a.Samples...)
+	joined = append(joined, b.Samples...)
+	for i := range whole.Samples {
+		if joined[i] != whole.Samples[i] {
+			t.Fatalf("sample %d differs: joined=%d whole=%d", i, joined[i], whole.Samples[i])
+		}
+	}
+
+	// Tail clamp at EOF.
+	tailStart := r.Info().Frames - 500
+	tail, err := RenderFrames(t.Context(), r, l, p, tailStart, 2000)
+	if err != nil {
+		t.Fatalf("tail RenderFrames: %v", err)
+	}
+	if tail.Frames != 500 {
+		t.Fatalf("tail frames = %d, want 500", tail.Frames)
+	}
+	// Bounds rejections.
+	if _, err := RenderFrames(t.Context(), r, l, p, -1, 100); err == nil {
+		t.Fatal("expected error for negative startFrame")
+	}
+	if _, err := RenderFrames(t.Context(), r, l, p, r.Info().Frames, 100); err == nil {
+		t.Fatal("expected error for startFrame == info.Frames")
+	}
+	if _, err := RenderFrames(t.Context(), r, l, p, 0, 0); err == nil {
+		t.Fatal("expected error for frames == 0")
+	}
+}

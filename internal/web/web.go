@@ -7,7 +7,7 @@ import (
 	"io/fs"
 )
 
-//go:embed index.html app.js vendor/three.min.js vendor/OrbitControls.js
+//go:embed index.html player.js app.js vendor/three.min.js vendor/OrbitControls.js
 var assets embed.FS
 
 // FS returns the embedded static web filesystem rooted at /.
