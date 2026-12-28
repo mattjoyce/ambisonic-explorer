@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ambix R4 Playback Spike</title>
+<style>
+  body { font-family: system-ui, monospace; background: #111; color: #eee; margin: 20px; max-width: 960px; }
+  label { margin-right: 14px; display: inline-block; }
+  button { padding: 6px 14px; font-size: 14px; margin-right: 8px; cursor: pointer; }
+  .row { margin: 10px 0; }
+  #padWrap { display: flex; gap: 16px; align-items: flex-start; margin: 12px 0; }
+  #steerPad { background: #18222c; border: 1px solid #355; border-radius: 6px; cursor: crosshair; }
+  #stats { background: #1c1c1c; padding: 12px; border-radius: 6px; white-space: pre; font-size: 13px; flex: 1; }
+  #log { background: #181818; padding: 10px; border-radius: 6px; height: 240px; overflow: auto; font-size: 12px; white-space: pre; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h2>R4 Throwaway: Chunked Playback, Drift &amp; Beam Steering</h2>
+<div class="row">
+  <label>Context rate:
+    <select id="rateMode">
+      <option value="48000">48000 Hz (match WAV)</option>
+      <option value="device">Device default</option>
+      <option value="44100">44100 Hz (forced resample)</option>
+    </select>
+  </label>
+  <label>Mode:
+    <select id="listenMode">
+      <option value="omni">omni</option>
+      <option value="stereo-wide">stereo-wide</option>
+      <option value="stereo-narrow">stereo-narrow</option>
+      <option value="beam">beam</option>
+    </select>
+  </label>
+  <label>Pattern: <input id="pattern" type="number" value="0.5" min="0.25" max="1" step="0.05" style="width:55px"></label>
+  <label>Start (s): <input id="startS" type="number" value="0" min="0" step="1" style="width:70px"></label>
+  <label>Chunk (s): <input id="chunkS" type="number" value="2" min="0.5" max="10" step="0.5" style="width:55px"></label>
+  <label>Queue (s): <input id="queueS" type="number" value="4" min="2" max="10" step="1" style="width:55px"></label>
+  <label><input id="mute" type="checkbox"> Mute speakers</label>
+</div>
+<div class="row">
+  <button id="playBtn">Play</button>
+  <button id="stopBtn" disabled>Stop</button>
+  <span id="fileInfo">loading...</span>
+</div>
+<div id="padWrap">
+  <canvas id="steerPad" width="320" height="160" title="Click to steer beam (az -180..+180, el -90..+90)"></canvas>
+  <div id="stats">idle</div>
+</div>
+<div id="log"></div>
+
+<script>
+(() => {
+  const rateModeEl = document.getElementById('rateMode');
+  const listenModeEl = document.getElementById('listenMode');
+  const patternEl = document.getElementById('pattern');
+  const startSEl = document.getElementById('startS');
+  const chunkSEl = document.getElementById('chunkS');
+  const queueSEl = document.getElementById('queueS');
+  const muteEl = document.getElementById('mute');
+  const playBtn = document.getElementById('playBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const fileInfoEl = document.getElementById('fileInfo');
+  const steerPad = document.getElementById('steerPad');
+  const statsEl = document.getElementById('stats');
+  const logEl = document.getElementById('log');
+
+  let info = null;
+  let state = null;
+  let aimAz = -60;
+  let aimEl = 3;
+
+  const CUT_AHEAD_S = 0.150;
+  const CROSSFADE_S = 0.025;
+  const STEER_FIRST_CHUNK_S = 0.5;
+
+  // AudioWorkletProcessor that inspects every rendered output sample in real time
+  // to detect silence gaps (>= 64 exact-zero samples after playback starts) and
+  // measure max sample-to-sample jumps at chunk boundaries and steer crossfades.
+  const probeSource = `
+    class PlaybackProbe extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.prev = 0;
+        this.zeroRun = 0;
+        this.sawSignal = false;
+        this.silenceGaps = 0;
+        this.maxZeroRun = 0;
+        this.boundaries = [];
+        this.crossfades = [];
+        this.maxBoundaryDelta = 0;
+        this.maxCrossfadeDelta = 0;
+        this.maxInteriorDelta = 0;
+        this.lastReport = 0;
+        this.port.onmessage = (e) => {
+          if (!e.data) return;
+          if (e.data.type === 'boundary') {
+            this.boundaries.push(e.data.sampleIndex);
+          } else if (e.data.type === 'crossfade') {
+            this.crossfades.push([e.data.startSample, e.data.endSample]);
+          }
+        };
+      }
+      process(inputs, outputs) {
+        const inp = inputs[0];
+        const out = outputs[0];
+        if (!inp || inp.length === 0) return true;
+        const ch0 = inp[0];
+        const n = ch0.length;
+        for (let c = 0; c < out.length; c++) {
+          out[c].set(inp[Math.min(c, inp.length - 1)]);
+        }
+        const base = currentFrame;
+        while (this.boundaries.length > 0 && this.boundaries[0] + 128 < base) {
+          this.boundaries.shift();
+        }
+        while (this.crossfades.length > 0 && this.crossfades[0][1] + 128 < base) {
+          this.crossfades.shift();
+        }
+        for (let i = 0; i < n; i++) {
+          const x = ch0[i];
+          const sIdx = base + i;
+          if (Math.abs(x) > 1e-6) {
+            if (this.sawSignal && this.zeroRun >= 64) {
+              this.silenceGaps++;
+            }
+            this.sawSignal = true;
+            this.zeroRun = 0;
+          } else if (this.sawSignal) {
+            this.zeroRun++;
+            if (this.zeroRun > this.maxZeroRun) this.maxZeroRun = this.zeroRun;
+          }
+          const delta = Math.abs(x - this.prev);
+          this.prev = x;
+          let inCrossfade = false;
+          for (let j = 0; j < this.crossfades.length; j++) {
+            const cf = this.crossfades[j];
+            if (sIdx >= cf[0] - 4 && sIdx <= cf[1] + 4) {
+              inCrossfade = true;
+              break;
+            }
+          }
+          let nearBoundary = false;
+          if (!inCrossfade) {
+            for (let b = 0; b < this.boundaries.length; b++) {
+              if (Math.abs(sIdx - this.boundaries[b]) <= 4) {
+                nearBoundary = true;
+                break;
+              }
+            }
+          }
+          if (inCrossfade) {
+            if (delta > this.maxCrossfadeDelta) this.maxCrossfadeDelta = delta;
+          } else if (nearBoundary) {
+            if (delta > this.maxBoundaryDelta) this.maxBoundaryDelta = delta;
+          } else if (this.sawSignal) {
+            if (delta > this.maxInteriorDelta) this.maxInteriorDelta = delta;
+          }
+        }
+        if (currentTime - this.lastReport >= 0.5) {
+          this.lastReport = currentTime;
+          this.port.postMessage({
+            silenceGaps: this.silenceGaps,
+            maxZeroRun: this.maxZeroRun,
+            maxBoundaryDelta: this.maxBoundaryDelta,
+            maxCrossfadeDelta: this.maxCrossfadeDelta,
+            maxInteriorDelta: this.maxInteriorDelta,
+            sawSignal: this.sawSignal,
+          });
+        }
+        return true;
+      }
+    }
+    registerProcessor('playback-probe', PlaybackProbe);
+  `;
+
+  function drawPad() {
+    const ctx = steerPad.getContext('2d');
+    const w = steerPad.width, h = steerPad.height;
+    ctx.fillStyle = '#14202b';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = '#2d4459';
+    ctx.beginPath();
+    ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
+    ctx.moveTo(w / 2, 0); ctx.lineTo(w / 2, h);
+    ctx.stroke();
+    ctx.fillStyle = '#8aa';
+    ctx.font = '11px monospace';
+    ctx.fillText('az +180 (L)', 6, 14);
+    ctx.fillText('az -180 (R)', w - 78, 14);
+    ctx.fillText('el +90', w / 2 + 4, 14);
+    ctx.fillText('el -90', w / 2 + 4, h - 6);
+    // Map az in [+180..-180] left-to-right, el in [+90..-90] top-to-bottom.
+    const x = (180 - aimAz) / 360 * w;
+    const y = (90 - aimEl) / 180 * h;
+    ctx.fillStyle = '#ffb000';
+    ctx.beginPath();
+    ctx.arc(x, y, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.fillText(`az ${aimAz.toFixed(0)}° el ${aimEl.toFixed(0)}°`, 6, h - 6);
+  }
+
+  function appendLog(msg) {
+    const line = `[${new Date().toISOString().slice(11, 23)}] ${msg}\n`;
+    logEl.textContent += line;
+    if (logEl.textContent.length > 40000) {
+      logEl.textContent = logEl.textContent.slice(-30000);
+    }
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+
+  async function loadInfo() {
+    const res = await fetch('/api/info');
+    info = await res.json();
+    fileInfoEl.textContent =
+      `${info.file} · ${info.duration_s.toFixed(2)} s · ${info.sample_rate} Hz · gain ${info.gain_db >= 0 ? '+' : ''}${info.gain_db.toFixed(2)} dB`;
+  }
+
+  function makeContext(mode) {
+    if (mode === '48000') return new AudioContext({ sampleRate: 48000 });
+    if (mode === '44100') return new AudioContext({ sampleRate: 44100 });
+    return new AudioContext();
+  }
+
+  async function startPlayback() {
+    if (!info) await loadInfo();
+    stopPlayback();
+
+    const rateMode = rateModeEl.value;
+    const fileStart = Math.max(0, Number(startSEl.value) || 0);
+    const chunkS = Math.max(0.5, Math.min(10, Number(chunkSEl.value) || 2));
+    const queueS = Math.max(chunkS, Number(queueSEl.value) || 4);
+
+    const ctx = makeContext(rateMode);
+    await ctx.resume();
+
+    let probeNode = null;
+    const outGain = ctx.createGain();
+    outGain.gain.value = muteEl.checked ? 0 : 1;
+    outGain.connect(ctx.destination);
+
+    let destNode = outGain;
+    if (ctx.audioWorklet) {
+      const blobURL = URL.createObjectURL(new Blob([probeSource], { type: 'application/javascript' }));
+      await ctx.audioWorklet.addModule(blobURL);
+      URL.revokeObjectURL(blobURL);
+      probeNode = new AudioWorkletNode(ctx, 'playback-probe');
+      probeNode.connect(outGain);
+      destNode = probeNode;
+    }
+
+    const st = {
+      running: true,
+      ctx,
+      destNode,
+      outGain,
+      probeNode,
+      rateMode,
+      actualSampleRate: ctx.sampleRate,
+      listenMode: listenModeEl.value,
+      pattern: Number(patternEl.value) || 0.5,
+      az: aimAz,
+      el: aimEl,
+      fileStart,
+      chunkS,
+      queueS,
+      gen: 1,
+      abortCtrl: new AbortController(),
+      nextChunkFileS: fileStart,
+      pendingSteer: null, // { clickPerfMs, clickCtxTime, cutCtxTime, cutFileS }
+      ctxAnchor: null,
+      driftRefCtx: null,
+      driftRefPerfMs: null,
+      firstBufSamples: 0,
+      firstBufDurS: 0,
+      inFlight: false,
+      entries: new Set(), // { src, gain, startCtx, endCtx, gen }
+      chunksScheduled: 0,
+      prevEndCtxTime: null,
+      worstBoundaryGapMs: 0,
+      lastBoundaryGapMs: 0,
+      worstClockDriftMs: 0,
+      lastClockDriftMs: 0,
+      underruns: 0,
+      worstUnderrunMs: 0,
+      fetchErrors: 0,
+      renderMsList: [],
+      decodeMsList: [],
+      steerReadyMs: [],
+      steerLatencyMs: [],
+      steerLateCount: 0,
+      probe: { silenceGaps: 0, maxZeroRun: 0, maxBoundaryDelta: 0, maxCrossfadeDelta: 0, maxInteriorDelta: 0, sawSignal: false },
+      timer: null,
+    };
+    state = st;
+    window.__spikeState = st;
+
+    if (probeNode) {
+      probeNode.port.onmessage = (e) => { st.probe = e.data; };
+    }
+
+    playBtn.disabled = true;
+    stopBtn.disabled = false;
+    appendLog(`started: rateMode=${rateMode} actualSR=${ctx.sampleRate} Hz mode=${st.listenMode} fileStart=${fileStart}s`);
+
+    st.timer = setInterval(() => {
+      if (!st.running) return;
+      pumpQueue(st);
+      updateStats(st);
+    }, 50);
+    await pumpQueue(st);
+    updateStats(st);
+  }
+
+  function audioURL(st, start, dur) {
+    const q = new URLSearchParams({
+      start: start.toFixed(6),
+      dur: dur.toFixed(6),
+      mode: st.listenMode,
+    });
+    if (st.listenMode === 'beam') {
+      q.set('az', st.az.toFixed(2));
+      q.set('el', st.el.toFixed(2));
+      q.set('pattern', st.pattern.toFixed(3));
+    }
+    return `/api/audio?${q.toString()}`;
+  }
+
+  // Re-aim beam (or change listen mode): cancel sources scheduled > 150 ms ahead,
+  // request new audio from that point, and crossfade smoothly into it.
+  function steerTo(az, el, modeOverride) {
+    aimAz = az;
+    aimEl = el;
+    drawPad();
+    const st = state;
+    if (!st || !st.running || st.ctxAnchor === null) return;
+
+    if (modeOverride) {
+      st.listenMode = modeOverride;
+      listenModeEl.value = modeOverride;
+    }
+    st.az = az;
+    st.el = el;
+    st.pattern = Number(patternEl.value) || 0.5;
+
+    const clickPerfMs = performance.now();
+    const clickCtxTime = st.ctx.currentTime;
+    const cutCtxTime = clickCtxTime + CUT_AHEAD_S;
+    const cutFileS = st.fileStart + (cutCtxTime - st.ctxAnchor);
+    if (cutFileS >= info.duration_s - 0.05) return;
+
+    st.gen++;
+    st.abortCtrl.abort();
+    st.abortCtrl = new AbortController();
+
+    // Stop any queued source that starts strictly at or after the 150 ms cut point.
+    // Keep any currently-playing source alive until the new chunk decodes so a
+    // slow read can never open a silence gap.
+    for (const entry of Array.from(st.entries)) {
+      if (entry.startCtx >= cutCtxTime) {
+        try { entry.src.stop(); } catch (_) {}
+        entry.src.disconnect();
+        entry.gain.disconnect();
+        st.entries.delete(entry);
+      }
+    }
+
+    st.nextChunkFileS = cutFileS;
+    st.prevEndCtxTime = null;
+    st.pendingSteer = { clickPerfMs, clickCtxTime, cutCtxTime, cutFileS };
+    st.inFlight = false;
+    pumpQueue(st);
+  }
+
+  async function pumpQueue(st) {
+    if (!st.running || st.inFlight) return;
+    st.inFlight = true;
+    const myGen = st.gen;
+    const signal = st.abortCtrl.signal;
+    try {
+      while (st.running && st.gen === myGen && st.nextChunkFileS < info.duration_s) {
+        const curFileS = st.ctxAnchor === null
+          ? st.fileStart
+          : st.fileStart + (st.ctx.currentTime - st.ctxAnchor);
+        if (st.nextChunkFileS - curFileS >= st.queueS) break;
+
+        const chunkStart = st.nextChunkFileS;
+        const wantDur = st.pendingSteer ? Math.min(st.chunkS, STEER_FIRST_CHUNK_S) : st.chunkS;
+        const dur = Math.min(wantDur, info.duration_s - chunkStart);
+        if (dur <= 1e-4) break;
+
+        const res = await fetch(audioURL(st, chunkStart, dur), { signal });
+        if (!res.ok) {
+          st.fetchErrors++;
+          appendLog(`HTTP ${res.status} at start=${chunkStart.toFixed(3)}`);
+          break;
+        }
+        const renderMs = parseFloat(res.headers.get('X-Render-Ms') || '0');
+        const arrBuf = await res.arrayBuffer();
+        if (!st.running || st.gen !== myGen) break;
+        const tDec = performance.now();
+        const audioBuf = await st.ctx.decodeAudioData(arrBuf);
+        const decodeMs = performance.now() - tDec;
+        if (!st.running || st.gen !== myGen) break;
+
+        st.renderMsList.push(renderMs);
+        st.decodeMsList.push(decodeMs);
+        if (st.chunksScheduled === 0) {
+          st.firstBufSamples = audioBuf.length;
+          st.firstBufDurS = audioBuf.duration;
+        }
+
+        if (st.ctxAnchor === null) {
+          st.ctxAnchor = st.ctx.currentTime + 0.12;
+        }
+
+        const startCtxTime = st.ctxAnchor + (chunkStart - st.fileStart);
+        const now = st.ctx.currentTime;
+        const src = st.ctx.createBufferSource();
+        src.buffer = audioBuf;
+        const gainNode = st.ctx.createGain();
+        src.connect(gainNode);
+        gainNode.connect(st.destNode);
+
+        if (st.pendingSteer) {
+          const ps = st.pendingSteer;
+          st.pendingSteer = null;
+          const readyMs = performance.now() - ps.clickPerfMs;
+          let fadeStart = ps.cutCtxTime;
+          let bufOffset = 0;
+          if (now + 0.008 > fadeStart) {
+            // Arrived slightly after the 150 ms mark: advance into the new buffer
+            // so audio stays locked to the timeline and crossfade with zero gap.
+            fadeStart = now + 0.008;
+            bufOffset = fadeStart - startCtxTime;
+            st.steerLateCount++;
+          }
+          const fadeEnd = fadeStart + CROSSFADE_S;
+          if (bufOffset < audioBuf.duration - 0.005) {
+            gainNode.gain.setValueAtTime(0, fadeStart);
+            gainNode.gain.linearRampToValueAtTime(1, fadeEnd);
+            src.start(fadeStart, Math.max(0, bufOffset));
+
+            // Ramp out every outgoing older-generation source over [fadeStart, fadeEnd].
+            for (const old of Array.from(st.entries)) {
+              if (old.gen < myGen) {
+                try {
+                  old.gain.gain.cancelScheduledValues(fadeStart);
+                  old.gain.gain.setValueAtTime(1, fadeStart);
+                  old.gain.gain.linearRampToValueAtTime(0, fadeEnd);
+                  old.src.stop(fadeEnd + 0.005);
+                } catch (_) {}
+              }
+            }
+            if (st.probeNode) {
+              st.probeNode.port.postMessage({
+                type: 'crossfade',
+                startSample: Math.round(fadeStart * st.ctx.sampleRate),
+                endSample: Math.round(fadeEnd * st.ctx.sampleRate),
+              });
+            }
+            const latencyMs = (fadeStart - ps.clickCtxTime) * 1000;
+            st.steerReadyMs.push(readyMs);
+            st.steerLatencyMs.push(latencyMs);
+            appendLog(
+              `STEER #${st.steerLatencyMs.length} -> az=${st.az.toFixed(0)}° el=${st.el.toFixed(0)}° ` +
+              `ready=${readyMs.toFixed(1)}ms clickToSound=${latencyMs.toFixed(1)}ms render=${renderMs.toFixed(1)}ms decode=${decodeMs.toFixed(1)}ms`
+            );
+          }
+          const entry = { src, gain: gainNode, startCtx: fadeStart, endCtx: startCtxTime + audioBuf.duration, gen: myGen };
+          st.entries.add(entry);
+          src.onended = () => {
+            gainNode.disconnect();
+            st.entries.delete(entry);
+          };
+          st.prevEndCtxTime = startCtxTime + audioBuf.duration;
+        } else {
+          if (startCtxTime < now) {
+            const lateMs = (now - startCtxTime) * 1000;
+            st.underruns++;
+            if (lateMs > st.worstUnderrunMs) st.worstUnderrunMs = lateMs;
+            appendLog(`UNDERRUN chunk start=${chunkStart.toFixed(3)}s late by ${lateMs.toFixed(1)} ms`);
+          }
+          if (st.prevEndCtxTime !== null) {
+            const gapMs = (startCtxTime - st.prevEndCtxTime) * 1000;
+            st.lastBoundaryGapMs = gapMs;
+            if (Math.abs(gapMs) > Math.abs(st.worstBoundaryGapMs)) {
+              st.worstBoundaryGapMs = gapMs;
+            }
+            if (st.probeNode) {
+              st.probeNode.port.postMessage({
+                type: 'boundary',
+                sampleIndex: Math.round(startCtxTime * st.ctx.sampleRate),
+              });
+            }
+          }
+          st.prevEndCtxTime = startCtxTime + audioBuf.duration;
+          src.start(Math.max(startCtxTime, now));
+          const entry = { src, gain: gainNode, startCtx: startCtxTime, endCtx: startCtxTime + audioBuf.duration, gen: myGen };
+          st.entries.add(entry);
+          src.onended = () => {
+            gainNode.disconnect();
+            st.entries.delete(entry);
+          };
+        }
+
+        st.chunksScheduled++;
+        st.nextChunkFileS = chunkStart + dur;
+
+        if (st.chunksScheduled % 15 === 0 || st.chunksScheduled <= 3) {
+          const playedS = Math.max(0, st.ctx.currentTime - st.ctxAnchor);
+          appendLog(
+            `chunk #${st.chunksScheduled} [${chunkStart.toFixed(2)}..${(chunkStart+dur).toFixed(2)}s] ` +
+            `played=${playedS.toFixed(2)}s render=${renderMs.toFixed(1)}ms decode=${decodeMs.toFixed(1)}ms ` +
+            `boundaryGap=${st.lastBoundaryGapMs.toFixed(4)}ms clockDrift=${st.lastClockDriftMs.toFixed(2)}ms`
+          );
+        }
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (st.running && st.gen === myGen) {
+        st.fetchErrors++;
+        appendLog(`error: ${err.message}`);
+      }
+    } finally {
+      if (st.gen === myGen) st.inFlight = false;
+    }
+  }
+
+  function updateStats(st) {
+    if (!st.running) return;
+    const nowCtx = st.ctx.currentTime;
+    const playedS = st.ctxAnchor === null ? 0 : Math.max(0, nowCtx - st.ctxAnchor);
+    const filePosS = st.fileStart + playedS;
+    if (st.ctxAnchor !== null && nowCtx > st.ctxAnchor) {
+      if (st.driftRefCtx === null) {
+        st.driftRefCtx = nowCtx;
+        st.driftRefPerfMs = performance.now();
+      } else {
+        const wallElapsedS = (performance.now() - st.driftRefPerfMs) / 1000;
+        const audioElapsedS = nowCtx - st.driftRefCtx;
+        const driftMs = (audioElapsedS - wallElapsedS) * 1000;
+        st.lastClockDriftMs = driftMs;
+        if (Math.abs(driftMs) > Math.abs(st.worstClockDriftMs)) {
+          st.worstClockDriftMs = driftMs;
+        }
+      }
+    }
+    const queuedS = Math.max(0, st.nextChunkFileS - filePosS);
+    const steerNote = st.steerLatencyMs.length
+      ? `steers: ${st.steerLatencyMs.length} (late ${st.steerLateCount}) | last latency ${st.steerLatencyMs[st.steerLatencyMs.length - 1].toFixed(1)} ms (ready ${st.steerReadyMs[st.steerReadyMs.length - 1].toFixed(1)} ms)`
+      : 'steers: 0';
+    statsEl.textContent =
+      `rateMode: ${st.rateMode} (AudioContext: ${st.actualSampleRate} Hz, WAV: ${info.sample_rate} Hz, chunk0: ${st.firstBufSamples} smp = ${st.firstBufDurS.toFixed(6)} s)\n` +
+      `mode: ${st.listenMode} (az ${st.az.toFixed(0)}°, el ${st.el.toFixed(0)}°, pattern ${st.pattern.toFixed(2)})\n` +
+      `played: ${playedS.toFixed(2)} s | filePos: ${filePosS.toFixed(2)} s / ${info.duration_s.toFixed(2)} s | queued: ${queuedS.toFixed(2)} s\n` +
+      `chunks: ${st.chunksScheduled} | active sources: ${st.entries.size} | underruns: ${st.underruns} (worst ${st.worstUnderrunMs.toFixed(1)} ms) | errors: ${st.fetchErrors}\n` +
+      `boundary gap (last / worst): ${st.lastBoundaryGapMs.toFixed(4)} ms / ${st.worstBoundaryGapMs.toFixed(4)} ms\n` +
+      `audio vs wall clock (last / worst): ${st.lastClockDriftMs.toFixed(2)} ms / ${st.worstClockDriftMs.toFixed(2)} ms\n` +
+      `${steerNote}\n` +
+      `probe: sawSignal=${st.probe.sawSignal} silenceGaps=${st.probe.silenceGaps} maxZeroRun=${st.probe.maxZeroRun} ` +
+      `boundaryΔ=${st.probe.maxBoundaryDelta.toFixed(4)} crossfadeΔ=${st.probe.maxCrossfadeDelta.toFixed(4)} interiorΔ=${st.probe.maxInteriorDelta.toFixed(4)}`;
+  }
+
+  function stopPlayback() {
+    if (!state) return;
+    state.running = false;
+    state.abortCtrl.abort();
+    if (state.timer) clearInterval(state.timer);
+    for (const entry of state.entries) {
+      try { entry.src.stop(); } catch (_) {}
+      entry.src.disconnect();
+      entry.gain.disconnect();
+    }
+    state.entries.clear();
+    if (state.ctx) {
+      state.ctx.close().catch(() => {});
+    }
+    playBtn.disabled = false;
+    stopBtn.disabled = true;
+    appendLog('stopped');
+  }
+
+  steerPad.addEventListener('click', (e) => {
+    const rect = steerPad.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width;
+    const y = (e.clientY - rect.top) / rect.height;
+    const az = 180 - x * 360;
+    const el = 90 - y * 180;
+    steerTo(az, el, 'beam');
+  });
+  listenModeEl.addEventListener('change', () => {
+    if (state && state.running) steerTo(aimAz, aimEl, listenModeEl.value);
+  });
+  patternEl.addEventListener('change', () => {
+    if (state && state.running && state.listenMode === 'beam') steerTo(aimAz, aimEl, 'beam');
+  });
+  muteEl.addEventListener('change', () => {
+    if (state && state.outGain) {
+      state.outGain.gain.value = muteEl.checked ? 0 : 1;
+    }
+  });
+  playBtn.addEventListener('click', () => startPlayback());
+  stopBtn.addEventListener('click', () => stopPlayback());
+
+  window.__spikeAPI = {
+    startPlayback,
+    stopPlayback,
+    steerTo,
+    getSummary() {
+      const st = state;
+      if (!st) return null;
+      const playedS = st.ctxAnchor === null ? 0 : Math.max(0, st.ctx.currentTime - st.ctxAnchor);
+      const med = (arr) => {
+        if (!arr.length) return 0;
+        const s = arr.slice().sort((a, b) => a - b);
+        return s[Math.floor(s.length / 2)];
+      };
+      const maxVal = (arr) => arr.length ? Math.max(...arr) : 0;
+      const minVal = (arr) => arr.length ? Math.min(...arr) : 0;
+      return {
+        rateMode: st.rateMode,
+        actualSampleRate: st.actualSampleRate,
+        wavSampleRate: info ? info.sample_rate : 0,
+        firstBufSamples: st.firstBufSamples,
+        firstBufDurS: st.firstBufDurS,
+        playedS,
+        chunksScheduled: st.chunksScheduled,
+        underruns: st.underruns,
+        worstUnderrunMs: st.worstUnderrunMs,
+        fetchErrors: st.fetchErrors,
+        worstBoundaryGapMs: st.worstBoundaryGapMs,
+        lastBoundaryGapMs: st.lastBoundaryGapMs,
+        worstClockDriftMs: st.worstClockDriftMs,
+        lastClockDriftMs: st.lastClockDriftMs,
+        medianRenderMs: med(st.renderMsList),
+        maxRenderMs: maxVal(st.renderMsList),
+        medianDecodeMs: med(st.decodeMsList),
+        maxDecodeMs: maxVal(st.decodeMsList),
+        steerCount: st.steerLatencyMs.length,
+        steerLateCount: st.steerLateCount,
+        steerReadyMedianMs: med(st.steerReadyMs),
+        steerReadyWorstMs: maxVal(st.steerReadyMs),
+        steerLatencyMinMs: minVal(st.steerLatencyMs),
+        steerLatencyMedianMs: med(st.steerLatencyMs),
+        steerLatencyWorstMs: maxVal(st.steerLatencyMs),
+        probe: st.probe,
+      };
+    },
+  };
+
+  drawPad();
+  loadInfo();
+})();
+</script>
+</body>
+</html>
