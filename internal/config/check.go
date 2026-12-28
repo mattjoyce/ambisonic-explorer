@@ -31,7 +31,9 @@ func (c Config) Check() error {
 		"set a power of two from 256 to 65536 (4096 worked)")
 	bad(a.Median != "file" && a.Median != "window", "analysis.median", strconv.Quote(a.Median), `set "file" or "window"`)
 	bad(a.MedianStride < 1, "analysis.median_stride", a.MedianStride, "set 1 (every frame) or more")
-	bad(!(a.MedianWindowS > 0 && !math.IsInf(a.MedianWindowS, 0)), "analysis.median_window_s", a.MedianWindowS, "set a positive number of seconds")
+	bad(!(a.MedianWindowS > 0 && a.MedianWindowS <= 300 && !math.IsInf(a.MedianWindowS, 0)),
+		"analysis.median_window_s", a.MedianWindowS,
+		"set a positive number of seconds up to 300 (for longer backgrounds, set analysis.median=file)")
 	bad(t.F0LoHz <= 0 || t.F0HiHz <= t.F0LoHz, "tracker.f0_lo_hz to f0_hi_hz", fmt.Sprintf("%g to %g Hz", t.F0LoHz, t.F0HiHz),
 		"set a range with 0 < f0_lo_hz < f0_hi_hz")
 	if _, err := t.Excludes(); err != nil {

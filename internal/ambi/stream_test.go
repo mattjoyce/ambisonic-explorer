@@ -72,11 +72,14 @@ func fixtureRun(t *testing.T, m medianer, p Params, chunk, workers int) []Point 
 	if chunk > 0 {
 		a.chunk = chunk
 	}
-	if m == nil && (a.winFrames == 0 || a.winFrames >= a.nfr) {
-		m = newHistogram(a.nb)
-	}
 	var pts []Point
-	if err := a.run(t.Context(), m, func(c []Point) error { pts = append(pts, c...); return nil }); err != nil {
+	emit := func(c []Point) error { pts = append(pts, c...); return nil }
+	if m != nil {
+		err = a.runFile(t.Context(), m, emit)
+	} else {
+		err = a.run(t.Context(), emit)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	return pts
@@ -163,9 +166,12 @@ func TestMedianStrideKeepsEnoughSamples(t *testing.T) {
 	for _, c := range []struct{ nfr, stride, want int }{
 		{249, 5, 1}, {3999, 5, 1}, {4000, 5, 2}, {9999, 5, 4}, {10000, 5, 5}, {22296, 5, 5}, {22296, 1, 1}, {22296, 3, 3},
 	} {
-		a := analysis{nfr: c.nfr, p: Params{MedianStride: c.stride}}
-		if got := a.medianStride(); got != c.want {
-			t.Errorf("%d frames, stride %d: step %d, want %d", c.nfr, c.stride, got, c.want)
+		plan, err := resolvePlan(Params{MedianStride: c.stride}, 48000, c.nfr, 1, 600)
+		if err != nil {
+			t.Fatalf("%d frames, stride %d: %v", c.nfr, c.stride, err)
+		}
+		if plan.MedianStride != c.want {
+			t.Errorf("%d frames, stride %d: step %d, want %d", c.nfr, c.stride, plan.MedianStride, c.want)
 		}
 	}
 }
@@ -414,6 +420,134 @@ func TestAWorkerPanicIsAnError(t *testing.T) {
 	err = a.points(t.Context(), nil, func([]Point) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "bug in ambix") {
 		t.Errorf("got %v, want the panic as an error", err)
+	}
+}
+
+// A recording that shrinks after Open (truncated on disk or short network
+// read) must fail the analysis rather than silently producing a partial
+// points.bin (Fable R2.6 review, A1).
+func TestShrinkingFileFailsAnalysis(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(fixtureWAV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := t.TempDir() + "/copy.wav"
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := mustOpen(t, path)
+	l, err := r.Info().Layout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, int64(len(raw)/3)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Analyse(t.Context(), r, l, DefaultParams(48000))
+	if err == nil || !strings.Contains(err.Error(), "file shrank") {
+		t.Fatalf("truncated file gave err=%v, want 'file shrank'", err)
+	}
+}
+
+// Once ctx is cancelled, pass 2 stops calling emit rather than racing ready
+// chunks against cancellation; and an emit error after all workers have
+// finished returns cleanly without deadlocking (Fable R2.6 review, A7).
+func TestCancellationAndEmitErrorStopPromptly(t *testing.T) {
+	t.Parallel()
+	r := mustOpen(t, fixtureWAV)
+	l, err := r.Info().Layout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := DefaultParams(48000)
+
+	// Cancel ctx inside the first emit: no second emit may occur.
+	a, err := newAnalysis(r, l, p, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.chunk = 5
+	ctx, cancel := context.WithCancel(t.Context())
+	var calls int
+	err = a.run(ctx, func([]Point) error {
+		calls++
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled run: err=%v, want context.Canceled", err)
+	}
+	if calls != 1 {
+		t.Errorf("emit called %d times after cancel, want 1", calls)
+	}
+
+	// Emit fails on the last chunk (after workers have likely finished).
+	a2, err := newAnalysis(r, l, p, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2.chunk = 50
+	wantErr := errors.New("disk full")
+	nChunks := (a2.nfr + a2.chunk - 1) / a2.chunk
+	seen := 0
+	err = a2.run(t.Context(), func([]Point) error {
+		seen++
+		if seen == nChunks {
+			return wantErr
+		}
+		return nil
+	})
+	if !errors.Is(err, wantErr) {
+		t.Errorf("late emit failure: err=%v, want %v", err, wantErr)
+	}
+}
+
+// Real pass-1 stride > 1 (as on the full recording) must also be byte-identical
+// across worker counts.
+func TestStride5DeterministicAcrossWorkers(t *testing.T) {
+	t.Parallel()
+	r := mustOpen(t, fixtureWAV)
+	l, err := r.Info().Layout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := DefaultParams(48000)
+	var want []byte
+	for _, w := range []int{1, 2, 8} {
+		a, err := newAnalysis(r, l, p, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.plan.MedianStride = 5
+		a.chunk = 7
+		var pts []Point
+		if err := a.run(t.Context(), func(c []Point) error { pts = append(pts, c...); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		got := encode(t, pts)
+		if want == nil {
+			want = got
+			continue
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%d workers at stride 5: %d bytes differ from 1 worker's %d", w, len(got), len(want))
+		}
+	}
+}
+
+// Non-finite powers (from damaged 32-bit float WAVs) map deterministically
+// to histogram bounds without platform-dependent int(NaN) casts (Fable A6).
+func TestHistBucketNonFinite(t *testing.T) {
+	t.Parallel()
+	if got := histBucket(float32(math.NaN())); got != 0 {
+		t.Errorf("NaN bucket = %d, want 0", got)
+	}
+	if got := histBucket(float32(math.Inf(-1))); got != 0 {
+		t.Errorf("-Inf bucket = %d, want 0", got)
+	}
+	if got := histBucket(float32(math.Inf(1))); got != histSteps-1 {
+		t.Errorf("+Inf bucket = %d, want %d", got, histSteps-1)
 	}
 }
 

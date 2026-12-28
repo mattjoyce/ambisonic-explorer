@@ -130,6 +130,7 @@ func TestMistakesSayWhereAndWhat(t *testing.T) {
 		{"median stride", Options{Sets: []string{"analysis.median_stride=0"}}, []string{"analysis.median_stride is 0"}},
 		{"median mode", Options{Sets: []string{"analysis.median=mean"}}, []string{`"file" or "window"`}},
 		{"median window", Options{Sets: []string{"analysis.median_window_s=0"}}, []string{"analysis.median_window_s is 0"}},
+		{"median window too wide", Options{Sets: []string{"analysis.median_window_s=600"}}, []string{"analysis.median_window_s is 600", "300"}},
 		{"exclude range", Options{Sets: []string{"tracker.exclude_hz=1900-1850"}}, []string{"lo-hi"}},
 		{"empty band", Options{Sets: []string{"analysis.f_lo_hz=12000"}}, []string{"f_lo_hz < f_hi_hz"}},
 		// Astra's R1 review: null decoded to 0 or false, NaN and Inf passed.

@@ -53,6 +53,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
   ever disagree: that is the fused multiply-add question (Worldgen R0.5), and the fix is explicit `float64()` casts.
 - **Kept (6 December 2026, R0 close):** still exact on arm64 and amd64 after the review fixes.
 - **Kept (8 December 2026, R1 close):** still exact on arm64 and amd64 after `Analyse` began taking a `Layout`; the arithmetic did not change.
+- **Kept (29 December 2026, R2 close):** exact-median streaming at 5.6 kHz still matches the 1,790-row CSV bit for bit on arm64 and amd64; `testdata/fixture_points.bin` pins the 12 kHz histogram default (1,801 points).
 
 ## R0.2 · FFT returns an error instead of panicking
 
@@ -104,9 +105,13 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Deferred to R2.1/R2.2:** `Analyse` takes no context and keeps nothing on a failed read. When chunks run in
   parallel, the collector is the supervisor: workers return errors and never panic, since Go has nothing above a
   goroutine to restart it.
+  **Done (29 December 2026, R2 close):** `Analyse` and `Stream` take `context.Context`; `fanOut` supervises workers and
+  converts panics to errors; `PointsWriter` drops unfinished temp files on failure or signal; `points()` stops emitting
+  promptly on cancellation (Fable A7).
 - **Noted:** Matt's Opus agent rule is that Opus does not audit work Opus built, and R0 was built on Opus. Matt asked
   for it by name; it is the less independent of the two reviews.
 - **Circled back (8 December 2026, R1 close):** the R1.1 and R1.3 items are done (marked above). The R2.1/R2.2 item (context, workers that return errors) is still deferred: nothing in R1 runs in parallel.
+- **Circled back (29 December 2026, R2 close):** every deferred R0.4 item is now done.
 
 ## R1.1 · Damaged metadata opens with its problems as data (Matt's choice B)
 
@@ -238,6 +243,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Decided (Matt, 10 December 2026):** "take recommendation": A.
 - **Revisit if:** R2.1's streaming shows the rung's order is wrong (for example, `points.bin` needed before parallel
   chunks).
+- **Kept (29 December 2026, R2 close):** the card order worked cleanly.
 
 ## R2 · The R2 close review is by Fable
 
@@ -252,6 +258,8 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   rung only; the R1 entry stands as history.
 - **Revisit if:** Fable cannot run the gate in its session, or Matt wants a cross-vendor eye again (Astra is the
   fallback).
+- **Kept (29 December 2026, R2 close):** Claude Fable 5.2 ran the gate, local full-recording checks, and throwaway
+  concurrency/fault stress tests; all 5 should-fix findings were empirically reproduced and fixed.
 
 ## R2.1 · Each bin's median level comes from a histogram, not a sorted column
 
@@ -275,6 +283,8 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   silently regenerated.
 - **Revisit if:** the counted differences are more than a handful of threshold cases, or a 0.05 dB step proves too
   coarse or too costly when measured.
+- **Kept (29 December 2026, R2 close):** only 3 threshold-boundary fixture points differed, the same histogram also
+  powers R2.4's sliding window, and `histBucket` now clamps NaN/Inf explicitly for arm64/amd64 determinism (Fable A6).
 
 ## R2.5 · The full recording is also timed from a cold cache
 
@@ -290,6 +300,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   - Points: **176,791** at 12 kHz default (10,599 above 6 kHz, 2,121,508 bytes, byte-identical across all four runs);
     **165,566** at 5.6 kHz (`--set analysis.f_hi_hz=5600`) against the reference's **165,615** (-49, -0.03%, from
     R2.1's 0.05 dB histogram and stride-5 pass 1).
+- **Kept (29 December 2026, R2 close):** cold and warm timings recorded; 15 s PC budget deferred to R8.2 as planned.
 
 ## R2.1 · Measured: the histogram costs 3 fixture points, and two passes double the reading over the share
 
@@ -312,6 +323,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Revisit at:** R2.2 (parallel chunks) and R2.5 (timings), where the share time and the 15 s budget are faced.
 - **Decided (Matt, 11 December 2026):** "proceed as your recommend": every 5th frame, measured first. See "R2.1 ·
   Pass 1 reads every 5th frame". The share estimate above (about 210 s) proved wrong.
+- **Kept (29 December 2026, R2 close):** R2.2's 50-frame reads + 8 workers brought SMB time down to ~copy speed (~232 s).
 
 ## R2.1 · Pass 1 reads every 5th frame, but never fewer than 2,000 frames
 
@@ -343,6 +355,9 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Revisit at:** R2.2. Reading in larger blocks (several frames per call), or reading in parallel, should be the
   fix for the share, not the stride. Also revisit if a short file's medians prove noisy, or the 2,000 floor proves
   too costly.
+- **Kept (29 December 2026, R2 close):** effective stride is now exposed in `ambi.Plan` so `ambix analyse` prints the
+  actual stride used (e.g. `stride 1; requested 5, capped for short file`, Fable H1), and stride-5 determinism across
+  1/2/8 workers is covered by `TestStride5DeterministicAcrossWorkers`.
 
 ## R2.1 · Go 1.27.5, for an encoding/json vulnerability
 
@@ -352,6 +367,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   and the golden points are still bit-exact on arm64 and amd64.
 - **Revisit if:** the next patch release, or the lint tools breaking on a newer Go (go-quality's README, "Toolchain
   traps").
+- **Kept (29 December 2026, R2 close):** govulncheck clean, lint clean.
 
 ## R2.2 · Workers, a supervisor, and reads of 50 frames
 
@@ -385,6 +401,8 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   - Memory matters on Matt's PC (R8.2): smaller chunks, or fewer workers by default.
   - The share needs to be faster than copying the file: the only gain left is reading it once, by caching it locally
     or by a different design for pass 1.
+- **Kept (29 December 2026, R2 close):** determinism held across Fable's stress tests (1/3/8 workers on full recording,
+  108 window/chunk/worker combinations); `points()` now stops calling `emit` promptly on cancellation (Fable A7).
 
 ## R2.3 · points.bin has a fixed level floor
 
@@ -395,6 +413,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Measured:** levels on the full recording run from 1.2 to 41.7 dB in today's band and from -18.2 to 41.7 dB up to
   12 kHz. SNR reaches 46.8 dB; its byte holds 63.75. Nothing in the recording clips.
 - **Revisit if:** a real recording reports clipped points.
+- **Kept (29 December 2026, R2 close):** still deferred to R5 (`meta.json`) and non-drone recordings for revisiting `-40 dB`.
 
 ## R2.3 · points.bin appears only when it is complete
 
@@ -403,6 +422,10 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   not match its count.
 - **Not done:** no fsync. After a power cut the file could be damaged; it can be rebuilt from the recording.
 - **Revisit at:** R5, where the UI shows points as chunks arrive: those come from `Stream`, not from this file.
+- **Kept, strengthened (29 December 2026, R2 close):** `ReadFrames` now fails if the source shrinks after `Open`
+  (Fable A1), so a truncated mid-run read aborts rather than renaming a partial `points.bin`; SIGTERM also aborts
+  cleanly (Fable A4). Sweeping orphan `points.bin.tmp*` after a hard kill (`SIGKILL`/power cut) waits for R5.1's cache
+  folder.
 
 ## R2.4 · Default band is 600 to 12000 Hz; low confidence is derived from `freq_hz`
 
@@ -421,6 +444,9 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   points (10,599 above 6 kHz, 6.0%).
 - **Revisit if:** the H3-VR's real spatial-aliasing limit is measured and differs materially from 6 kHz, or another
   cause of low confidence (not a function of frequency) is added.
+- **Changed slightly (29 December 2026, R2 close):** `Point.LowConfidence()` now rounds `Freq` to the nearest Hz
+  (`math.Round(float64(p.Freq)) > SpatialAliasingHz`) to match `points.bin`'s `uint16` encoding at every sample rate
+  and FFT size (Fable H4 caught 44.1 kHz / N=65536 bin 8917 = 6000.362 Hz).
 
 ## R2.4 · Sliding-window median uses a clamped window and the same power histogram
 
@@ -456,6 +482,11 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
     by 89% (`1,129 -> 120`), and runs locally in 4.1 s.
 - **Revisit if:** window mode is used over a slow network share with a very wide window (each chunk reads its own halo),
   or if a user wants to follow a long steady tone in window mode (a wider window or `median: file` keeps it).
+- **Changed (29 December 2026, R2 close):** Fable A3 measured the local cost cliff for wide windows (`600 s`: 60.5 s /
+  560 MB RSS; `2000 s`: 212 s / 974 MB RSS) and A8 found chunk memory scaling with `frame_rate_hz` (`1000 fps`: 692 MB
+  on 1 worker). Pass-2 chunks are now capped at 600 frames, sliding windows at 3,000 frames (5 min at 10 fps), and
+  `config.Check` caps `analysis.median_window_s` at 300 s (directing longer backgrounds to `analysis.median=file`).
+  Resolved mode/stride/window live in `ambi.Plan` (Fable H1/H2).
 
 ## R2.4 · File mode streams pass 2 through a 3-frame ring buffer
 
@@ -466,6 +497,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   477 MB, failing `TestPeakMemoryDoesNotGrowWithTheFile` against the 1-chunk fixture (81 MB). The 3-frame ring drops
   8-worker file-mode peak heap to 105.5 MB (75.7 MB on the fixture; pass) with no change to any number or runtime.
 - **Revisit if:** window mode's ~370 MB heap across 8 workers matters on Matt's PC (R8.2).
+- **Kept (29 December 2026, R2 close).**
 
 ## R5.4 · General explorer controls: live intensity and directness sliders, and revisiting Bark Huts defaults
 
@@ -485,4 +517,30 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Why:** SPEC.md section 4 forbids writing to the recording or guessing an output path outside the cache folder.
 - **Revisit at:** R5.1, when `--out` becomes optional and omitting it writes `<recording>.ambix/points.bin` (or the
   fallback cache dir).
+- **Kept, tightened (29 December 2026, R2 close):** `--out` now also refuses to overwrite any existing non-empty file
+  that does not start with `AMBP` (Fable A5).
+
+## R2.6 · Fable's R2 review: what was fixed, and what stays deferred
+
+Claude Fable 5.2 ran the Hickey × Armstrong After pass on `r1..89cebe1` (gate, full recording, 108-case window/chunk/worker
+stress matrix, cancellation/signal/truncation experiments). Zero must-fix; five should-fix and nine consider items:
+
+- **Fixed with tests:**
+  - **H1 + H2 + H3:** `ambi.Plan` and `ambi.MedianMode` (`MedianFile`/`MedianWindow`) returned by `ambi.PlanAnalysis`;
+    no nil `medianer` passed to `run`; `ambix analyse` prints the effective mode and stride (e.g. short-file stride cap
+    and window-covering-file fallback).
+  - **H4:** `Point.LowConfidence()` rounds `Freq` to the nearest Hz, matching `points.bin` at every sample rate and FFT size.
+  - **H6:** `Params.check` now validates `SNRdB`, `MinDirect`, and `TopPerFrame`.
+  - **A1:** `Reader.ReadFrames` now fails with `"file shrank"` on `io.EOF` inside `[0, p.frames)` (reconciling R1.1's
+    open-time clamp with mid-run fault containment).
+  - **A2 + A4:** `main.go` listens for `os.Interrupt` + `syscall.SIGTERM` and restores default signal handling via
+    `context.AfterFunc(ctx, stop)` so a second Ctrl-C kills even a blocked SMB read (verified on a FIFO).
+  - **A3 + A8:** pass-2 chunks capped at 600 frames, sliding windows at 3,000 frames, and `analysis.median_window_s`
+    at 300 s.
+  - **A5:** `--out` refuses to overwrite any existing non-empty file that does not start with `AMBP`.
+  - **A6:** `histBucket` clamps NaN/Inf explicitly before `int()` for arm64/amd64 determinism.
+  - **A7:** `points()` checks `ctx.Err()` before calling `emit` and guards `errc != nil` on late emit errors.
+- **Deferred to R5 (by design):** `meta.json` beside `points.bin` (H5), sweeping orphan `points.bin.tmp*` after a hard
+  kill (A4), and file permissions in a shared cache folder (A5). Non-finite float sample diagnostics (A6) wait until
+  real 32-bit float field recordings are seen.
 

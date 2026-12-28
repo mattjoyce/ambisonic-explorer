@@ -70,6 +70,12 @@ func (p Params) check(sampleRate int) error {
 		return fmt.Errorf("hop %d samples: set a positive hop (4800 at 48 kHz is 10 frames a second)", p.Hop)
 	case !(p.FLo >= 0 && p.FHi > p.FLo && p.FHi <= float64(sampleRate)/2):
 		return fmt.Errorf("band %.0f to %.0f Hz is empty or outside 0 to %d Hz: set a band inside it", p.FLo, p.FHi, sampleRate/2)
+	case p.SNRdB < 0 || math.IsNaN(p.SNRdB) || math.IsInf(p.SNRdB, 0):
+		return fmt.Errorf("SNR threshold %v dB: set 0 or more (10 worked)", p.SNRdB)
+	case !(p.MinDirect > 0 && p.MinDirect <= 1):
+		return fmt.Errorf("minimum directness %v: set a value in (0, 1] (0.7 worked)", p.MinDirect)
+	case p.TopPerFrame < 1:
+		return fmt.Errorf("top bins per frame %d: keep at least 1 bin a frame (12 worked)", p.TopPerFrame)
 	}
 	return nil
 }
@@ -85,11 +91,38 @@ type Point struct {
 }
 
 // LowConfidence reports whether p lies above SpatialAliasingHz, where spatial
-// aliasing degrades first-order directions (GOTCHAS.md 21). Because it depends
-// only on Freq, points.bin carries no separate flag byte: readers derive it
-// from freq_hz with the same threshold.
+// aliasing degrades first-order directions (GOTCHAS.md 21). It rounds Freq to
+// the nearest Hz, matching points.bin's uint16 freq_hz encoding, so the flag
+// never disagrees between in-memory points and points read back from disk at
+// any sample rate or FFT size.
 func (p Point) LowConfidence() bool {
-	return p.Freq > SpatialAliasingHz
+	return math.Round(float64(p.Freq)) > SpatialAliasingHz
+}
+
+// MedianMode is how an analysis actually computes each bin's background median
+// after resolving Params against the file's length.
+type MedianMode string
+
+const (
+	// MedianFile computes one background median per bin over the whole file (pass 1).
+	MedianFile MedianMode = "file"
+	// MedianWindow computes a sliding-window background median per bin inside pass 2.
+	MedianWindow MedianMode = "window"
+)
+
+// Plan is the resolved analysis plan for one recording and set of Params.
+// Callers (CLI output, R5's meta.json) print and store this rather than the
+// raw request, so short-file stride caps and windows that cover the whole file
+// are reported honestly.
+type Plan struct {
+	Frames            int        // analysis frames (nfr)
+	Bins              int        // FFT bins in the analysed band
+	ChunkFrames       int        // frames per pass-2 chunk
+	Mode              MedianMode // effective median mode
+	MedianStride      int        // effective pass-1 stride (0 in window mode)
+	WindowFrames      int        // effective sliding window in frames (0 in file mode)
+	WindowS           float64    // effective sliding window in seconds (0 in file mode)
+	WindowCoveredFile bool       // true when a requested window covered the whole file and ran as MedianFile stride 1
 }
 
 // minMedianSamples is the fewest frames pass 1 samples per bin when the file
@@ -98,32 +131,42 @@ func (p Point) LowConfidence() bool {
 // (docs/decisions.md, "R2.1 · Pass 1 reads every 5th frame").
 const minMedianSamples = 2000
 
-// medianStride is the step pass 1 actually takes: MedianStride, or less, so
-// that at least minMedianSamples frames are sampled. A window that covers the
-// whole file reads every frame.
-func (a *analysis) medianStride() int {
-	if a.winFrames > 0 {
-		return 1
-	}
-	return min(max(a.nfr/minMedianSamples, 1), a.p.MedianStride)
-}
-
-// chunkSeconds is about how much audio pass 2 holds at once (SPEC.md 5.3).
-const chunkSeconds = 60
+const (
+	// chunkSeconds is about how much audio pass 2 holds at once (SPEC.md 5.3).
+	chunkSeconds = 60
+	// maxChunkFrames caps pass-2 chunk size in frames so high frame rates do
+	// not blow up per-worker window-mode memory (60 s at 10 fps = 600 frames).
+	maxChunkFrames = 600
+	// maxWindowFrames caps sliding-window width in frames (5 min at 10 fps) to
+	// avoid the per-chunk halo cost cliff on long files; wider backgrounds
+	// belong in whole-file mode.
+	maxWindowFrames = 3000
+)
 
 // analysis is one run of the passes: what they need, fixed before they start.
 type analysis struct {
-	r         *Reader
-	p         Params
-	caps      [4]int // caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU
-	sr        float64
-	k0        int       // the band's first FFT bin
-	nb        int       // bins in the band
-	nfr       int       // frames in the file
-	chunk     int       // frames per pass-2 chunk
-	workers   int       // goroutines for each pass; the output does not depend on it
-	winFrames int       // 0: whole file; >0: sliding median window in frames (clamped to nfr)
-	histPow   []float32 // power at the centre of each histogram step (window mode)
+	r       *Reader
+	p       Params
+	plan    Plan
+	caps    [4]int // caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU
+	sr      float64
+	k0      int       // the band's first FFT bin
+	nb      int       // bins in the band
+	nfr     int       // frames in the file
+	chunk   int       // frames per pass-2 chunk
+	workers int       // goroutines for each pass; the output does not depend on it
+	histPow []float32 // power at the centre of each histogram step (window mode)
+}
+
+// PlanAnalysis resolves p against r and l without reading any audio samples.
+// It returns the exact plan Stream and Analyse will run, or the same error
+// they would return.
+func PlanAnalysis(r *Reader, l Layout, p Params) (Plan, error) {
+	a, err := newAnalysis(r, l, p, 1)
+	if err != nil {
+		return Plan{}, err
+	}
+	return a.plan, nil
 }
 
 // newAnalysis checks that the file, layout and settings can be analysed.
@@ -140,33 +183,54 @@ func newAnalysis(r *Reader, l Layout, p Params, workers int) (*analysis, error) 
 		return nil, err
 	}
 	sr := float64(r.info.SampleRate)
-	a := &analysis{r: r, p: p, caps: caps, sr: sr,
-		k0: int(p.FLo * float64(p.N) / sr), nfr: int((r.plan.frames - int64(p.N)) / int64(p.Hop)),
-		chunk: max(1, int(chunkSeconds*sr)/p.Hop), workers: workers}
-	if a.workers < 1 {
-		a.workers = runtime.GOMAXPROCS(0)
-	}
-	a.nb = int(p.FHi*float64(p.N)/sr) - a.k0
-	if a.nb < 1 {
+	k0 := int(p.FLo * float64(p.N) / sr)
+	nb := int(p.FHi*float64(p.N)/sr) - k0
+	if nb < 1 {
 		return nil, fmt.Errorf("band %.0f to %.0f Hz is narrower than one FFT bin: widen it", p.FLo, p.FHi)
 	}
-	if a.nfr < 3 {
+	nfr := int((r.plan.frames - int64(p.N)) / int64(p.Hop))
+	if nfr < 3 {
 		return nil, fmt.Errorf("the file is %d frames long; analysis needs at least %d (window plus 3 hops)",
 			r.plan.frames, int64(p.N)+3*int64(p.Hop))
 	}
-	if p.MedianWindowS > 0 {
-		wf := math.Round(p.MedianWindowS * sr / float64(p.Hop))
-		if wf < 3 {
-			return nil, fmt.Errorf("median window %.3g s is fewer than 3 frames: widen it, or set 0 for the whole file", p.MedianWindowS)
-		}
-		if wf >= float64(a.nfr) {
-			a.winFrames = a.nfr
-		} else {
-			a.winFrames = int(wf)
-			a.histPow = newHistPowers()
-		}
+	chunk := min(max(1, int(chunkSeconds*sr)/p.Hop), maxChunkFrames)
+	plan, err := resolvePlan(p, sr, nfr, nb, chunk)
+	if err != nil {
+		return nil, err
+	}
+	if workers < 1 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	a := &analysis{r: r, p: p, plan: plan, caps: caps, sr: sr, k0: k0, nb: nb, nfr: nfr, chunk: chunk, workers: workers}
+	if plan.Mode == MedianWindow {
+		a.histPow = newHistPowers()
 	}
 	return a, nil
+}
+
+func resolvePlan(p Params, sr float64, nfr, nb, chunk int) (Plan, error) {
+	plan := Plan{Frames: nfr, Bins: nb, ChunkFrames: chunk, Mode: MedianFile}
+	if p.MedianWindowS == 0 {
+		plan.MedianStride = min(max(nfr/minMedianSamples, 1), p.MedianStride)
+		return plan, nil
+	}
+	wf := math.Round(p.MedianWindowS * sr / float64(p.Hop))
+	if wf < 3 {
+		return Plan{}, fmt.Errorf("median window %.3g s is fewer than 3 frames: widen it, or set 0 for the whole file", p.MedianWindowS)
+	}
+	if wf >= float64(nfr) {
+		plan.MedianStride = 1
+		plan.WindowCoveredFile = true
+		return plan, nil
+	}
+	if wf > maxWindowFrames {
+		return Plan{}, fmt.Errorf("sliding median window %.3g s (%.0f frames) exceeds the %d-frame limit: "+
+			"use a shorter window or whole-file mode (analysis.median=file)", p.MedianWindowS, wf, maxWindowFrames)
+	}
+	plan.Mode = MedianWindow
+	plan.WindowFrames = int(wf)
+	plan.WindowS = float64(plan.WindowFrames) * float64(p.Hop) / sr
+	return plan, nil
 }
 
 // Analyse runs both passes on every CPU and returns every point, in time
@@ -211,14 +275,10 @@ func Stream(ctx context.Context, r *Reader, l Layout, p Params, workers int, emi
 	if err != nil {
 		return err
 	}
-	var m medianer
-	if !a.windowed() {
-		m = newHistogram(a.nb)
-	}
-	return a.run(ctx, m, emit)
+	return a.run(ctx, emit)
 }
 
-func (a *analysis) windowed() bool { return a.winFrames > 0 && a.winFrames < a.nfr }
+func (a *analysis) windowed() bool { return a.plan.Mode == MedianWindow }
 
 // medianer collects each bin's power over pass 1 and gives each bin's median.
 // Frames may arrive in any order; the medians must not depend on it. Calls
@@ -228,10 +288,14 @@ type medianer interface {
 	medians() []float32
 }
 
-func (a *analysis) run(ctx context.Context, m medianer, emit func([]Point) error) error {
+func (a *analysis) run(ctx context.Context, emit func([]Point) error) error {
 	if a.windowed() {
 		return a.points(ctx, nil, emit)
 	}
+	return a.runFile(ctx, newHistogram(a.nb), emit)
+}
+
+func (a *analysis) runFile(ctx context.Context, m medianer, emit func([]Point) error) error {
 	med, err := a.medians(ctx, m)
 	if err != nil {
 		return err
@@ -245,11 +309,11 @@ func (a *analysis) run(ctx context.Context, m medianer, emit func([]Point) error
 // Pass 1 reads every 5th frame").
 const blockFrames = 50
 
-// medians is pass 1: the unsmoothed power of every medianStride-th frame,
+// medians is pass 1: the unsmoothed power of every plan.MedianStride-th frame,
 // per bin, into m. Workers take blocks of blockFrames samples and add each
 // block to m under a lock.
 func (a *analysis) medians(ctx context.Context, m medianer) ([]float32, error) {
-	step := a.medianStride()
+	step := a.plan.MedianStride
 	n := (a.nfr + step - 1) / step // frames sampled
 	specs, pws := make([]*spectra, a.workers), make([][]float32, a.workers)
 	var mu sync.Mutex // guards m
@@ -334,14 +398,19 @@ func (a *analysis) points(ctx context.Context, med []float32, emit func([]Point)
 		})
 	}()
 	for i := 0; i < n; {
+		if err := ctx.Err(); err != nil {
+			return drainWorkers(errc, err)
+		}
 		select {
+		case <-ctx.Done():
+			return drainWorkers(errc, ctx.Err())
 		case pts := <-out[i]:
+			if err := ctx.Err(); err != nil {
+				return drainWorkers(errc, err)
+			}
 			if err := emit(pts); err != nil {
 				cancel()
-				if werr := <-errc; werr != nil && !errors.Is(werr, context.Canceled) {
-					return errors.Join(err, werr) // a worker failed at the same moment: keep both
-				}
-				return err
+				return drainWorkers(errc, err)
 			}
 			i++
 		case err := <-errc:
@@ -355,6 +424,21 @@ func (a *analysis) points(ctx context.Context, med []float32, emit func([]Point)
 		return <-errc
 	}
 	return nil
+}
+
+// drainWorkers waits for fanOut to finish if it is still running, keeping any
+// non-cancellation worker error alongside primary.
+func drainWorkers(errc chan error, primary error) error {
+	if errc == nil {
+		return primary
+	}
+	if werr := <-errc; werr != nil && !errors.Is(werr, context.Canceled) {
+		if errors.Is(primary, context.Canceled) {
+			return werr
+		}
+		return errors.Join(primary, werr)
+	}
+	return primary
 }
 
 // chunkPoints makes chunk i's points with k's buffers.

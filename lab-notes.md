@@ -124,3 +124,57 @@ external volume took 1.4 to 1.9 s once; the same read warm takes 11 ms. That is 
 
 **Found while reading the card:** SPEC.md's "sample every 5th frame" does not deliver R2.1's own memory criterion.
 That is why the median question went to Matt.
+
+## 29 December 2026: R2 closed (direction of arrival at scale)
+
+**Built.**
+- R2.1: two-pass streaming `Stream` with fixed-size 0.05 dB power-histogram medians (so memory stays bounded regardless
+  of file length), pass 1 sampling every 5th frame with a 2,000-frame floor (`min(stride, max(1, frames/2000))`), and
+  Go 1.27.5 for GO-2026-7038.
+- R2.2: parallel pass 1 and pass 2 via `fanOut` supervisor (recovers worker panics as errors, cancels on first error,
+  emits pass-2 chunks in index order) and 50-frame block reads.
+- R2.3: atomic `PointsWriter` / `ReadPoints` for the 12-byte `points.bin` (`AMBP` v1) format with fixed `-40 dB` level
+  floor and clipped-point counters.
+- R2.4: default upper band raised to 12 kHz, `Point.LowConfidence()` derived above 6 kHz, clamped sliding-window median
+  mode (`analysis.median=window`, default 60 s), and 3-frame ring buffer in file mode.
+- R2.5: `ambix analyse --out FILE` CLI subcommand and automated `SPEC.md` §10 acceptance tests 2–5.
+
+**Review.** Hickey × Armstrong, After pass on `r1..89cebe1`, by Claude Fable 5.2 (in-process, ran the gate, local full
+recording, and a 108-case window/chunk/worker stress matrix). Zero must-fix; five should-fix (H1, H2, A1, A2, A3) and
+nine consider items (H3–H6, A4–A8). Every should-fix and every non-R5 consider item was fixed with regression tests:
+- `ambi.Plan` / `ambi.PlanAnalysis` exposes the resolved `MedianMode` (`MedianFile`/`MedianWindow`), effective stride,
+  and window frames so `ambix analyse` prints what actually ran and `run` no longer passes a nil `medianer` (H1–H3).
+- `Point.LowConfidence()` rounds `Freq` to the nearest Hz, matching `points.bin` at every sample rate and FFT size (H4).
+- `Params.check` validates `SNRdB`, `MinDirect`, and `TopPerFrame` (H6).
+- `Reader.ReadFrames` now errors (`"file shrank"`) if `io.EOF` occurs inside `[0, frames)` instead of silently returning
+  zeros, reconciling open-time truncation clamping with mid-run fault containment (A1).
+- `main.go` catches `SIGTERM` alongside `SIGINT` and calls `context.AfterFunc(ctx, stop)` so a second Ctrl-C terminates
+  even a blocked SMB `pread` (reproduced and verified on a FIFO) (A2, A4).
+- Capped pass-2 chunks at 600 frames, sliding windows at 3,000 frames, and `analysis.median_window_s` at 300 s to
+  eliminate the wide-window / high-fps cost cliffs (A3, A8).
+- `--out` refuses to overwrite any existing non-empty file that does not begin with `AMBP` (A5).
+- `histBucket` clamps NaN/±Inf before `int()` for arm64/amd64 determinism (A6); `points()` checks `ctx.Err()` before
+  calling `emit` (A7).
+- Deferred to R5: `meta.json` beside `points.bin` (H5), orphan `points.bin.tmp*` sweep after hard kill (A4), and
+  shared-cache file permissions (A5).
+
+**Measured at the close.**
+- Gate (`~/go-quality/check.sh .`): PASS (gofmt, vet, golangci-lint 0 issues, govulncheck clean, `go test -race
+  -shuffle` ok). Cross-compile `GOOS=windows GOARCH=amd64 go build ./...` PASS; `GOARCH=amd64 go test` (Rosetta) PASS.
+- Acceptance tests 2–5 (`internal/ambi/acceptance_test.go`):
+  - Test 2: 1,801 points on fixture at 12 kHz defaults (target 1,500–2,100; 11 above 6 kHz; 5.6 kHz exact ref 1,790).
+  - Test 3: overhead pass 14.0–14.5 s (900–2200 Hz) at el +62.8°, az −61.3° (26 points; target >50°).
+  - Test 4: 7.0–11.0 s monotonic unwrapped azimuth sweep +318.0° (target 250–360°).
+  - Test 5: 8 synthetic plane waves across all octants and elevations (−45° to +75°) recovered within 1°.
+- Determinism: `points.bin` byte-identical across worker counts (1, 2, 8 in suite including stride-5; 1, 3, 8 on full
+  recording in both modes; 108 window/chunk/worker combinations verified by Fable).
+- Full recording (`261206_001.WAV`, 1.28 GB, M1 8 GB, 8 workers, 600–12000 Hz):
+  - Points: 176,791 in file mode (10,599 >6 kHz, 2,121,508 B), 166,277 in 60 s window mode (8,263 >6 kHz). At 5.6 kHz:
+    165,566 vs reference 165,615 (−49, −0.03%).
+  - Time: local SSD 2.2 s quiet / 5.58 s cold (`F_NOCACHE`, `mincore` 0% resident) / 7.64 s warm under load (file
+    mode), 4.1 s quiet (window 60 s); SMB share 232.0 s cold / 233.8 s warm (share copy 182.9 s).
+  - Peak live heap: 105.5 MB file mode (vs 75.7 MB on 25 s fixture; bounded), ~372 MB window 60 s across 8 workers.
+
+**Not checked.** The 15 s budget on Matt's Windows PC (scheduled for R8.2), real SMB mid-read stall (A2 verified via
+FIFO), real RF64 file.
+

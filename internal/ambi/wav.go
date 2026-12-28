@@ -417,7 +417,11 @@ func (r *Reader) ReadFrames(start int64, dst []float32) error {
 		n = int(p.frames - start)
 	}
 	buf := make([]byte, n*p.blockAlign)
-	if _, err := r.f.ReadAt(buf, p.offset+start*int64(p.blockAlign)); err != nil && !errors.Is(err, io.EOF) {
+	got, err := r.f.ReadAt(buf, p.offset+start*int64(p.blockAlign))
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("reading frames %d to %d: file shrank (got %d of %d bytes)", start, start+int64(n), got, len(buf))
+		}
 		return fmt.Errorf("reading frames %d to %d: %w", start, start+int64(n), err)
 	}
 	decodeSamples(dst[:n*p.channels], buf, p.width, p.float)

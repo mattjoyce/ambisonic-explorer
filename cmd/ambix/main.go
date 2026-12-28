@@ -20,10 +20,15 @@ import (
 	"context"
 	"os"
 	"os/signal"
+	"syscall"
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Restore default signal handling as soon as the first signal cancels ctx,
+	// so a second Ctrl-C terminates even if a worker is blocked in a stalled
+	// SMB read (Fable R2.6 review, A2).
+	context.AfterFunc(ctx, stop)
 	code := run(os.Args[1:], env{
 		ctx: ctx, stdout: os.Stdout, stderr: os.Stderr, environ: os.Environ(),
 		configDir: os.UserConfigDir, cacheDir: os.UserCacheDir,

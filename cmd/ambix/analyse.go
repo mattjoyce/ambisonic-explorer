@@ -58,6 +58,12 @@ func runAnalyse(inArg, outArg, layoutID string, cf *configFlags, e env) int {
 		return exitFailed
 	}
 	params := loaded.Config.Analysis.Params(i.SampleRate)
+	plan, err := ambi.PlanAnalysis(r, layout, params)
+	if err != nil {
+		_ = r.Close()
+		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
+		return exitFailed
+	}
 	start := time.Now()
 	count, lowConf, clipped, err := streamToPointsFile(e, r, layout, params, outPath)
 	cerr := r.Close()
@@ -69,7 +75,7 @@ func runAnalyse(inArg, outArg, layoutID string, cf *configFlags, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", cerr)
 		return exitFailed
 	}
-	text := analyseText(inPath, outPath, i, layout, params, count, lowConf, clipped, time.Since(start))
+	text := analyseText(inPath, outPath, i, layout, params, plan, count, lowConf, clipped, time.Since(start))
 	if _, err := io.WriteString(e.stdout, text); err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: could not write: %v\n", err)
 		return exitFailed
@@ -89,11 +95,38 @@ func resolveAnalysePaths(inArg, outArg string) (inPath, outPath string, err erro
 	if samePath(inPath, outPath) {
 		return "", "", fmt.Errorf("--out %s names the recording itself: the source recording is never written to", outArg)
 	}
-	if st, err := os.Stat(outPath); err == nil && st.IsDir() {
-		return "", "", fmt.Errorf("--out %s is a directory: give a file path, such as %s",
-			outArg, filepath.Join(outArg, "points.bin"))
+	if err := checkOutputPath(outPath, outArg); err != nil {
+		return "", "", err
 	}
 	return inPath, outPath, nil
+}
+
+// checkOutputPath refuses a directory or an existing non-empty file that does
+// not start with points.bin's "AMBP" magic, so --out cannot silently clobber
+// an unrelated recording or document (Fable R2.6 review, A5).
+func checkOutputPath(outPath, outArg string) error {
+	st, err := os.Stat(outPath)
+	if err != nil {
+		return nil // missing or unreadable path is handled by CreatePoints
+	}
+	if st.IsDir() {
+		return fmt.Errorf("--out %s is a directory: give a file path, such as %s",
+			outArg, filepath.Join(outArg, "points.bin"))
+	}
+	if st.Size() == 0 {
+		return nil
+	}
+	f, err := os.Open(outPath) //nolint:gosec // G304: caller-chosen output path checked before overwriting
+	if err != nil {
+		return nil
+	}
+	var magic [4]byte
+	n, _ := io.ReadFull(f, magic[:])
+	_ = f.Close()
+	if n < 4 || string(magic[:]) != "AMBP" {
+		return fmt.Errorf("--out %s already exists and is not a points.bin: choose another path or remove it first", outArg)
+	}
+	return nil
 }
 
 func samePath(a, b string) bool {
@@ -130,7 +163,7 @@ func streamToPointsFile(e env, r *ambi.Reader, layout ambi.Layout, params ambi.P
 	return w.Count(), lowConf, w.Clipped(), nil
 }
 
-func analyseText(inPath, outPath string, i ambi.Info, l ambi.Layout, p ambi.Params,
+func analyseText(inPath, outPath string, i ambi.Info, l ambi.Layout, p ambi.Params, plan ambi.Plan,
 	count, lowConf uint64, clipped int, elapsed time.Duration,
 ) string {
 	var b strings.Builder
@@ -139,10 +172,15 @@ func analyseText(inPath, outPath string, i ambi.Info, l ambi.Layout, p ambi.Para
 	line("output", "%s", outPath)
 	line("layout", "%s: %s, %s, mic %s (%s)", orNone(l.ID), l.Format, strings.Join(l.Tracks, " "), orNone(l.Mic), l.From)
 	line("band", "%.0f to %.0f Hz (low confidence above %d Hz)", p.FLo, p.FHi, ambi.SpatialAliasingHz)
-	if p.MedianWindowS > 0 {
-		line("median", "window %.3g s", p.MedianWindowS)
-	} else {
-		line("median", "file (stride %d)", p.MedianStride)
+	switch {
+	case plan.Mode == ambi.MedianWindow:
+		line("median", "window %.3g s (%d frames)", plan.WindowS, plan.WindowFrames)
+	case plan.WindowCoveredFile:
+		line("median", "file (stride 1; requested window %.3g s covers the file)", p.MedianWindowS)
+	case plan.MedianStride != p.MedianStride:
+		line("median", "file (stride %d; requested %d, capped for short file)", plan.MedianStride, p.MedianStride)
+	default:
+		line("median", "file (stride %d)", plan.MedianStride)
 	}
 	line("points", "%d (%d above %d Hz)", count, lowConf, ambi.SpatialAliasingHz)
 	if clipped > 0 {

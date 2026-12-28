@@ -38,7 +38,7 @@ func TestAnalyseOnTheFixture(t *testing.T) {
 	if got := field(out, "band"); !strings.Contains(got, "600 to 12000 Hz") {
 		t.Errorf("band: %q", got)
 	}
-	if got := field(out, "median"); got != "file (stride 5)" {
+	if got := field(out, "median"); got != "file (stride 1; requested 5, capped for short file)" {
 		t.Errorf("median: %q", got)
 	}
 	if got := field(out, "points"); got != "1801 (11 above 6000 Hz)" {
@@ -122,11 +122,21 @@ func TestAnalyseHonoursConfigFlags(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("window exit %d: %s", code, errOut)
 	}
-	if got := field(out, "median"); got != "window 10 s" {
+	if got := field(out, "median"); got != "window 10 s (100 frames)" {
 		t.Errorf("median: %q", got)
 	}
 	if got := field(out, "points"); got != "1632 (28 above 6000 Hz)" {
 		t.Errorf("points at window 10 s: %q", got)
+	}
+
+	// Default 60 s window covers the 25 s fixture: stdout must say it ran as file mode stride 1 (Fable H1).
+	outWide := filepath.Join(dir, "wide.bin")
+	code, out, errOut = runAnalyseArgs(t, "--set", "analysis.median=window", "--out", outWide, fixtureWAV)
+	if code != exitOK {
+		t.Fatalf("60s window exit %d: %s", code, errOut)
+	}
+	if got := field(out, "median"); got != "file (stride 1; requested window 60 s covers the file)" {
+		t.Errorf("wide window median: %q", got)
 	}
 }
 
@@ -134,6 +144,10 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	out := filepath.Join(dir, "points.bin")
+	unrelated := filepath.Join(dir, "other.wav")
+	if err := os.WriteFile(unrelated, []byte("RIFFnot-points-bin"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	plain := plainWAV(t)
 	link := filepath.Join(dir, "link.wav")
 	absFixture, err := filepath.Abs(fixtureWAV)
@@ -155,12 +169,14 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 		{"two recordings", []string{"--out", out, fixtureWAV, fixtureWAV}, exitBadUsage, "give one recording"},
 		{"out is recording", []string{"--out", fixtureWAV, fixtureWAV}, exitBadUsage, "never written to"},
 		{"out is symlink to recording", []string{"--out", link, fixtureWAV}, exitBadUsage, "never written to"},
+		{"out is unrelated file", []string{"--out", unrelated, fixtureWAV}, exitBadUsage, "not a points.bin"},
 		{"out is directory", []string{"--out", dir, fixtureWAV}, exitBadUsage, "is a directory"},
 		{"missing file", []string{"--out", out, "/nonexistent/x.wav"}, exitFailed, "/nonexistent/x.wav"},
 		{"no declared layout", []string{"--out", out, plain}, exitFailed, "--layout h3vr-a-upright"},
 		{"too short with layout", []string{"--layout", "h3vr-a-upright", "--out", out, plain}, exitFailed, "at least"},
 		{"unknown layout", []string{"--layout", "h3vr", "--out", out, fixtureWAV}, exitFailed, "not a layout ambix knows"},
 		{"bad setting", []string{"--set", "analysis.snr_db=-5", "--out", out, fixtureWAV}, exitFailed, "analysis.snr_db"},
+		{"window too wide", []string{"--set", "analysis.median_window_s=600", "--out", out, fixtureWAV}, exitFailed, "analysis.median_window_s"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -174,12 +190,12 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 }
 
 // A failed run (too-short file, bad band, or cancelled context) must leave any
-// earlier file at --out untouched and remove its temporary file.
+// earlier points.bin at --out untouched and remove its temporary file.
 func TestAnalyseFailureLeavesEarlierOutputUntouched(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	out := filepath.Join(dir, "points.bin")
-	sentinel := []byte("keep me intact")
+	sentinel := []byte("AMBP-keep-me-intact")
 	if err := os.WriteFile(out, sentinel, 0o600); err != nil {
 		t.Fatal(err)
 	}

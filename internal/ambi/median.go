@@ -17,8 +17,17 @@ const (
 )
 
 // histBucket maps a bin's unsmoothed power |W|^2 to its histogram step.
+// Non-finite powers (from damaged 32-bit float WAVs) clamp explicitly before
+// the int conversion, which is otherwise architecture-dependent.
 func histBucket(pw float32) uint16 {
-	db := 10 * math.Log10(math.Max(float64(pw), 1e-30))
+	f := float64(pw)
+	switch {
+	case math.IsNaN(f) || math.IsInf(f, -1):
+		return 0
+	case math.IsInf(f, 1):
+		return histSteps - 1
+	}
+	db := 10 * math.Log10(math.Max(f, 1e-30))
 	i := min(max(int(math.Floor((db-histLoDB)/histStepDB)), 0), histSteps-1)
 	return uint16(i)
 }
@@ -140,11 +149,12 @@ func windowBounds(f, winF, nfr int) (lo, hi int) {
 }
 
 // windowMedians computes each frame's per-bin background median for chunk
-// [c0, c1) using a sliding window of a.winFrames frames. Frames already in
-// k.raw are reused; only the halo frames outside k.raw are read from disk.
+// [c0, c1) using a sliding window of a.plan.WindowFrames frames. Frames already
+// in k.raw are reused; only the halo frames outside k.raw are read from disk.
 func (a *analysis) windowMedians(ctx context.Context, k *chunker, c0, c1 int) ([]float32, error) {
-	wlo, _ := windowBounds(c0, a.winFrames, a.nfr)
-	_, whi := windowBounds(c1-1, a.winFrames, a.nfr)
+	winF := a.plan.WindowFrames
+	wlo, _ := windowBounds(c0, winF, a.nfr)
+	_, whi := windowBounds(c1-1, winF, a.nfr)
 	if err := a.fillBuckets(ctx, k, wlo, whi); err != nil {
 		return nil, err
 	}
@@ -155,13 +165,13 @@ func (a *analysis) windowMedians(ctx context.Context, k *chunker, c0, c1 int) ([
 	k.wmed = k.wmed[:rows*a.nb]
 	for b := range a.nb {
 		k.sh.reset()
-		a0, a1 := windowBounds(c0, a.winFrames, a.nfr)
+		a0, a1 := windowBounds(c0, winF, a.nfr)
 		for f := a0; f < a1; f++ {
 			k.sh.add(k.buckets[(f-wlo)*a.nb+b])
 		}
 		k.wmed[b] = k.sh.median(a.histPow)
 		for f := c0 + 1; f < c1; f++ {
-			n0, n1 := windowBounds(f, a.winFrames, a.nfr)
+			n0, n1 := windowBounds(f, winF, a.nfr)
 			for r := a0; r < n0; r++ {
 				k.sh.remove(k.buckets[(r-wlo)*a.nb+b])
 			}

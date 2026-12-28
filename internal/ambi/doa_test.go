@@ -50,6 +50,13 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 		{"NaN median window", "median window", 4, 48000, h3vr, bad(func(p *Params) { p.MedianWindowS = math.NaN() })},
 		{"infinite median window", "median window", 4, 48000, h3vr, bad(func(p *Params) { p.MedianWindowS = math.Inf(1) })},
 		{"window under 3 frames", "fewer than 3 frames", 4, 48000, h3vr, bad(func(p *Params) { p.MedianWindowS = 0.1 })},
+		{"negative SNR", "SNR threshold", 4, 48000, h3vr, bad(func(p *Params) { p.SNRdB = -1 })},
+		{"NaN SNR", "SNR threshold", 4, 48000, h3vr, bad(func(p *Params) { p.SNRdB = math.NaN() })},
+		{"zero directness", "minimum directness", 4, 48000, h3vr, bad(func(p *Params) { p.MinDirect = 0 })},
+		{"directness above 1", "minimum directness", 4, 48000, h3vr, bad(func(p *Params) { p.MinDirect = 1.1 })},
+		{"NaN directness", "minimum directness", 4, 48000, h3vr, bad(func(p *Params) { p.MinDirect = math.NaN() })},
+		{"zero top bins", "top bins per frame", 4, 48000, h3vr, bad(func(p *Params) { p.TopPerFrame = 0 })},
+		{"negative top bins", "top bins per frame", 4, 48000, h3vr, bad(func(p *Params) { p.TopPerFrame = -3 })},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -63,18 +70,93 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 	}
 }
 
+// PlanAnalysis returns the resolved mode, stride and bounds so callers report
+// what actually runs and catch cost-cliff windows before starting (Fable H1,
+// H2, A3, A8).
+func TestPlanAnalysis(t *testing.T) {
+	t.Parallel()
+	r := mustOpen(t, fixtureWAV)
+	l, err := r.Info().Layout()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Short fixture with default stride 5 caps effective stride to 1.
+	plan, err := PlanAnalysis(r, l, DefaultParams(48000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Mode != MedianFile || plan.MedianStride != 1 || plan.WindowCoveredFile {
+		t.Errorf("default fixture plan: %+v", plan)
+	}
+
+	// Window wider than the 25 s fixture runs as MedianFile stride 1 and says so.
+	p60 := DefaultParams(48000)
+	p60.MedianWindowS = 60
+	plan60, err := PlanAnalysis(r, l, p60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan60.Mode != MedianFile || plan60.MedianStride != 1 || !plan60.WindowCoveredFile {
+		t.Errorf("60s window on 25s fixture: %+v", plan60)
+	}
+
+	// 10 s window on 25 s fixture runs as MedianWindow with 100 frames.
+	p10 := DefaultParams(48000)
+	p10.MedianWindowS = 10
+	plan10, err := PlanAnalysis(r, l, p10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan10.Mode != MedianWindow || plan10.WindowFrames != 100 || plan10.MedianStride != 0 {
+		t.Errorf("10s window on 25s fixture: %+v", plan10)
+	}
+
+	// High frame rate (1000 fps, hop 48): chunk is capped at maxChunkFrames (A8),
+	// and a 10 s window (10,000 frames > maxWindowFrames) is refused (A3).
+	pFast := DefaultParams(48000)
+	pFast.Hop = 48
+	pFast.MedianWindowS = 1 // 1000 frames <= maxWindowFrames
+	planFast, err := PlanAnalysis(r, l, pFast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planFast.ChunkFrames != maxChunkFrames {
+		t.Errorf("high-fps chunk = %d, want cap %d", planFast.ChunkFrames, maxChunkFrames)
+	}
+	pFast.MedianWindowS = 10 // 10,000 frames > maxWindowFrames, < 24,914 nfr
+	if _, err := PlanAnalysis(r, l, pFast); err == nil || !strings.Contains(err.Error(), "exceeds the") {
+		t.Errorf("10,000-frame sliding window: got err=%v, want limit error", err)
+	}
+}
+
 // Points above SpatialAliasingHz (6 kHz) are lower confidence (GOTCHAS.md 21),
-// and the flag survives a points.bin round trip because it comes from Freq.
+// rounded to the nearest Hz to match points.bin so in-memory and on-disk flags
+// never disagree at any sample rate or FFT size (Fable H4).
 func TestPointLowConfidence(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		freq float32
 		want bool
 	}{
-		{600, false}, {5999, false}, {SpatialAliasingHz, false}, {SpatialAliasingHz + 0.1, true}, {12000, true},
+		{600, false},
+		{5999, false},
+		{SpatialAliasingHz, false},
+		{6000.362, false}, // 44.1 kHz / N=65536 bin 8917: rounds to 6000 Hz in points.bin
+		{6000.6, true},
+		{12000, true},
 	} {
-		if got := (Point{Freq: c.freq}).LowConfidence(); got != c.want {
-			t.Errorf("%.1f Hz: LowConfidence %v, want %v", c.freq, got, c.want)
+		p := Point{T: 1, Freq: c.freq, X: 1, LevelDB: 10, SNRdB: 15, Direct: 0.9}
+		if got := p.LowConfidence(); got != c.want {
+			t.Errorf("%.3f Hz: LowConfidence %v, want %v", c.freq, got, c.want)
+		}
+		back, err := ReadPoints(writePoints(t, []Point{p}), PointLevelMinDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if back[0].LowConfidence() != c.want {
+			t.Errorf("%.3f Hz after points.bin (%.0f Hz): LowConfidence %v, want %v",
+				c.freq, back[0].Freq, back[0].LowConfidence(), c.want)
 		}
 	}
 	pts := mustFixturePoints(t)
