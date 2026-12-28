@@ -9,73 +9,156 @@ import (
 	"time"
 
 	"github.com/mattjoyce/ambisonic-explorer/internal/ambi"
+	"github.com/mattjoyce/ambisonic-explorer/internal/cache"
+	"github.com/mattjoyce/ambisonic-explorer/internal/config"
 )
 
+type analyseOptions struct {
+	inArg    string
+	outArg   string
+	layoutID string
+	force    bool
+	cf       configFlags
+}
+
 func analyseCmd(args []string, e env) int {
-	var cf configFlags
+	var opts analyseOptions
 	fs := newFlags("analyse",
-		"ambix analyse --out FILE [--layout ID] [--config FILE] [--set section.key=value]... <recording.wav>",
+		"ambix analyse [--out FILE] [--force] [--layout ID] [--config FILE] [--set section.key=value]... <recording.wav>",
 		e.stderr)
-	outFlag := fs.String("out", "", "write points.bin to `FILE` (required until the cache folder is built in card R5.1)")
-	layoutID := fs.String("layout", "", "state the layout by `ID` instead of reading it from the file ("+
+	fs.StringVar(&opts.outArg, "out", "", "write points.bin directly to `FILE` instead of the recording's .ambix cache folder")
+	fs.BoolVar(&opts.force, "force", false, "rebuild the cache even when meta.json says it is up to date")
+	fs.StringVar(&opts.layoutID, "layout", "", "state the layout by `ID` instead of reading it from the file ("+
 		strings.TrimPrefix(ambi.StateByHand(), "state the layout by hand with --layout ")+")")
-	cf.register(fs)
-	if err := fs.Parse(args); err != nil {
+	opts.cf.register(fs)
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
 		return exitCode(err)
 	}
-	if fs.NArg() != 1 {
+	if len(pos) != 1 {
 		_, _ = fmt.Fprintln(e.stderr, "ambix analyse: give one recording. Run 'ambix analyse -h'.")
 		return exitBadUsage
 	}
-	if *outFlag == "" {
-		_, _ = fmt.Fprintln(e.stderr, "ambix analyse: give an output path with --out FILE (the cache folder is built in card R5.1). Run 'ambix analyse -h'.")
-		return exitBadUsage
-	}
-	return runAnalyse(fs.Arg(0), *outFlag, *layoutID, &cf, e)
+	opts.inArg = pos[0]
+	return runAnalyse(&opts, e)
 }
 
-func runAnalyse(inArg, outArg, layoutID string, cf *configFlags, e env) int {
-	loaded, err := cf.load(e)
+func runAnalyse(opts *analyseOptions, e env) int {
+	loaded, err := opts.cf.load(e)
 	if err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
 		return exitFailed
 	}
-	inPath, outPath, err := resolveAnalysePaths(inArg, outArg)
+	inPath, err := filepath.Abs(opts.inArg)
 	if err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
 		return exitBadUsage
 	}
+	var outPath string
+	if opts.outArg != "" {
+		inPath, outPath, err = resolveAnalysePaths(opts.inArg, opts.outArg)
+		if err != nil {
+			_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
+			return exitBadUsage
+		}
+	}
+
 	r, err := ambi.Open(inPath)
 	if err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
 		return exitFailed
 	}
+	defer func() { _ = r.Close() }()
+
 	i := r.Info()
-	layout, err := chooseLayout(i, layoutID)
+	layout, err := chooseLayout(i, opts.layoutID)
 	if err != nil {
-		_ = r.Close()
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: no usable layout: %v\n", err)
 		return exitFailed
 	}
 	params := loaded.Config.Analysis.Params(i.SampleRate)
 	plan, err := ambi.PlanAnalysis(r, layout, params)
 	if err != nil {
-		_ = r.Close()
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
 		return exitFailed
 	}
+
+	if outPath != "" {
+		return runAnalyseToFile(inPath, outPath, r, i, layout, params, plan, e)
+	}
+	return runAnalyseToCache(inPath, r, i, layout, params, plan, loaded, opts.force, e)
+}
+
+func runAnalyseToFile(inPath, outPath string, r *ambi.Reader, i ambi.Info, layout ambi.Layout,
+	params ambi.Params, plan ambi.Plan, e env,
+) int {
 	start := time.Now()
 	count, lowConf, clipped, err := streamToPointsFile(e, r, layout, params, outPath)
-	cerr := r.Close()
 	if err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
 		return exitFailed
 	}
-	if cerr != nil {
-		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", cerr)
+	text := analyseText(inPath, outPath, "", i, layout, params, plan, count, lowConf, clipped, time.Since(start))
+	if _, err := io.WriteString(e.stdout, text); err != nil {
+		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: could not write: %v\n", err)
 		return exitFailed
 	}
-	text := analyseText(inPath, outPath, i, layout, params, plan, count, lowConf, clipped, time.Since(start))
+	return exitOK
+}
+
+func runAnalyseToCache(inPath string, r *ambi.Reader, i ambi.Info, layout ambi.Layout,
+	params ambi.Params, plan ambi.Plan, loaded config.Loaded, force bool, e env,
+) int {
+	folder, err := cache.Resolve(inPath, cache.Options{FallbackDir: loaded.Config.Cache.FallbackDir})
+	if err != nil {
+		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
+		return exitFailed
+	}
+	fp, err := cache.Fingerprint(inPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: fingerprinting recording: %v\n", err)
+		return exitFailed
+	}
+	expected := cache.BuildExpectedMeta(fp, i, layout, params, plan, cache.AnalysisProvenance(loaded), cache.AppVersion)
+	start := time.Now()
+	valid, existing, reason := folder.Check(expected)
+	cacheStatus := "rebuilt (" + reason + ")"
+	if force {
+		valid = false
+		cacheStatus = "rebuilt (--force)"
+	}
+
+	var count, lowConf uint64
+	var clipped int
+	if valid {
+		cacheStatus = "hit (up to date)"
+		count = existing.PointsCount
+		lowConf = existing.PointsLowConfidence
+		clipped = existing.PointsClipped
+	} else {
+		count, lowConf, clipped, err = streamToPointsFile(e, r, layout, params, folder.PointsPath())
+		if err != nil {
+			_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
+			return exitFailed
+		}
+		_, size, err := ambi.ValidatePointsFile(folder.PointsPath())
+		if err != nil {
+			_, _ = fmt.Fprintf(e.stderr, "ambix analyse: validating written points.bin: %v\n", err)
+			return exitFailed
+		}
+		expected.PointsCount = count
+		expected.PointsLowConfidence = lowConf
+		expected.PointsClipped = clipped
+		expected.PointsFileSize = size
+		if err := folder.WriteMeta(expected); err != nil {
+			_, _ = fmt.Fprintf(e.stderr, "ambix analyse: %v\n", err)
+			return exitFailed
+		}
+	}
+	if folder.Fallback {
+		cacheStatus += ", fallback cache dir"
+	}
+	text := analyseText(inPath, folder.PointsPath(), cacheStatus, i, layout, params, plan, count, lowConf, clipped, time.Since(start))
 	if _, err := io.WriteString(e.stdout, text); err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: could not write: %v\n", err)
 		return exitFailed
@@ -163,13 +246,16 @@ func streamToPointsFile(e env, r *ambi.Reader, layout ambi.Layout, params ambi.P
 	return w.Count(), lowConf, w.Clipped(), nil
 }
 
-func analyseText(inPath, outPath string, i ambi.Info, l ambi.Layout, p ambi.Params, plan ambi.Plan,
+func analyseText(inPath, outPath, cacheStatus string, i ambi.Info, l ambi.Layout, p ambi.Params, plan ambi.Plan,
 	count, lowConf uint64, clipped int, elapsed time.Duration,
 ) string {
 	var b strings.Builder
 	line := func(k, format string, a ...any) { fmt.Fprintf(&b, "%-15s %s\n", k, fmt.Sprintf(format, a...)) }
 	line("file", "%s", inPath)
 	line("output", "%s", outPath)
+	if cacheStatus != "" {
+		line("cache", "%s", cacheStatus)
+	}
 	line("layout", "%s: %s, %s, mic %s (%s)", orNone(l.ID), l.Format, strings.Join(l.Tracks, " "), orNone(l.Mic), l.From)
 	line("band", "%.0f to %.0f Hz (low confidence above %d Hz)", p.FLo, p.FHi, ambi.SpatialAliasingHz)
 	switch {

@@ -165,7 +165,6 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 		mentions string
 	}{
 		{"no args", nil, exitBadUsage, "give one recording"},
-		{"missing out", []string{fixtureWAV}, exitBadUsage, "--out"},
 		{"two recordings", []string{"--out", out, fixtureWAV, fixtureWAV}, exitBadUsage, "give one recording"},
 		{"out is recording", []string{"--out", fixtureWAV, fixtureWAV}, exitBadUsage, "never written to"},
 		{"out is symlink to recording", []string{"--out", link, fixtureWAV}, exitBadUsage, "never written to"},
@@ -186,6 +185,63 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 				t.Errorf("exit %d, want %d; stderr %q should mention %q", code, c.code, errOut, c.mentions)
 			}
 		})
+	}
+}
+
+func TestAnalyseUsesCacheFolderByDefault(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	src, err := os.ReadFile(fixtureWAV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := filepath.Join(dir, "clip.wav")
+	if err := os.WriteFile(rec, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First run builds <recording>.ambix/points.bin + meta.json.
+	code, out, errOut := runAnalyseArgs(t, rec)
+	if code != exitOK {
+		t.Fatalf("first run exit %d: %s", code, errOut)
+	}
+	if got := field(out, "cache"); !strings.Contains(got, "rebuilt") {
+		t.Errorf("first run cache = %q, want rebuilt", got)
+	}
+	if got := field(out, "points"); got != "1801 (11 above 6000 Hz)" {
+		t.Errorf("first run points = %q", got)
+	}
+
+	// Drop markers.json in the cache folder; verify cache hit and rebuild preserve it.
+	markersPath := filepath.Join(rec+".ambix", "markers.json")
+	sentinel := []byte(`{"version":1,"settings":{"clock_start":"06:24:34"},"markers":[]}`)
+	if err := os.WriteFile(markersPath, sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second run hits cache.
+	code, out, errOut = runAnalyseArgs(t, rec)
+	if code != exitOK {
+		t.Fatalf("second run exit %d: %s", code, errOut)
+	}
+	if got := field(out, "cache"); !strings.Contains(got, "hit") {
+		t.Errorf("second run cache = %q, want hit", got)
+	}
+
+	// Third run with changed param rebuilds while keeping markers.json.
+	code, out, errOut = runAnalyseArgs(t, rec, "--set", "analysis.f_hi_hz=5600")
+	if code != exitOK {
+		t.Fatalf("rebuild exit %d: %s", code, errOut)
+	}
+	if got := field(out, "cache"); !strings.Contains(got, "analysis parameters changed") {
+		t.Errorf("rebuild cache = %q", got)
+	}
+	if got := field(out, "points"); got != "1791 (0 above 6000 Hz)" {
+		t.Errorf("rebuild points = %q", got)
+	}
+	gotMarkers, err := os.ReadFile(markersPath)
+	if err != nil || !bytes.Equal(gotMarkers, sentinel) {
+		t.Fatalf("markers.json did not survive rebuild: %q (%v)", gotMarkers, err)
 	}
 }
 
@@ -236,7 +292,7 @@ func TestAnalyseFailureLeavesEarlierOutputUntouched(t *testing.T) {
 func TestAnalyseHelpExitsOK(t *testing.T) {
 	t.Parallel()
 	code, _, errOut := runAnalyseArgs(t, "-h")
-	if code != exitOK || !strings.Contains(errOut, "ambix analyse --out FILE") {
+	if code != exitOK || !strings.Contains(errOut, "ambix analyse [--out FILE]") {
 		t.Errorf("exit %d, stderr %q", code, errOut)
 	}
 }

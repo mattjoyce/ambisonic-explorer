@@ -204,3 +204,77 @@ func TestReadPointsRefusesDamage(t *testing.T) {
 		})
 	}
 }
+
+func TestPointsRangeSlicingAndValidation(t *testing.T) {
+	t.Parallel()
+	pts := mustFixturePoints(t)
+	path := writePoints(t, pts)
+
+	count, size, err := ValidatePointsFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != uint64(len(pts)) || size != int64(pointsHeaderSize+len(pts)*pointsRecordSize) {
+		t.Fatalf("validate: count=%d size=%d", count, size)
+	}
+
+	raw, clipped, err := EncodePointsRecords(pts)
+	if err != nil || clipped != 0 {
+		t.Fatalf("encode: err=%v clipped=%d", err, clipped)
+	}
+	fullBin, err := WrapPointsRecords(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskBin, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(fullBin, diskBin) {
+		t.Fatalf("WrapPointsRecords(EncodePointsRecords) differs from PointsWriter output")
+	}
+
+	// Verify exact inclusive time-range slicing for both ReadPointsRangeBin and SlicePointsRecords.
+	for _, r := range [][2]float64{
+		{0, math.Inf(1)},
+		{7.0, 11.0},
+		{14.0, 14.5},
+		{14.043, 14.043}, // single frame timestamp
+		{100.0, 200.0},   // past end
+		{-5.0, -1.0},     // before start
+	} {
+		diskSlice, diskCount, err := ReadPointsRangeBin(path, r[0], r[1])
+		if err != nil {
+			t.Fatalf("ReadPointsRangeBin(%v): %v", r, err)
+		}
+		memSlice, memCount, err := SlicePointsRecords(raw, r[0], r[1])
+		if err != nil {
+			t.Fatalf("SlicePointsRecords(%v): %v", r, err)
+		}
+		if diskCount != memCount || !bytes.Equal(diskSlice, memSlice) {
+			t.Fatalf("range %v: disk (%d) != mem (%d)", r, diskCount, memCount)
+		}
+		decoded, err := DecodePointsBin(diskSlice, PointLevelMinDB)
+		if err != nil {
+			t.Fatalf("DecodePointsBin(%v): %v", r, err)
+		}
+		var wantCount int
+		for _, p := range pts {
+			ms := math.Round(p.T * 1000)
+			if ms >= math.Round(max(0, r[0])*1000) && (math.IsInf(r[1], 1) || (r[1] >= 0 && ms <= math.Round(r[1]*1000))) {
+				wantCount++
+			}
+		}
+		if len(decoded) != wantCount {
+			t.Errorf("range %v: got %d points, want %d", r, len(decoded), wantCount)
+		}
+	}
+
+	// Backwards and NaN ranges are refused cleanly.
+	if _, _, err := ReadPointsRangeBin(path, 10, 5); err == nil {
+		t.Errorf("backwards range should fail")
+	}
+	if _, _, err := ReadPointsRangeBin(path, math.NaN(), 5); err == nil {
+		t.Errorf("NaN range should fail")
+	}
+}
