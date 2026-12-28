@@ -133,7 +133,7 @@ func samePath(a, b string) bool {
 	if a == b {
 		return true
 	}
-	stA, errA := os.Stat(a)
+	stA, errA := os.Stat(a) //nolint:gosec // G703: user-chosen CLI paths compared to prevent overwriting the recording
 	stB, errB := os.Stat(b)
 	return errA == nil && errB == nil && os.SameFile(stA, stB)
 }

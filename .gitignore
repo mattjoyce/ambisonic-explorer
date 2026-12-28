@@ -8,3 +8,4 @@ out.wav
 *.f32
 *.npz
 .DS_Store
+__pycache__/
