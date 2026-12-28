@@ -140,8 +140,8 @@ func (p TrackParams) check(sr int) error {
 	case !isFinite(p.F0Lo) || !isFinite(p.F0Hi) || p.F0Lo <= 0 || p.F0Hi <= p.F0Lo || 2*p.F0Hi >= float64(sr)/2:
 		return fmt.Errorf("tracker f0 range %.0f to %.0f Hz: set 0 < f0_lo < f0_hi < %d Hz so 2*f0 stays below Nyquist",
 			p.F0Lo, p.F0Hi, sr/4)
-	case !isFinite(p.Threshold) || p.Threshold < 0:
-		return fmt.Errorf("tracker threshold %v: set 0 or more (3.4 worked)", p.Threshold)
+	case !isFinite(p.Threshold) || p.Threshold <= 0:
+		return fmt.Errorf("tracker threshold %v: set a positive score (3.4 worked)", p.Threshold)
 	case !isFinite(p.MinDirect) || p.MinDirect < 0 || p.MinDirect > 1:
 		return fmt.Errorf("tracker minimum directness %v: set a value in [0, 1] (0.35 worked)", p.MinDirect)
 	case !isFinite(p.From) || p.From < 0:
@@ -168,12 +168,11 @@ func trackFrameRange(info Info, p TrackParams) (startFrame, nFrames int, err err
 		return 0, 0, fmt.Errorf("tracker start %.2f s is at or past the end of the file (%.2f s)", p.From, dur)
 	}
 	endSample := info.Frames
-	if p.To > 0 {
-		if toSample := int64(p.To * sr); toSample < endSample {
-			endSample = toSample
-		}
+	if p.To > 0 && p.To < dur {
+		endSample = min(info.Frames, int64(p.To*sr))
 	}
-	startFrame = int(p.From * sr / float64(p.Hop))
+	startSample := min(info.Frames, int64(p.From*sr))
+	startFrame = int(startSample / int64(p.Hop))
 	if endSample-int64(startFrame)*int64(p.Hop) < int64(p.N) {
 		return 0, 0, fmt.Errorf("time range %.2f to %.2f s is shorter than one tracker window (%.2f s)",
 			p.From, float64(endSample)/sr, float64(p.N)/sr)

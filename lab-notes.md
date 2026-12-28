@@ -178,3 +178,60 @@ nine consider items (H3–H6, A4–A8). Every should-fix and every non-R5 consid
 **Not checked.** The 15 s budget on Matt's Windows PC (scheduled for R8.2), real SMB mid-read stall (A2 verified via
 FIFO), real RF64 file.
 
+## 29 December 2026: R3 closed (track and listen from the command line — Milestone M0)
+
+**Built.**
+- R3.1: `ambi.Track` harmonic tone tracker (`N=8192`, `hop=2400` at 48 kHz, whitened 3-harmonic sum `Wn[k]+Wn[2k]+Wn[3k]`,
+  `f0` in every row, parallel via `fanOut`, bit-identical across 1/2/4/8 workers, exclude bands zeroing `Wn` to prevent
+  subharmonic leakage).
+- R3.2: `ambix track` CLI subcommand with interspersed flags, `--from`/`--to`, `--f-lo`/`--f-hi`, repeatable `--exclude`,
+  and atomic `--csv FILE` export.
+- R3.3: `ambi.Render`, `ambi.EstimateAutoGain`, and streaming `ambi.RenderToWAV` — omni (`W/2`), stereo-wide (±90°),
+  stereo-narrow (±45°), and steered first-order beam (`pattern` 0.25..1.0), grid-aligned linear-phase overlap-save FIR
+  (scaled with sample rate, 42.7 ms impulse length), stateless `tanh` soft limiter, and sample-exact joins across any
+  split at any sample rate (including 44.1 kHz).
+- R3.4: `ambix beam` CLI subcommand printing mode, effective range, filter, gain (auto or manual), peak dBFS, and
+  limited sample count, writing 16-bit PCM WAV via streaming `RenderToWAV`.
+
+**Review.** Hickey × Armstrong, After pass on `r2..7028137`, by Claude Fable 5.2. Zero must-fix; four should-fix
+(H1 44.1 kHz join gap, H2/A3 fail-open overwrite guard, A1 amd64 huge-time panic, A2 whole-range memory use in `beam`)
+and eight consider items (H3–H7, A4–A6). Every finding was fixed with regression tests:
+- `RenderParams` takes `From`/`To` rounded independently and both `renderSampleRange` / `trackFrameRange` clamp float
+  times before `int64` conversion (verified on `GOARCH=amd64` under Rosetta for `1e19`/`1e300` and at 44.1 kHz for
+  millisecond splits).
+- One fail-closed overwrite rule (`checkExportOutputPath`) across `beam` and `track --csv`: `--force` required to
+  overwrite any existing file; source recording and directories always refused even with `--force`.
+- Streaming `RenderToWAV` checks the 4 GB RIFF cap and creates a `0644` temp file upfront, keeping memory constant
+  (~3 MB vs 1.46–2.76 GB) and reading 8 FIR blocks (~1 s) per call; `track --csv` likewise creates its `0644` temp
+  file upfront.
+- Consistent `exitBadUsage` (2) for bad CLI flags/ranges, FIR tap scaling at 96/192 kHz with `< 20 Hz` cutoff / `< 50 Hz`
+  band refusal, precomputed beam steering vectors, `NonFinite` reporting + `1e30` auto-gain immunity, single-pass
+  `parseInterspersed`, `config.Range = ambi.FreqRange`, and defaults parity tests.
+
+**Measured at Milestone M0 close.**
+- Acceptance tests 1–7 (`SPEC.md` §10): all 7 passing.
+  - Test 1: `ambix info` reads layout (`h3vr-a-upright`), 48 kHz, 24-bit, duration on fixture & full recording; refuses
+    unlabelled WAVs with `--layout` hint.
+  - Test 2: 1,801 points on fixture at 12 kHz defaults (target 1,500–2,100; 5.6 kHz ref 1,790).
+  - Test 3: overhead pass 14.0–14.5 s (900–2200 Hz) at el +62.8°, az −61.3° (target > 50°).
+  - Test 4: 7.0–11.0 s monotonic unwrapped azimuth sweep +318.0° (target 250–360°).
+  - Test 5: 8 synthetic plane waves across all octants and elevations (−45° to +75°) recovered within 1°.
+  - Test 6: `ambi.Track` matches `examples/python/track_tone.py` across all 496 fixture frames to 6 decimals
+    (`max |dF0| = 0`, `max |dAz| = 5e-7°`; 227 filtered rows at threshold 3.4, directness 0.35).
+  - Test 7: 7.5–8.5 s (900–2200 Hz) front-to-back ratio: cardioid (`0.5`) = **12.49 dB** (ref 13.1 dB, target ≥ 8 dB);
+    hypercardioid (`0.25`) = **5.02 dB** (ref 5.3 dB).
+- Full recording (`261206_001.WAV`, 37.2 min, 1.28 GB):
+  - Full-file analysis (`ambix analyse`, 8 workers, 600–12000 Hz): **176,791 points** in **2.2 s** quiet / **5.58 s**
+    cold local SSD (**232 s** over SMB share).
+  - Tracker findings:
+    - `298–315 s` (Pack 1 circling): 213 rows, azimuth climbing monotonically through +804.5° (~2.23 anticlockwise laps).
+    - `802–818 s` (Pack 2 circling + overhead pass): 192 rows, overhead pass at `811.00–811.25 s` reaching el `63.0°–86.1°`.
+    - `1439–1513 s` (steady 1.88 kHz tone): 467 rows (99 in `1850–1910 Hz`; after mic set down ≥ 1455 s: 52 rows at
+      median `f0 = 1863.3 Hz`, `az = -74.0°`, `el = -17.9°`); with `--exclude 1850-1910`: 376 rows, 0 in `1850–1910 Hz`
+      and 1 in `925–955 Hz` (down from 4).
+  - Auto-gain (99.9th percentile to −1 dBFS): **+24.27 dB** on fixture, **+22.92 dB** on full recording (0.33% limited).
+- Gate (`~/go-quality/check.sh .`), Windows amd64 cross-compile, and Rosetta `GOARCH=amd64` tests: all PASS.
+
+**Not checked.** Audio auditioning (R4/R6), Windows runtime timing (R8.2), real RF64 file.
+
+

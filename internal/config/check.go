@@ -41,7 +41,8 @@ func (c Config) Check() error {
 	}
 	bad(t.Threshold <= 0, "tracker.threshold", t.Threshold, "set a positive score (3.4 worked)")
 	bad(t.MinDirect < 0 || t.MinDirect > 1, "tracker.min_direct", t.MinDirect, "set a value in [0, 1] (0.35 worked)")
-	bad(au.HighpassHz < 0, "audio.highpass_hz", au.HighpassHz, "set 0 (off) or more (150 is the default)")
+	bad(au.HighpassHz < 0 || (au.HighpassHz > 0 && au.HighpassHz < 20), "audio.highpass_hz", au.HighpassHz,
+		"set 0 (off) or at least 20 Hz (150 is the default)")
 	bad(au.AutoGainPercentile <= 0 || au.AutoGainPercentile > 100, "audio.auto_gain_percentile", au.AutoGainPercentile,
 		"set a percentile in (0, 100]")
 	bad(au.LimitDBFS > 0, "audio.limit_dbfs", au.LimitDBFS, "set 0 or below: full scale is the most a WAV can hold")
@@ -54,8 +55,9 @@ func (c Config) Check() error {
 
 func powerOfTwo(n, lo, hi int) bool { return n >= lo && n <= hi && n&(n-1) == 0 }
 
-// Range is a frequency range in Hz.
-type Range struct{ Lo, Hi float64 }
+// Range is a frequency range in Hz, aliased to ambi.FreqRange so config and
+// ambi share one type without manual conversion (Fable R3.5 review, H6).
+type Range = ambi.FreqRange
 
 // ParseExcludeHz parses comma-separated "lo-hi" frequency ranges in Hz.
 func ParseExcludeHz(s string) ([]Range, error) {
@@ -70,17 +72,21 @@ func ParseExcludeHz(s string) ([]Range, error) {
 		h, err2 := strconv.ParseFloat(strings.TrimSpace(hi), 64)
 		finite := !math.IsNaN(l) && !math.IsInf(l, 0) && !math.IsNaN(h) && !math.IsInf(h, 0)
 		if !ok || err1 != nil || err2 != nil || !finite || l < 0 || h <= l {
-			return nil, fmt.Errorf("tracker.exclude_hz has %q: write each range as lo-hi in Hz, "+
+			return nil, fmt.Errorf("exclude range %q: write each range as lo-hi in Hz, "+
 				"such as \"1850-1910, 3700-3800\"", part)
 		}
-		out = append(out, Range{l, h})
+		out = append(out, Range{Lo: l, Hi: h})
 	}
 	return out, nil
 }
 
 // Excludes parses tracker.exclude_hz: comma-separated "lo-hi" ranges.
 func (t Tracker) Excludes() ([]Range, error) {
-	return ParseExcludeHz(t.ExcludeHz)
+	ranges, err := ParseExcludeHz(t.ExcludeHz)
+	if err != nil {
+		return nil, fmt.Errorf("tracker.exclude_hz: %w", err)
+	}
+	return ranges, nil
 }
 
 // Params returns the tone tracker settings for a file at sampleRate.
@@ -94,12 +100,7 @@ func (t Tracker) Params(sampleRate int) (ambi.TrackParams, error) {
 	p.F0Hi = t.F0HiHz
 	p.Threshold = t.Threshold
 	p.MinDirect = t.MinDirect
-	if len(ex) > 0 {
-		p.Exclude = make([]ambi.FreqRange, len(ex))
-		for i, r := range ex {
-			p.Exclude[i] = ambi.FreqRange{Lo: r.Lo, Hi: r.Hi}
-		}
-	}
+	p.Exclude = ex
 	return p, nil
 }
 

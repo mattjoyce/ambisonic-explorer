@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,6 +23,7 @@ type trackOptions struct {
 	excludes       []string
 	setExclude     bool
 	csvPath        string
+	force          bool
 	layoutID       string
 	cf             configFlags
 }
@@ -29,7 +31,7 @@ type trackOptions struct {
 func trackCmd(args []string, e env) int {
 	var opt trackOptions
 	fs := newFlags("track",
-		"ambix track <recording.wav> [--from S] [--to S] [--f-lo HZ] [--f-hi HZ] [--exclude LO-HI,...] [--csv FILE] [--layout ID] [--config FILE] [--set section.key=value]...",
+		"ambix track <recording.wav> [--from S] [--to S] [--f-lo HZ] [--f-hi HZ] [--exclude LO-HI,...] [--csv FILE] [--force] [--layout ID] [--config FILE] [--set section.key=value]...",
 		e.stderr)
 	fs.Float64Var(&opt.from, "from", 0, "start time in `SECONDS` from the start of the file")
 	fs.Float64Var(&opt.to, "to", 0, "end time in `SECONDS` (0 = end of file)")
@@ -42,6 +44,7 @@ func trackCmd(args []string, e env) int {
 			return nil
 		})
 	fs.StringVar(&opt.csvPath, "csv", "", "write track rows as CSV to `FILE`")
+	fs.BoolVar(&opt.force, "force", false, "overwrite an existing --csv file (never overwrites the source recording)")
 	fs.StringVar(&opt.layoutID, "layout", "", "state the layout by `ID` instead of reading it from the file ("+
 		strings.TrimPrefix(ambi.StateByHand(), "state the layout by hand with --layout ")+")")
 	opt.cf.register(fs)
@@ -71,8 +74,12 @@ func runTrack(inArg string, opt *trackOptions, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix track: %v\n", err)
 		return exitFailed
 	}
-	inPath, csvPath, err := resolveTrackPaths(inArg, opt.csvPath)
+	inPath, csvPath, err := resolveTrackPaths(inArg, opt.csvPath, opt.force)
 	if err != nil {
+		_, _ = fmt.Fprintf(e.stderr, "ambix track: %v\n", err)
+		return exitBadUsage
+	}
+	if err := validateTrackFlags(loaded.Config.Tracker, opt); err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix track: %v\n", err)
 		return exitBadUsage
 	}
@@ -88,25 +95,56 @@ func runTrack(inArg string, opt *trackOptions, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix track: no usable layout: %v\n", err)
 		return exitFailed
 	}
-	params, err := buildTrackParams(loaded.Config.Tracker, info.SampleRate, opt)
+	params, err := buildTrackParams(loaded.Config.Tracker, info, opt)
 	if err != nil {
 		_ = r.Close()
 		_, _ = fmt.Fprintf(e.stderr, "ambix track: %v\n", err)
-		return exitFailed
+		return exitBadUsage
+	}
+	return executeTrack(inPath, csvPath, r, layout, params, e)
+}
+
+func executeTrack(inPath, csvPath string, r *ambi.Reader, layout ambi.Layout, params ambi.TrackParams, e env) int {
+	info := r.Info()
+	// Create the CSV temp file upfront so unwritable/missing directories fail
+	// immediately instead of after tracking (Fable R3.5 review, A4/A5).
+	var csvTmp *os.File
+	var csvTmpPath string
+	cleanupCSV := func() {
+		if csvTmp != nil {
+			_ = csvTmp.Close()
+			csvTmp = nil
+		}
+		if csvTmpPath != "" {
+			_ = os.Remove(csvTmpPath) //nolint:gosec // G703: temp file created beside the user-chosen CSV path
+			csvTmpPath = ""
+		}
+	}
+	if csvPath != "" {
+		f, err := createExportTemp(csvPath, "CSV")
+		if err != nil {
+			_ = r.Close()
+			_, _ = fmt.Fprintf(e.stderr, "ambix track: %v\n", err)
+			return exitFailed
+		}
+		csvTmp = f
+		csvTmpPath = f.Name()
 	}
 	start := time.Now()
 	rows, err := ambi.Track(e.context(), r, layout, params)
 	cerr := r.Close()
 	if err != nil {
+		cleanupCSV()
 		_, _ = fmt.Fprintf(e.stderr, "ambix track: %v\n", err)
 		return exitFailed
 	}
 	if cerr != nil {
+		cleanupCSV()
 		_, _ = fmt.Fprintf(e.stderr, "ambix track: %v\n", cerr)
 		return exitFailed
 	}
-	if csvPath != "" {
-		if err := writeTrackCSV(csvPath, rows); err != nil {
+	if csvTmp != nil {
+		if err := finishTrackCSV(csvTmp, csvTmpPath, csvPath, rows); err != nil {
 			_, _ = fmt.Fprintf(e.stderr, "ambix track: %v\n", err)
 			return exitFailed
 		}
@@ -119,8 +157,39 @@ func runTrack(inArg string, opt *trackOptions, e env) int {
 	return exitOK
 }
 
-func buildTrackParams(cfg config.Tracker, sr int, opt *trackOptions) (ambi.TrackParams, error) {
-	p, err := cfg.Params(sr)
+func validateTrackFlags(cfg config.Tracker, opt *trackOptions) error {
+	if math.IsNaN(opt.from) || math.IsInf(opt.from, 0) || opt.from < 0 {
+		return fmt.Errorf("--from %v s: set 0 or later", opt.from)
+	}
+	if math.IsNaN(opt.to) || math.IsInf(opt.to, 0) || opt.to < 0 {
+		return fmt.Errorf("--to %v s: set 0 (end of file) or a time after --from", opt.to)
+	}
+	if opt.to > 0 && opt.to <= opt.from {
+		return fmt.Errorf("time range %g to %g s is empty: set --to greater than --from", opt.from, opt.to)
+	}
+	fLo := cfg.F0LoHz
+	if opt.setFLo {
+		fLo = opt.fLo
+	}
+	fHi := cfg.F0HiHz
+	if opt.setFHi {
+		fHi = opt.fHi
+	}
+	if math.IsNaN(fLo) || math.IsInf(fLo, 0) || fLo <= 0 || math.IsNaN(fHi) || math.IsInf(fHi, 0) || fHi <= fLo {
+		return fmt.Errorf("fundamental band %g to %g Hz: set 0 < --f-lo < --f-hi", fLo, fHi)
+	}
+	if opt.setExclude {
+		for _, spec := range opt.excludes {
+			if _, err := config.ParseExcludeHz(spec); err != nil {
+				return fmt.Errorf("--exclude: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func buildTrackParams(cfg config.Tracker, info ambi.Info, opt *trackOptions) (ambi.TrackParams, error) {
+	p, err := cfg.Params(info.SampleRate)
 	if err != nil {
 		return ambi.TrackParams{}, err
 	}
@@ -137,17 +206,23 @@ func buildTrackParams(cfg config.Tracker, sr int, opt *trackOptions) (ambi.Track
 		for _, spec := range opt.excludes {
 			ranges, err := config.ParseExcludeHz(spec)
 			if err != nil {
-				return ambi.TrackParams{}, err
+				return ambi.TrackParams{}, fmt.Errorf("--exclude: %w", err)
 			}
-			for _, r := range ranges {
-				p.Exclude = append(p.Exclude, ambi.FreqRange{Lo: r.Lo, Hi: r.Hi})
-			}
+			p.Exclude = append(p.Exclude, ranges...)
 		}
+	}
+	dur := float64(info.Frames) / float64(info.SampleRate)
+	if p.From >= dur {
+		return ambi.TrackParams{}, fmt.Errorf("--from %.2f s is past the end of the file (%.2f s)", p.From, dur)
+	}
+	nyq := float64(info.SampleRate) / 2
+	if p.F0Hi*2 >= nyq {
+		return ambi.TrackParams{}, fmt.Errorf("--f-hi %g Hz needs its 2nd harmonic below Nyquist (%.0f Hz)", p.F0Hi, nyq)
 	}
 	return p, nil
 }
 
-func resolveTrackPaths(inArg, csvArg string) (inPath, csvPath string, err error) {
+func resolveTrackPaths(inArg, csvArg string, force bool) (inPath, csvPath string, err error) {
 	inPath, err = filepath.Abs(inArg)
 	if err != nil {
 		return "", "", err
@@ -159,47 +234,28 @@ func resolveTrackPaths(inArg, csvArg string) (inPath, csvPath string, err error)
 	if err != nil {
 		return "", "", err
 	}
-	if samePath(inPath, csvPath) {
-		return "", "", fmt.Errorf("--csv %s names the recording itself: the source recording is never written to", csvArg)
-	}
-	if err := checkCSVOutputPath(csvPath, csvArg); err != nil {
+	if err := checkExportOutputPath(inPath, csvPath, csvArg, "--csv", "track.csv", force); err != nil {
 		return "", "", err
 	}
 	return inPath, csvPath, nil
 }
 
-func checkCSVOutputPath(csvPath, csvArg string) error {
-	st, err := os.Stat(csvPath)
-	if err != nil {
-		return nil
-	}
-	if st.IsDir() {
-		return fmt.Errorf("--csv %s is a directory: give a file path, such as %s",
-			csvArg, filepath.Join(csvArg, "track.csv"))
-	}
-	if st.Size() < 4 {
-		return nil
-	}
-	f, err := os.Open(csvPath) //nolint:gosec // G304: caller-chosen CSV path checked before overwriting
-	if err != nil {
-		return nil
-	}
-	var magic [4]byte
-	n, _ := io.ReadFull(f, magic[:])
-	_ = f.Close()
-	if n == 4 && (string(magic[:]) == "RIFF" || string(magic[:]) == "RF64") {
-		return fmt.Errorf("--csv %s is a WAV recording: choose another path", csvArg)
-	}
-	return nil
-}
-
-func writeTrackCSV(path string, rows []ambi.TrackRow) error {
+func createExportTemp(path, label string) (*os.File, error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp*")
 	if err != nil {
-		return fmt.Errorf("create CSV temp file: %w", err)
+		return nil, fmt.Errorf("create %s temp file: %w", label, err)
 	}
-	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o644); err != nil {
+		tmpPath := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath) //nolint:gosec // G703: temp file just created beside output
+		return nil, err
+	}
+	return tmp, nil
+}
+
+func finishTrackCSV(tmp *os.File, tmpPath, path string, rows []ambi.TrackRow) error {
 	cleanup := func() { _ = os.Remove(tmpPath) } //nolint:gosec // G703: temp file created beside the user-chosen CSV path
 	w := csv.NewWriter(tmp)
 	if err := w.Write([]string{"time", "f0", "azimuth", "elevation", "score", "directness"}); err != nil {
@@ -258,13 +314,19 @@ func trackText(inPath, csvPath string, i ambi.Info, l ambi.Layout, p ambi.TrackP
 	if len(p.Exclude) > 0 {
 		parts := make([]string, len(p.Exclude))
 		for k, ex := range p.Exclude {
-			parts[k] = fmt.Sprintf("%.0f-%.0f", ex.Lo, ex.Hi)
+			parts[k] = fmt.Sprintf("%g-%g", ex.Lo, ex.Hi)
 		}
-		line("f0", "%.0f to %.0f Hz (exclude: %s Hz)", p.F0Lo, p.F0Hi, strings.Join(parts, ", "))
+		line("f0", "%g to %g Hz (exclude: %s Hz)", p.F0Lo, p.F0Hi, strings.Join(parts, ", "))
 	} else {
-		line("f0", "%.0f to %.0f Hz", p.F0Lo, p.F0Hi)
+		line("f0", "%g to %g Hz", p.F0Lo, p.F0Hi)
 	}
-	line("filter", "score >= %.2g, direct >= %.2g (%d rows, %.3f s)", p.Threshold, p.MinDirect, len(rows), elapsed.Seconds())
+	line("filter", "score >= %g, direct >= %g (%d rows, %.3f s)", p.Threshold, p.MinDirect, len(rows), elapsed.Seconds())
+	binHz := float64(i.SampleRate) / float64(p.N)
+	for _, ex := range p.Exclude {
+		if int(math.Ceil(ex.Lo/binHz)) > int(math.Floor(ex.Hi/binHz)) {
+			line("note", "exclude %g-%g Hz falls between FFT bins (%.2f Hz spacing) and removes no bins", ex.Lo, ex.Hi, binHz)
+		}
+	}
 	for _, prob := range i.Problems {
 		line("problem", "%s", prob)
 	}

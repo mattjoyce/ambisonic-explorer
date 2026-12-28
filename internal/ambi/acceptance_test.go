@@ -117,7 +117,7 @@ func TestAcceptance7BeamFrontToBack(t *testing.T) {
 	rms := func(az, el, pattern float64) float64 {
 		p := DefaultRenderParams()
 		p.From = 7.5
-		p.Duration = 1.0
+		p.To = 8.5
 		p.Mode = RenderBeam
 		p.Az = az
 		p.El = el

@@ -60,8 +60,21 @@ func TestDefaultsAreTheSpecsNumbers(t *testing.T) {
 	}
 	for _, rate := range []int{48000, 44100, 96000, 32000} {
 		if got, ref := c.Analysis.Params(rate), ambi.DefaultParams(rate); got != ref {
-			t.Errorf("%d Hz: params %+v, the reference's %+v", rate, got, ref)
+			t.Errorf("%d Hz: analysis params %+v, the reference's %+v", rate, got, ref)
 		}
+		gotT, err := c.Tracker.Params(rate)
+		if err != nil {
+			t.Fatalf("%d Hz: tracker params: %v", rate, err)
+		}
+		refT := ambi.DefaultTrackParams(rate)
+		if gotT.N != refT.N || gotT.Hop != refT.Hop || gotT.F0Lo != refT.F0Lo ||
+			gotT.F0Hi != refT.F0Hi || gotT.Threshold != refT.Threshold ||
+			gotT.MinDirect != refT.MinDirect || len(gotT.Exclude) != 0 {
+			t.Errorf("%d Hz: tracker params %+v, the reference's %+v", rate, gotT, refT)
+		}
+	}
+	if got, ref := c.Audio.RenderParams(), ambi.DefaultRenderParams(); got != ref {
+		t.Errorf("render params %+v, the reference's %+v", got, ref)
 	}
 	win := c.Analysis
 	win.Median, win.MedianWindowS = "window", 30
@@ -163,7 +176,7 @@ func TestMissingDefaultFileIsFine(t *testing.T) {
 func TestExcludesParse(t *testing.T) {
 	t.Parallel()
 	got, err := Tracker{ExcludeHz: " 1850-1910, 3700 - 3800 ,"}.Excludes()
-	if err != nil || len(got) != 2 || got[0] != (Range{1850, 1910}) || got[1] != (Range{3700, 3800}) {
+	if err != nil || len(got) != 2 || got[0] != (Range{Lo: 1850, Hi: 1910}) || got[1] != (Range{Lo: 3700, Hi: 3800}) {
 		t.Errorf("got %v, %v", got, err)
 	}
 }

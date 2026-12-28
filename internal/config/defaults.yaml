@@ -25,8 +25,8 @@ tracker:
 
 audio:
   highpass_hz: 150        # handling noise and wind live below this
-  auto_gain_percentile: 99.9  # level percentile brought up to the limit; not measured
-  limit_dbfs: -1          # ceiling after gain; not measured
+  auto_gain_percentile: 99.9  # level percentile brought up to the limit (+22.9 dB on Bark Huts, 0.33% limited)
+  limit_dbfs: -1          # soft-limiter ceiling after gain (-1 dBFS leaves 1 dB headroom)
 
 server:
   port: 0                 # 0 picks a free port; ambix binds 127.0.0.1 only

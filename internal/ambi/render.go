@@ -43,13 +43,17 @@ func ParseRenderMode(s string) (RenderMode, error) {
 }
 
 // RenderParams configure one audio render (SPEC.md 5.6).
+// From and To are endpoints in seconds (To == 0 renders to the end of the
+// file). Rounding each endpoint independently guarantees that adjacent renders
+// [a, b] and [b, c] share the exact sample index round(b*sr) at every sample
+// rate, including 44.1 kHz (Fable R3.5 review, H1).
 type RenderParams struct {
-	From     float64    // start time in seconds from the start of the file
-	Duration float64    // duration in seconds; 0 renders to the end of the file
-	Mode     RenderMode // omni, stereo-wide, stereo-narrow or beam
-	Az       float64    // beam azimuth in degrees (positive left); used for RenderBeam
-	El       float64    // beam elevation in degrees (positive up); used for RenderBeam
-	Pattern  float64    // beam pattern in [0.25, 1.0]: 0.25 hypercardioid, 0.5 cardioid, 1.0 omni
+	From    float64    // start time in seconds from the start of the file
+	To      float64    // end time in seconds; 0 renders to the end of the file
+	Mode    RenderMode // omni, stereo-wide, stereo-narrow or beam
+	Az      float64    // beam azimuth in degrees (positive left); used for RenderBeam
+	El      float64    // beam elevation in degrees (positive up); used for RenderBeam
+	Pattern float64    // beam pattern in [0.25, 1.0]: 0.25 hypercardioid, 0.5 cardioid, 1.0 omni
 
 	HighpassHz float64 // high-pass cutoff in Hz (default 150; 0 disables unless BandLoHz > 0)
 	BandLoHz   float64 // optional band-pass low cutoff in Hz (0 = none)
@@ -74,49 +78,79 @@ func DefaultRenderParams() RenderParams {
 	}
 }
 
-// RenderedAudio is 16-bit PCM output from Render, ready to encode as WAV or
-// inspect in tests.
-type RenderedAudio struct {
-	Samples    []int16 // interleaved 16-bit signed PCM (len == Frames * Channels)
+// RenderStats describes one completed audio render.
+type RenderStats struct {
 	SampleRate int
 	Channels   int
 	Frames     int
 	GainDB     float64 // gain applied before the limiter, in dB
 	PeakDBFS   float64 // peak output amplitude in dBFS (-Inf for silence)
-	Limited    int     // number of samples compressed by the soft limiter
+	Limited    int     // number of finite samples compressed by the soft limiter
+	NonFinite  int     // number of non-finite source samples zeroed before filtering
+}
+
+// RenderedAudio is 16-bit PCM output from Render, ready to encode as WAV or
+// inspect in tests.
+type RenderedAudio struct {
+	Samples []int16 // interleaved 16-bit signed PCM (len == Frames * Channels)
+	RenderStats
+}
+
+const (
+	// minRealisableCutoffHz and minRealisableBandHz are the lowest non-zero
+	// cutoff and band-pass width the 42.7 ms Blackman-windowed FIR can deliver
+	// without collapsing the passband (Fable R3.5 review, H4).
+	minRealisableCutoffHz = 20.0
+	minRealisableBandHz   = 50.0
+	// maxRIFFSamples is the maximum number of 16-bit samples that fit inside a
+	// standard 4 GB RIFF/WAVE file.
+	maxRIFFSamples = (math.MaxUint32 - 36) / 2
+)
+
+// wavHeader writes a standard 44-byte 16-bit little-endian PCM RIFF/WAVE header.
+func wavHeader(dst []byte, sampleRate, channels int, dataBytes uint32) {
+	copy(dst[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(dst[4:8], 36+dataBytes)
+	copy(dst[8:12], "WAVE")
+	copy(dst[12:16], "fmt ")
+	binary.LittleEndian.PutUint32(dst[16:20], 16)
+	binary.LittleEndian.PutUint16(dst[20:22], 1)                             // PCM
+	binary.LittleEndian.PutUint16(dst[22:24], uint16(channels))              //nolint:gosec // G115: channels is 1 or 2
+	binary.LittleEndian.PutUint32(dst[24:28], uint32(sampleRate))            //nolint:gosec // G115: sampleRate is positive
+	binary.LittleEndian.PutUint32(dst[28:32], uint32(sampleRate*channels*2)) //nolint:gosec // G115: byte rate fits uint32
+	binary.LittleEndian.PutUint16(dst[32:34], uint16(channels*2))            //nolint:gosec // G115: block align is 2 or 4
+	binary.LittleEndian.PutUint16(dst[34:36], 16)                            // bits per sample
+	copy(dst[36:40], "data")
+	binary.LittleEndian.PutUint32(dst[40:44], dataBytes)
 }
 
 // WAV encodes a as a standard 16-bit little-endian PCM RIFF/WAVE file.
-func (a RenderedAudio) WAV() []byte {
-	dataBytes := len(a.Samples) * 2
-	buf := make([]byte, 44+dataBytes)
-	copy(buf[0:4], "RIFF")
-	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataBytes)) //nolint:gosec // G115: rendered WAV fits well inside 4 GB RIFF limit
-	copy(buf[8:12], "WAVE")
-	copy(buf[12:16], "fmt ")
-	binary.LittleEndian.PutUint32(buf[16:20], 16)
-	binary.LittleEndian.PutUint16(buf[20:22], 1)                                 // PCM
-	binary.LittleEndian.PutUint16(buf[22:24], uint16(a.Channels))                //nolint:gosec // G115: Channels is 1 or 2
-	binary.LittleEndian.PutUint32(buf[24:28], uint32(a.SampleRate))              //nolint:gosec // G115: SampleRate is positive
-	binary.LittleEndian.PutUint32(buf[28:32], uint32(a.SampleRate*a.Channels*2)) //nolint:gosec // G115: byte rate fits uint32
-	binary.LittleEndian.PutUint16(buf[32:34], uint16(a.Channels*2))              //nolint:gosec // G115: block align is 2 or 4
-	binary.LittleEndian.PutUint16(buf[34:36], 16)                                // bits per sample
-	copy(buf[36:40], "data")
-	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataBytes)) //nolint:gosec // G115: dataBytes checked above
-	for i, s := range a.Samples {
-		binary.LittleEndian.PutUint16(buf[44+i*2:46+i*2], uint16(s)) //nolint:gosec // G115: lossless int16 bit pattern for PCM
+func (a RenderedAudio) WAV() ([]byte, error) {
+	if a.SampleRate <= 0 || (a.Channels != 1 && a.Channels != 2) {
+		return nil, fmt.Errorf("cannot encode WAV: invalid format %d Hz, %d channels", a.SampleRate, a.Channels)
 	}
-	return buf
+	if int64(len(a.Samples)) > maxRIFFSamples {
+		return nil, errors.New("rendered audio exceeds 4 GB RIFF WAV limit: render a shorter range")
+	}
+	dataBytes := uint32(len(a.Samples) * 2) //nolint:gosec // G115: bounded by maxRIFFSamples above
+	buf := make([]byte, 44+int(dataBytes))
+	wavHeader(buf[:44], a.SampleRate, a.Channels, dataBytes)
+	encodePCM16(buf[44:], a.Samples)
+	return buf, nil
+}
+
+func encodePCM16(dst []byte, samples []int16) {
+	for i, s := range samples {
+		binary.LittleEndian.PutUint16(dst[i*2:i*2+2], uint16(s)) //nolint:gosec // G115: lossless int16 bit pattern for PCM
+	}
 }
 
 // WriteWAV16 writes a to path atomically via a temporary file in the same
 // directory so a failed or interrupted write leaves any previous file intact.
 func WriteWAV16(path string, a RenderedAudio) error {
-	if a.SampleRate <= 0 || (a.Channels != 1 && a.Channels != 2) {
-		return fmt.Errorf("cannot write WAV: invalid format %d Hz, %d channels", a.SampleRate, a.Channels)
-	}
-	if int64(len(a.Samples))*2+36 > math.MaxUint32 {
-		return errors.New("rendered audio exceeds 4 GB RIFF WAV limit: render a shorter range")
+	wav, err := a.WAV()
+	if err != nil {
+		return err
 	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp*")
@@ -125,7 +159,12 @@ func WriteWAV16(path string, a RenderedAudio) error {
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
-	if _, err := tmp.Write(a.WAV()); err != nil {
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(wav); err != nil {
 		_ = tmp.Close()
 		cleanup()
 		return err
@@ -141,18 +180,6 @@ func WriteWAV16(path string, a RenderedAudio) error {
 	return nil
 }
 
-// Overlap-save linear-phase FIR parameters.
-// firHalf = 1024 gives a 2049-tap (42.7 ms at 48 kHz) Blackman-windowed sinc
-// filter (~74 dB stopband, zero phase delay). Anchoring blocks to multiples of
-// firStep guarantees that adjacent renders [a, b) and [b, c) execute the exact
-// same FFT blocks and join bit-for-bit with [a, c).
-const (
-	firHalf = 1024
-	firTaps = 2*firHalf + 1
-	firFFT  = 8192
-	firStep = firFFT - (firTaps - 1) // 6144 samples per block
-)
-
 // AutoGainMinHighpassHz is the floor below which handling noise and wind live
 // and are always kept out of auto-gain (GOTCHAS.md 22).
 const AutoGainMinHighpassHz = 150.0
@@ -162,6 +189,16 @@ type AutoGainParams struct {
 	HighpassHz float64 // high-pass cutoff in Hz; clamped to at least 150 Hz for auto-gain
 	Percentile float64 // amplitude percentile in (0, 100], default 99.9
 	LimitDBFS  float64 // target ceiling in dBFS (<= 0, default -1)
+}
+
+func checkGainParams(pct, limitDBFS float64) error {
+	if !isFinite(pct) || pct <= 0 || pct > 100 {
+		return fmt.Errorf("auto-gain percentile %v: set a value in (0, 100]", pct)
+	}
+	if !isFinite(limitDBFS) || limitDBFS > 0 {
+		return fmt.Errorf("limiter ceiling %v dBFS: set 0 or below", limitDBFS)
+	}
+	return nil
 }
 
 // EstimateAutoGain samples up to 24 evenly spaced 1-second windows across r,
@@ -174,11 +211,8 @@ func EstimateAutoGain(ctx context.Context, r *Reader, l Layout, p AutoGainParams
 	if err != nil {
 		return 0, err
 	}
-	if !isFinite(p.Percentile) || p.Percentile <= 0 || p.Percentile > 100 {
-		return 0, fmt.Errorf("auto-gain percentile %v: set a value in (0, 100]", p.Percentile)
-	}
-	if !isFinite(p.LimitDBFS) || p.LimitDBFS > 0 {
-		return 0, fmt.Errorf("limiter ceiling %v dBFS: set 0 or below", p.LimitDBFS)
+	if err := checkGainParams(p.Percentile, p.LimitDBFS); err != nil {
+		return 0, err
 	}
 	info := r.Info()
 	if info.Frames <= 0 {
@@ -196,20 +230,23 @@ func EstimateAutoGain(ctx context.Context, r *Reader, l Layout, p AutoGainParams
 	const maxWindows = 24
 	nWin := min(maxWindows, max(1, int(info.Frames/winFrames)))
 	var hist gainHistogram
+	omniParams := RenderParams{Mode: RenderOmni}
 	for w := range nWin {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, context.Cause(ctx)
 		}
 		var start int64
 		if nWin > 1 {
 			start = int64(w) * (info.Frames - winFrames) / int64(nWin-1)
 		}
-		samples, err := renderFloatRange(ctx, r, ch, RenderParams{Mode: RenderOmni}, filt, start, start+winFrames)
+		err := streamFloatBlocks(ctx, r, ch, omniParams, filt, start, start+winFrames, true, func(blk []float64, _ int) error {
+			for _, v := range blk {
+				hist.add(math.Abs(v))
+			}
+			return nil
+		})
 		if err != nil {
 			return 0, err
-		}
-		for _, v := range samples {
-			hist.add(math.Abs(v))
 		}
 	}
 	pDB, ok := hist.percentile(p.Percentile)
@@ -221,128 +258,310 @@ func EstimateAutoGain(ctx context.Context, r *Reader, l Layout, p AutoGainParams
 	return max(minGainDB, min(maxGainDB, gainDB)), nil
 }
 
-// Render mixes, filters, gains and limits [p.From, p.From+p.Duration] into
-// 16-bit PCM. Adjacent renders with the same GainDB (AutoGain: false) join
-// sample-exactly because the linear-phase FIR blocks align to absolute sample
-// indices and the soft limiter is memoryless.
-func Render(ctx context.Context, r *Reader, l Layout, p RenderParams) (RenderedAudio, error) {
+// renderPlan holds the validated range, filter, and resolved gain for one render.
+type renderPlan struct {
+	ch          [4]int
+	sr          int
+	nCh         int
+	startSample int64
+	endSample   int64
+	nFrames     int
+	filt        *firFilter
+	gainDB      float64
+	limitDBFS   float64
+}
+
+func planRender(ctx context.Context, r *Reader, l Layout, p RenderParams) (*renderPlan, error) {
 	ch, err := l.capsuleChannels()
 	if err != nil {
-		return RenderedAudio{}, err
+		return nil, err
 	}
 	info := r.Info()
 	if err := p.check(info); err != nil {
-		return RenderedAudio{}, err
+		return nil, err
 	}
-	startSample, endSample, err := renderSampleRange(info, p.From, p.Duration)
+	startSample, endSample, err := renderSampleRange(info, p.From, p.To)
 	if err != nil {
-		return RenderedAudio{}, err
+		return nil, err
+	}
+	nCh := modeChannels(p.Mode)
+	totalSamples := (endSample - startSample) * int64(nCh)
+	if totalSamples > maxRIFFSamples {
+		return nil, errors.New("rendered audio exceeds 4 GB RIFF WAV limit: render a shorter range")
 	}
 	fLo := max(p.HighpassHz, p.BandLoHz)
-	fHi := p.BandHiHz
-	filt, err := newFIRFilter(info.SampleRate, fLo, fHi)
+	filt, err := newFIRFilter(info.SampleRate, fLo, p.BandHiHz)
 	if err != nil {
-		return RenderedAudio{}, err
+		return nil, err
 	}
 	gainDB := p.GainDB
 	if p.AutoGain {
 		gainDB, err = EstimateAutoGain(ctx, r, l, AutoGainParams{
-			HighpassHz: max(p.HighpassHz, p.BandLoHz),
+			HighpassHz: fLo,
 			Percentile: p.AutoGainPercentile,
 			LimitDBFS:  p.LimitDBFS,
 		})
 		if err != nil {
-			return RenderedAudio{}, err
+			return nil, err
 		}
 	}
-	raw, err := renderFloatRange(ctx, r, ch, p, filt, startSample, endSample)
-	if err != nil {
-		return RenderedAudio{}, err
-	}
-	out, peakDBFS, limited := quantiseAndLimit(raw, gainDB, p.LimitDBFS)
-	return RenderedAudio{
-		Samples:    out,
-		SampleRate: info.SampleRate,
-		Channels:   modeChannels(p.Mode),
-		Frames:     int(endSample - startSample),
-		GainDB:     gainDB,
-		PeakDBFS:   peakDBFS,
-		Limited:    limited,
+	return &renderPlan{
+		ch:          ch,
+		sr:          info.SampleRate,
+		nCh:         nCh,
+		startSample: startSample,
+		endSample:   endSample,
+		nFrames:     int(endSample - startSample),
+		filt:        filt,
+		gainDB:      gainDB,
+		limitDBFS:   p.LimitDBFS,
 	}, nil
 }
 
-func quantiseAndLimit(raw []float64, gainDB, limitDBFS float64) (out []int16, peakDBFS float64, limited int) {
-	gainLin := math.Pow(10, gainDB/20)
-	ceil := math.Pow(10, limitDBFS/20)
-	out = make([]int16, len(raw))
-	var peak float64
-	for i, v := range raw {
-		y, hit := limitSample(v*gainLin, ceil)
-		if hit {
-			limited++
-		}
-		if a := math.Abs(y); a > peak {
-			peak = a
-		}
-		s := math.Round(y * 32767)
-		s = max(-32768, min(32767, s))
-		out[i] = int16(s)
+// Render mixes, filters, gains and limits [p.From, p.To] into 16-bit PCM in
+// memory (suited for short chunks such as HTTP audio streaming). For long
+// exports to disk use RenderToWAV, which streams in fixed memory.
+// Adjacent renders [a, b] and [b, c] with the same GainDB (AutoGain: false)
+// join bit-for-bit identically at every sample rate.
+func Render(ctx context.Context, r *Reader, l Layout, p RenderParams) (RenderedAudio, error) {
+	rp, err := planRender(ctx, r, l, p)
+	if err != nil {
+		return RenderedAudio{}, err
 	}
-	peakDBFS = math.Inf(-1)
+	out := make([]int16, 0, rp.nFrames*rp.nCh)
+	stats, err := rp.streamPCM16(ctx, r, p, func(blk []int16) error {
+		out = append(out, blk...)
+		return nil
+	})
+	if err != nil {
+		return RenderedAudio{}, err
+	}
+	return RenderedAudio{Samples: out, RenderStats: stats}, nil
+}
+
+// RenderToWAV streams [p.From, p.To] directly into path as a 16-bit PCM WAV
+// via a temporary file beside path, using constant memory regardless of
+// duration (Fable R3.5 review, A2/A4/A5). The temporary file is created before
+// rendering starts so an unwritable output path fails immediately, and removed
+// if the render fails or is cancelled.
+func RenderToWAV(ctx context.Context, r *Reader, l Layout, p RenderParams, path string) (RenderStats, error) {
+	ch, err := l.capsuleChannels()
+	if err != nil {
+		return RenderStats{}, err
+	}
+	info := r.Info()
+	if err := p.check(info); err != nil {
+		return RenderStats{}, err
+	}
+	startSample, endSample, err := renderSampleRange(info, p.From, p.To)
+	if err != nil {
+		return RenderStats{}, err
+	}
+	nCh := modeChannels(p.Mode)
+	totalSamples := (endSample - startSample) * int64(nCh)
+	if totalSamples > maxRIFFSamples {
+		return RenderStats{}, errors.New("rendered audio exceeds 4 GB RIFF WAV limit: render a shorter range")
+	}
+	tmp, err := createWAVTemp(path)
+	if err != nil {
+		return RenderStats{}, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	rp, err := finalizeRenderPlan(ctx, r, l, p, ch, info, startSample, endSample, nCh)
+	if err != nil {
+		cleanup()
+		return RenderStats{}, err
+	}
+	stats, err := writeStreamedWAV(ctx, tmp, r, rp, p, totalSamples)
+	if err != nil {
+		cleanup()
+		return RenderStats{}, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return RenderStats{}, err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return RenderStats{}, fmt.Errorf("save WAV %s: %w", path, err)
+	}
+	return stats, nil
+}
+
+func createWAVTemp(path string) (*os.File, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+	if err != nil {
+		return nil, fmt.Errorf("create WAV temp file: %w", err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmpPath := tmp.Name()
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+	return tmp, nil
+}
+
+func finalizeRenderPlan(ctx context.Context, r *Reader, l Layout, p RenderParams,
+	ch [4]int, info Info, startSample, endSample int64, nCh int,
+) (*renderPlan, error) {
+	fLo := max(p.HighpassHz, p.BandLoHz)
+	filt, err := newFIRFilter(info.SampleRate, fLo, p.BandHiHz)
+	if err != nil {
+		return nil, err
+	}
+	gainDB := p.GainDB
+	if p.AutoGain {
+		gainDB, err = EstimateAutoGain(ctx, r, l, AutoGainParams{
+			HighpassHz: fLo,
+			Percentile: p.AutoGainPercentile,
+			LimitDBFS:  p.LimitDBFS,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &renderPlan{
+		ch: ch, sr: info.SampleRate, nCh: nCh,
+		startSample: startSample, endSample: endSample, nFrames: int(endSample - startSample),
+		filt: filt, gainDB: gainDB, limitDBFS: p.LimitDBFS,
+	}, nil
+}
+
+func writeStreamedWAV(ctx context.Context, tmp *os.File, r *Reader, rp *renderPlan, p RenderParams, totalSamples int64) (RenderStats, error) {
+	var hdr [44]byte
+	wavHeader(hdr[:], rp.sr, rp.nCh, uint32(totalSamples*2)) //nolint:gosec // G115: bounded by maxRIFFSamples above
+	if _, err := tmp.Write(hdr[:]); err != nil {
+		return RenderStats{}, err
+	}
+	var rawBuf []byte
+	return rp.streamPCM16(ctx, r, p, func(blk []int16) error {
+		need := len(blk) * 2
+		if cap(rawBuf) < need {
+			rawBuf = make([]byte, need)
+		}
+		b := rawBuf[:need]
+		encodePCM16(b, blk)
+		_, werr := tmp.Write(b)
+		return werr
+	})
+}
+
+func (rp *renderPlan) streamPCM16(ctx context.Context, r *Reader, p RenderParams, emit func([]int16) error) (RenderStats, error) {
+	gainLin := math.Pow(10, rp.gainDB/20)
+	ceil := math.Pow(10, rp.limitDBFS/20)
+	var peak float64
+	var limited, nonFinite int
+	var pcmBuf []int16
+	err := streamFloatBlocks(ctx, r, rp.ch, p, rp.filt, rp.startSample, rp.endSample, false, func(blk []float64, nf int) error {
+		nonFinite += nf
+		if cap(pcmBuf) < len(blk) {
+			pcmBuf = make([]int16, len(blk))
+		}
+		dst := pcmBuf[:len(blk)]
+		for i, v := range blk {
+			y, hit := limitSample(v*gainLin, ceil)
+			if hit {
+				limited++
+			}
+			if a := math.Abs(y); a > peak {
+				peak = a
+			}
+			s := math.Round(y * 32767)
+			s = max(-32768, min(32767, s))
+			dst[i] = int16(s)
+		}
+		return emit(dst)
+	})
+	if err != nil {
+		return RenderStats{}, err
+	}
+	peakDBFS := math.Inf(-1)
 	if peak > 0 {
 		peakDBFS = 20 * math.Log10(peak)
 	}
-	return out, peakDBFS, limited
+	return RenderStats{
+		SampleRate: rp.sr,
+		Channels:   rp.nCh,
+		Frames:     rp.nFrames,
+		GainDB:     rp.gainDB,
+		PeakDBFS:   peakDBFS,
+		Limited:    limited,
+		NonFinite:  nonFinite,
+	}, nil
 }
 
 func (p RenderParams) check(info Info) error {
 	nyq := float64(info.SampleRate) / 2
+	fLo := max(p.HighpassHz, p.BandLoHz)
 	switch {
 	case p.Mode != RenderOmni && p.Mode != RenderStereoWide && p.Mode != RenderStereoNarrow && p.Mode != RenderBeam:
 		return fmt.Errorf("render mode %q: use omni, stereo-wide, stereo-narrow or beam", p.Mode)
 	case p.Mode == RenderBeam && (!isFinite(p.Pattern) || p.Pattern < 0.25 || p.Pattern > 1):
 		return fmt.Errorf("beam pattern %v: set a value from 0.25 (hypercardioid) to 1 (omni)", p.Pattern)
-	case p.Mode == RenderBeam && (!isFinite(p.Az) || !isFinite(p.El) || p.El < -90 || p.El > 90):
-		return fmt.Errorf("beam direction (az %v, el %v): elevation must be in [-90, 90] degrees", p.Az, p.El)
+	case p.Mode == RenderBeam && !isFinite(p.Az):
+		return fmt.Errorf("beam azimuth %v: set a finite angle in degrees", p.Az)
+	case p.Mode == RenderBeam && (!isFinite(p.El) || p.El < -90 || p.El > 90):
+		return fmt.Errorf("beam elevation %v: set a value in [-90, 90] degrees", p.El)
 	case !isFinite(p.From) || p.From < 0:
 		return fmt.Errorf("render start %v s: set 0 or more", p.From)
-	case !isFinite(p.Duration) || p.Duration < 0:
-		return fmt.Errorf("render duration %v s: set 0 (to end of file) or a positive duration", p.Duration)
+	case !isFinite(p.To) || p.To < 0:
+		return fmt.Errorf("render end %v s: set 0 (end of file) or a time after --from", p.To)
+	case p.To > 0 && p.To <= p.From:
+		return fmt.Errorf("render time range %.3g to %.3g s is empty: set --to greater than --from", p.From, p.To)
 	case !isFinite(p.HighpassHz) || p.HighpassHz < 0 || p.HighpassHz >= nyq:
 		return fmt.Errorf("high-pass %.1f Hz: set 0 (off) or below Nyquist (%.0f Hz)", p.HighpassHz, nyq)
+	case p.HighpassHz > 0 && p.HighpassHz < minRealisableCutoffHz:
+		return fmt.Errorf("high-pass %.3g Hz is below %.0f Hz: set 0 (off) or at least %.0f Hz",
+			p.HighpassHz, minRealisableCutoffHz, minRealisableCutoffHz)
 	case !isFinite(p.BandLoHz) || p.BandLoHz < 0 || p.BandLoHz >= nyq:
 		return fmt.Errorf("band-pass low %.1f Hz: set 0 (off) or below Nyquist (%.0f Hz)", p.BandLoHz, nyq)
+	case p.BandLoHz > 0 && p.BandLoHz < minRealisableCutoffHz:
+		return fmt.Errorf("band-pass low %.3g Hz is below %.0f Hz: set 0 (off) or at least %.0f Hz",
+			p.BandLoHz, minRealisableCutoffHz, minRealisableCutoffHz)
 	case !isFinite(p.BandHiHz) || p.BandHiHz < 0 || p.BandHiHz >= nyq:
 		return fmt.Errorf("band-pass high %.1f Hz: set 0 (off) or below Nyquist (%.0f Hz)", p.BandHiHz, nyq)
-	case p.BandHiHz > 0 && p.BandHiHz <= max(p.HighpassHz, p.BandLoHz):
-		return fmt.Errorf("band-pass high %.1f Hz must exceed low cutoff %.1f Hz", p.BandHiHz, max(p.HighpassHz, p.BandLoHz))
-	case p.AutoGain && (!isFinite(p.AutoGainPercentile) || p.AutoGainPercentile <= 0 || p.AutoGainPercentile > 100):
-		return fmt.Errorf("auto-gain percentile %v: set a value in (0, 100]", p.AutoGainPercentile)
+	case p.BandHiHz > 0 && p.BandHiHz <= fLo:
+		return fmt.Errorf("band-pass high %.1f Hz must exceed low cutoff %.1f Hz", p.BandHiHz, fLo)
+	case p.BandHiHz > 0 && p.BandHiHz-fLo < minRealisableBandHz:
+		return fmt.Errorf("band-pass %.1f to %.1f Hz is narrower than %.0f Hz: widen the band so the FIR filter passes it cleanly",
+			fLo, p.BandHiHz, minRealisableBandHz)
 	case !p.AutoGain && !isFinite(p.GainDB):
 		return fmt.Errorf("gain %v dB: set a finite number of dB", p.GainDB)
-	case !isFinite(p.LimitDBFS) || p.LimitDBFS > 0:
+	}
+	if p.AutoGain {
+		return checkGainParams(p.AutoGainPercentile, p.LimitDBFS)
+	}
+	if !isFinite(p.LimitDBFS) || p.LimitDBFS > 0 {
 		return fmt.Errorf("limiter ceiling %v dBFS: set 0 or below", p.LimitDBFS)
 	}
 	return nil
 }
 
-func renderSampleRange(info Info, fromS, durS float64) (start, end int64, err error) {
+// renderSampleRange converts [fromS, toS] in seconds to sample indices
+// [start, end), clamping in float64 before int64 conversion so huge values
+// cannot overflow on amd64 (Fable R3.5 review, H1 + A1).
+func renderSampleRange(info Info, fromS, toS float64) (start, end int64, err error) {
 	sr := float64(info.SampleRate)
-	start = int64(math.Round(fromS * sr))
-	if start >= info.Frames {
-		return 0, 0, fmt.Errorf("render start %.3f s is at or past the end of the file (%.3f s)",
-			fromS, float64(info.Frames)/sr)
+	dur := float64(info.Frames) / sr
+	if fromS >= dur {
+		return 0, 0, fmt.Errorf("render start %.3f s is at or past the end of the file (%.3f s)", fromS, dur)
 	}
-	if durS == 0 {
+	start = min(info.Frames, int64(math.Round(fromS*sr)))
+	if start >= info.Frames {
+		return 0, 0, fmt.Errorf("render start %.3f s is at or past the end of the file (%.3f s)", fromS, dur)
+	}
+	if toS == 0 || toS >= dur {
 		end = info.Frames
 	} else {
-		end = start + int64(math.Round(durS*sr))
-		if end > info.Frames {
-			end = info.Frames
-		}
+		end = min(info.Frames, int64(math.Round(toS*sr)))
 	}
 	if end <= start {
-		return 0, 0, fmt.Errorf("render range %.3f s for %.3f s contains no samples", fromS, durS)
+		return 0, 0, fmt.Errorf("render range %.3f to %.3f s contains no samples", fromS, toS)
 	}
 	return start, end, nil
 }
@@ -355,8 +574,13 @@ func modeChannels(m RenderMode) int {
 }
 
 // firFilter is a zero-phase Blackman-windowed sinc FIR kernel in frequency
-// domain, or nil when no filtering is requested.
+// domain, scaled with the file's sample rate to preserve a ~42.7 ms impulse
+// response (2,049 taps at 48 kHz, 4,097 at 96 kHz; Fable R3.5 review, H4).
 type firFilter struct {
+	half int
+	taps int
+	fftN int
+	step int
 	freq []complex128
 }
 
@@ -364,16 +588,20 @@ func newFIRFilter(sr int, fLo, fHi float64) (*firFilter, error) {
 	if fLo <= 0 && fHi <= 0 {
 		return nil, nil
 	}
-	h := make([]complex128, firFFT)
+	half := max(256, min(4096, NearestPow2(1024*sr/48000)))
+	taps := 2*half + 1
+	fftN := 8 * half
+	step := fftN - (taps - 1) // 6 * half (6144 at 48 kHz)
+	h := make([]complex128, fftN)
 	fs := float64(sr)
-	for n := range firTaps {
-		m := float64(n - firHalf)
+	for n := range taps {
+		m := float64(n - half)
 		var v float64
 		switch {
 		case fLo > 0 && fHi > 0:
 			v = sincLP(fHi, fs, m) - sincLP(fLo, fs, m)
 		case fLo > 0:
-			if n == firHalf {
+			if n == half {
 				v = 1 - 2*fLo/fs
 			} else {
 				v = -sincLP(fLo, fs, m)
@@ -381,12 +609,12 @@ func newFIRFilter(sr int, fLo, fHi float64) (*firFilter, error) {
 		default:
 			v = sincLP(fHi, fs, m)
 		}
-		h[n] = complex(v*blackman(n, firTaps), 0)
+		h[n] = complex(v*blackman(n, taps), 0)
 	}
 	if err := FFT(h); err != nil {
 		return nil, err
 	}
-	return &firFilter{freq: h}, nil
+	return &firFilter{half: half, taps: taps, fftN: fftN, step: step, freq: h}, nil
 }
 
 func sincLP(fc, fs, m float64) float64 {
@@ -401,62 +629,103 @@ func blackman(n, total int) float64 {
 	return 0.42 - 0.5*math.Cos(t) + 0.08*math.Cos(2*t)
 }
 
-// renderFloatRange mixes and filters [startSample, endSample) using absolute
-// block alignment (multiples of firStep) so adjacent renders join bit-for-bit.
-func renderFloatRange(ctx context.Context, r *Reader, ch [4]int, p RenderParams, filt *firFilter,
-	startSample, endSample int64,
-) ([]float64, error) {
+// streamFloatBlocks mixes and filters [startSample, endSample) in grid-aligned
+// overlap-save blocks, reading multi-block chunks from r so network shares pay
+// few round trips while keeping memory fixed (~3 MB). Each block is passed to
+// emit along with the count of non-finite source samples zeroed inside it.
+func streamFloatBlocks(ctx context.Context, r *Reader, ch [4]int, p RenderParams, filt *firFilter,
+	startSample, endSample int64, clampOutliers bool, emit func(blk []float64, nonFinite int) error,
+) error {
 	nCh := modeChannels(p.Mode)
-	nFrames := int(endSample - startSample)
-	out := make([]float64, nFrames*nCh)
-	totalFrames := r.Info().Frames
-
+	mixer := newBlockMixer(ch, p, clampOutliers)
 	if filt == nil {
-		pcm := make([]float32, firStep*4)
-		for pos := startSample; pos < endSample; pos += firStep {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			n := int(min(int64(firStep), endSample-pos))
-			if err := r.ReadFrames(pos, pcm[:n*4]); err != nil {
-				return nil, err
-			}
-			mixBlock(pcm[:n*4], ch, p, out[int(pos-startSample)*nCh:int(pos-startSample+int64(n))*nCh])
-		}
-		return out, nil
+		return streamUnfilteredBlocks(ctx, r, &mixer, nCh, startSample, endSample, emit)
 	}
+	return streamFilteredBlocks(ctx, r, &mixer, nCh, filt, startSample, endSample, emit)
+}
 
-	b0 := startSample / firStep
-	b1 := (endSample - 1) / firStep
-	pcm := make([]float32, firFFT*4)
-	mixed := make([]float64, firFFT*nCh)
-	fftBuf := make([]complex128, firFFT)
-	for b := b0; b <= b1; b++ {
+func streamUnfilteredBlocks(ctx context.Context, r *Reader, mixer *blockMixer, nCh int,
+	startSample, endSample int64, emit func(blk []float64, nonFinite int) error,
+) error {
+	const plainStep = 24576 // ~0.5 s at 48 kHz
+	pcm := make([]float32, plainStep*4)
+	out := make([]float64, plainStep*nCh)
+	for pos := startSample; pos < endSample; pos += plainStep {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return context.Cause(ctx)
 		}
-		blockStart := b * firStep
-		inStart := blockStart - firHalf
-		if err := readPaddedFrames(r, totalFrames, inStart, firFFT, pcm); err != nil {
-			return nil, err
+		n := int(min(int64(plainStep), endSample-pos))
+		if err := r.ReadFrames(pos, pcm[:n*4]); err != nil {
+			return err
 		}
-		mixBlock(pcm, ch, p, mixed)
-		copyLo := max(startSample, blockStart)
-		copyHi := min(endSample, blockStart+firStep)
-		for c := range nCh {
-			for i := range firFFT {
-				fftBuf[i] = complex(mixed[i*nCh+c], 0)
+		nf := mixer.mix(pcm[:n*4], out[:n*nCh])
+		if err := emit(out[:n*nCh], nf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func streamFilteredBlocks(ctx context.Context, r *Reader, mixer *blockMixer, nCh int, filt *firFilter,
+	startSample, endSample int64, emit func(blk []float64, nonFinite int) error,
+) error {
+	// Read up to 8 FIR steps per ReadFrames call (~1 s at 48 kHz) to amortise
+	// SMB round trips while still running every FFT on the exact grid b*step.
+	const blocksPerRead = 8
+	totalFrames := r.Info().Frames
+	step := int64(filt.step)
+	half := int64(filt.half)
+	b0 := startSample / step
+	b1 := (endSample - 1) / step
+	chunkPCM := make([]float32, (blocksPerRead*filt.step+2*filt.half)*4)
+	mixed := make([]float64, filt.fftN*nCh)
+	fftBuf := make([]complex128, filt.fftN)
+	outBlk := make([]float64, filt.step*nCh)
+
+	for bc := b0; bc <= b1; bc += blocksPerRead {
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
+		bcEnd := min(b1, bc+blocksPerRead-1)
+		nBlks := int(bcEnd - bc + 1)
+		readStart := bc*step - half
+		readCount := nBlks*filt.step + 2*filt.half
+		if err := readPaddedFrames(r, totalFrames, readStart, readCount, chunkPCM); err != nil {
+			return err
+		}
+		for i := range nBlks {
+			b := bc + int64(i)
+			blockStart := b * step
+			off := i * filt.step * 4
+			pcm := chunkPCM[off : off+filt.fftN*4]
+			nf := mixer.mix(pcm, mixed)
+			copyLo := max(startSample, blockStart)
+			copyHi := min(endSample, blockStart+step)
+			nOut := int(copyHi - copyLo)
+			out := outBlk[:nOut*nCh]
+			for c := range nCh {
+				for k := range filt.fftN {
+					fftBuf[k] = complex(mixed[k*nCh+c], 0)
+				}
+				if err := convolveInPlace(fftBuf, filt.freq); err != nil {
+					return err
+				}
+				for s := copyLo; s < copyHi; s++ {
+					q := int(s - blockStart)
+					out[int(s-copyLo)*nCh+c] = real(fftBuf[2*filt.half+q])
+				}
 			}
-			if err := convolveInPlace(fftBuf, filt.freq); err != nil {
-				return nil, err
+			// Only count non-finite samples within [copyLo, copyHi) so halo
+			// samples shared by neighbouring blocks are not double-counted.
+			if nf > 0 {
+				nf = countNonFinite(pcm[int(copyLo-blockStart+half)*4 : int(copyHi-blockStart+half)*4])
 			}
-			for s := copyLo; s < copyHi; s++ {
-				q := int(s - blockStart)
-				out[int(s-startSample)*nCh+c] = real(fftBuf[2*firHalf+q])
+			if err := emit(out, nf); err != nil {
+				return err
 			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // readPaddedFrames reads count frames starting at start (which may be negative
@@ -473,32 +742,86 @@ func readPaddedFrames(r *Reader, totalFrames, start int64, count int, dst []floa
 	return r.ReadFrames(lo, dst[off:off+n])
 }
 
-func mixBlock(pcm []float32, ch [4]int, p RenderParams, dst []float64) {
-	n := len(pcm) / 4
+// blockMixer precomputes steering unit vectors once per render instead of
+// running sin/cos on every sample (Fable R3.5 review, H6) and sanitises
+// non-finite float samples before the FIR filter (A6).
+type blockMixer struct {
+	ch            [4]int
+	mode          RenderMode
+	pattern       float64
+	ux, uy, uz    float64
+	ux2, uy2, uz2 float64
+	clampOutliers bool
+}
+
+func newBlockMixer(ch [4]int, p RenderParams, clampOutliers bool) blockMixer {
+	m := blockMixer{ch: ch, mode: p.Mode, pattern: p.Pattern, clampOutliers: clampOutliers}
 	switch p.Mode {
-	case RenderOmni:
-		for i := range n {
-			w, _, _, _ := AToB(pcm[i*4+ch[0]], pcm[i*4+ch[1]], pcm[i*4+ch[2]], pcm[i*4+ch[3]])
-			dst[i] = float64(w) / 2
-		}
 	case RenderBeam:
-		for i := range n {
-			w, x, y, z := AToB(pcm[i*4+ch[0]], pcm[i*4+ch[1]], pcm[i*4+ch[2]], pcm[i*4+ch[3]])
-			dst[i] = float64(Beam(w, x, y, z, p.Az, p.El, p.Pattern))
-		}
+		m.ux, m.uy, m.uz = Unit(p.Az, p.El)
 	case RenderStereoWide:
-		for i := range n {
-			w, x, y, z := AToB(pcm[i*4+ch[0]], pcm[i*4+ch[1]], pcm[i*4+ch[2]], pcm[i*4+ch[3]])
-			dst[i*2] = float64(Beam(w, x, y, z, 90, 0, 0.5))
-			dst[i*2+1] = float64(Beam(w, x, y, z, -90, 0, 0.5))
-		}
+		m.pattern = 0.5
+		m.ux, m.uy, m.uz = Unit(90, 0)
+		m.ux2, m.uy2, m.uz2 = Unit(-90, 0)
 	case RenderStereoNarrow:
-		for i := range n {
-			w, x, y, z := AToB(pcm[i*4+ch[0]], pcm[i*4+ch[1]], pcm[i*4+ch[2]], pcm[i*4+ch[3]])
-			dst[i*2] = float64(Beam(w, x, y, z, 45, 0, 0.5))
-			dst[i*2+1] = float64(Beam(w, x, y, z, -45, 0, 0.5))
+		m.pattern = 0.5
+		m.ux, m.uy, m.uz = Unit(45, 0)
+		m.ux2, m.uy2, m.uz2 = Unit(-45, 0)
+	}
+	return m
+}
+
+func (m blockMixer) clean(v float32) (float32, bool) {
+	f := float64(v)
+	if !isFinite(f) {
+		return 0, true
+	}
+	if m.clampOutliers && math.Abs(f) > 10 {
+		return 0, false
+	}
+	return v, false
+}
+
+func (m blockMixer) mix(pcm []float32, dst []float64) int {
+	n := len(pcm) / 4
+	var nf int
+	pat := m.pattern
+	vpat := 1 - pat
+	for i := range n {
+		c0, b0 := m.clean(pcm[i*4+m.ch[0]])
+		c1, b1 := m.clean(pcm[i*4+m.ch[1]])
+		c2, b2 := m.clean(pcm[i*4+m.ch[2]])
+		c3, b3 := m.clean(pcm[i*4+m.ch[3]])
+		if b0 || b1 || b2 || b3 {
+			nf++
+		}
+		w, x, y, z := AToB(c0, c1, c2, c3)
+		omni := float64(w) / 2
+		switch m.mode {
+		case RenderOmni:
+			dst[i] = omni
+		case RenderBeam:
+			vel := (float64(x)*m.ux + float64(y)*m.uy + float64(z)*m.uz) / 2
+			dst[i] = pat*omni + vpat*vel
+		case RenderStereoWide, RenderStereoNarrow:
+			velL := (float64(x)*m.ux + float64(y)*m.uy + float64(z)*m.uz) / 2
+			velR := (float64(x)*m.ux2 + float64(y)*m.uy2 + float64(z)*m.uz2) / 2
+			dst[i*2] = pat*omni + vpat*velL
+			dst[i*2+1] = pat*omni + vpat*velR
 		}
 	}
+	return nf
+}
+
+func countNonFinite(pcm []float32) int {
+	var nf int
+	for i := 0; i < len(pcm); i += 4 {
+		if !isFinite(float64(pcm[i])) || !isFinite(float64(pcm[i+1])) ||
+			!isFinite(float64(pcm[i+2])) || !isFinite(float64(pcm[i+3])) {
+			nf++
+		}
+	}
+	return nf
 }
 
 func convolveInPlace(x, h []complex128) error {
@@ -527,7 +850,7 @@ func convolveInPlace(x, h []complex128) error {
 // below ceil so loud handling thumps cannot clip or hurt ears.
 func limitSample(x, ceil float64) (float64, bool) {
 	if !isFinite(x) {
-		return 0, true
+		return 0, false
 	}
 	ax := math.Abs(x)
 	knee := 0.75 * ceil

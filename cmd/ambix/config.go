@@ -5,7 +5,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/mattjoyce/ambisonic-explorer/internal/config"
 )
@@ -72,47 +74,40 @@ func parse(fs *flag.FlagSet, args []string, stderr io.Writer) (int, bool) {
 }
 
 // parseInterspersed parses flags anywhere in args (before or after positional
-// arguments, stopping flag parsing at "--") so commands match SPEC.md 9's
+// arguments, stopping flag parsing at a real "--") so commands match SPEC.md 9's
 // "ambix track <file> --from ..." as well as Go's "--from ... <file>" order.
+// Walking forward once distinguishes a "--" terminator from a "--" consumed as
+// a flag's value (Fable R3.5 review, H7).
 func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
-	var pos []string
-	for len(args) > 0 {
-		if err := fs.Parse(args); err != nil {
-			return nil, err
-		}
-		rest := fs.Args()
-		if len(rest) == 0 {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
 			break
 		}
-		consumed := len(args) - len(rest)
-		if consumed > 0 && args[consumed-1] == "--" && !flagTookValue(fs, args, consumed-2) {
-			pos = append(pos, rest...)
-			break
+		if len(a) < 2 || a[0] != '-' {
+			pos = append(pos, a)
+			continue
 		}
-		pos = append(pos, rest[0])
-		args = rest[1:]
+		flags = append(flags, a)
+		if !strings.Contains(a, "=") && flagExpectsValue(fs, a) && i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	if err := fs.Parse(flags); err != nil {
+		return nil, err
 	}
 	return pos, nil
 }
 
-// flagTookValue reports whether args[idx] is a non-boolean flag that consumed
-// args[idx+1] as its value.
-func flagTookValue(fs *flag.FlagSet, args []string, idx int) bool {
-	if idx < 0 || idx >= len(args) {
-		return false
-	}
-	a := args[idx]
-	if len(a) < 2 || a[0] != '-' || a == "--" {
-		return false
-	}
+// flagExpectsValue reports whether token a (starting with '-') names a known
+// non-boolean flag in fs that takes the next argv element as its value.
+func flagExpectsValue(fs *flag.FlagSet, a string) bool {
 	name := a[1:]
 	if len(name) > 0 && name[0] == '-' {
 		name = name[1:]
-	}
-	for i := range len(name) {
-		if name[i] == '=' {
-			return false
-		}
 	}
 	f := fs.Lookup(name)
 	if f == nil {
@@ -123,6 +118,31 @@ func flagTookValue(fs *flag.FlagSet, args []string, idx int) bool {
 		return false
 	}
 	return true
+}
+
+// checkExportOutputPath enforces one fail-closed overwrite rule for CLI
+// commands that write exported files (ambix beam, ambix track --csv):
+//   - never overwrite the source recording (even with --force)
+//   - never write to a directory (even with --force)
+//   - refuse any existing file unless --force is set (Fable R3.5 review, H2/A3).
+func checkExportOutputPath(inPath, outPath, outArg, kind, exampleName string, force bool) error {
+	if samePath(inPath, outPath) {
+		return fmt.Errorf("%s %s names the recording itself: the source recording is never written to", kind, outArg)
+	}
+	if st, err := os.Stat(outPath); err == nil && st.IsDir() { //nolint:gosec // G703: user-chosen CLI output path checked before overwriting
+		return fmt.Errorf("%s %s is a directory: give a file path, such as %s",
+			kind, outArg, filepath.Join(outArg, exampleName))
+	}
+	_, err := os.Lstat(outPath) //nolint:gosec // G703: user-chosen CLI output path checked before overwriting
+	switch {
+	case err == nil:
+		if !force {
+			return fmt.Errorf("%s %s already exists: choose another path or pass --force to overwrite", kind, outArg)
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("%s %s: %w", kind, outArg, err)
+	}
+	return nil
 }
 
 func configCmd(args []string, e env) int {

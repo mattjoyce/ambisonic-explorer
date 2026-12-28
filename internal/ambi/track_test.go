@@ -232,9 +232,11 @@ func TestTrackValidationAndCancel(t *testing.T) {
 		{"bad_hop", func(p *TrackParams) { p.Hop = 0 }, "positive hop"},
 		{"f0_above_nyquist_half", func(p *TrackParams) { p.F0Hi = 13000 }, "Nyquist"},
 		{"neg_threshold", func(p *TrackParams) { p.Threshold = -1 }, "threshold"},
+		{"zero_threshold", func(p *TrackParams) { p.Threshold = 0 }, "threshold"},
 		{"bad_direct", func(p *TrackParams) { p.MinDirect = 1.5 }, "directness"},
 		{"empty_time", func(p *TrackParams) { p.From, p.To = 10, 10 }, "empty"},
 		{"from_past_end", func(p *TrackParams) { p.From = 99 }, "past the end"},
+		{"huge_from_1e300", func(p *TrackParams) { p.From = 1e300 }, "past the end"},
 		{"too_short_range", func(p *TrackParams) { p.From, p.To = 1, 1.05 }, "shorter than one"},
 		{"bad_exclude", func(p *TrackParams) { p.Exclude = []FreqRange{{Lo: 2000, Hi: 1800}} }, "exclude range"},
 		{"all_excluded", func(p *TrackParams) { p.Exclude = []FreqRange{{Lo: 600, Hi: 3000}} }, "excluded"},
@@ -249,6 +251,14 @@ func TestTrackValidationAndCancel(t *testing.T) {
 				t.Fatalf("got err=%v, want containing %q", err, tc.want)
 			}
 		})
+	}
+
+	// A1: To=1e300 clamps cleanly to the end of the file without panicking on amd64.
+	pHugeTo := base
+	pHugeTo.From = 23
+	pHugeTo.To = 1e300
+	if _, err := Track(t.Context(), r, layout, pHugeTo); err != nil {
+		t.Fatalf("To=1e300 failed: %v", err)
 	}
 
 	ctx, cancel := context.WithCancel(t.Context())

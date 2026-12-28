@@ -557,19 +557,23 @@ stress matrix, cancellation/signal/truncation experiments). Zero must-fix; five 
   the 6th decimal place (`max |dF0| = 0`, `max |dAz| = 5e-7°`, `max |dEl| = 5e-7°`, `max |dScore| = 5e-7`,
   `max |dDirect| = 5e-7`; 227 filtered rows at threshold 3.4, directness 0.35; bit-identical across 1, 2, 4, 8 workers).
 - **Revisit if:** excluding a band ever needs to preserve a real source whose 2nd or 3rd harmonic crosses that band.
+- **Kept (29 December 2026, R3 close):** Fable's review reproduced the 496-frame Python match and full-file exclude
+  numbers; `TrackParams.check` now rejects `Threshold <= 0` (matching `config.Check`), `trackFrameRange` clamps float
+  times before `int64` conversion (A1), and `ambix track` prints a `note` when a narrow `--exclude` falls between FFT
+  bins (H5).
 
 ## R3.3 · Audio renderer uses grid-aligned linear-phase FIR and stateless soft limiting for sample-exact joins
 
 - **Decided (29 December 2026, R3.3):**
-  - High-pass (default 150 Hz) and optional band-pass use a 2,049-tap (42.7 ms at 48 kHz) Blackman-windowed sinc FIR
-    implemented via overlap-save FFT (`N = 8192`, `step = 6144` samples) with blocks anchored to absolute file sample
-    multiples (`b * 6144`).
+  - High-pass (default 150 Hz) and optional band-pass use a Blackman-windowed sinc FIR (2,049 taps / 42.7 ms at 48 kHz,
+    scaled with sample rate via `half = clamp(NearestPow2(1024*sr/48000), 256, 4096)`) implemented via overlap-save FFT
+    with blocks anchored to absolute file sample multiples (`b * step`).
   - The limiter is a stateless $C^1$-continuous soft-knee `tanh` saturator (linear 1:1 up to `0.75 * ceil`, smoothly
     asymptoting strictly below `limit_dbfs`).
   - `EstimateAutoGain` samples up to 24 evenly spaced 1 s windows across the file, filters omni `W/2` with at least a
     150 Hz high-pass (keeping wind and handling noise out, `GOTCHAS.md` 22), and finds the `auto_gain_percentile`-th
     amplitude percentile via a fixed 22 KB 0.05 dB histogram (clamped to `[-12, +36] dB`). Callers that stream chunks
-    (R6's `/api/audio`) compute this gain once per file and pass it explicitly (`AutoGain: false, GainDB: gain`).
+    (R4/R6's `/api/audio`) compute this gain once per file and pass it explicitly (`AutoGain: false, GainDB: gain`).
 - **Why:** R3.3 requires adjacent renders (`0–2 s` + `2–4 s`) to join sample-exactly with `0–4 s`. A cold-started IIR
   filter, per-chunk auto-gain, or stateful compressor would all break sample equality across chunk boundaries. Grid-
   aligned overlap-save FIR + stateless soft limiter makes any split bit-for-bit identical.
@@ -577,11 +581,57 @@ stress matrix, cancellation/signal/truncation experiments). Zero must-fix; five 
   - Acceptance test 7 (`7.5–8.5 s`, `900–2200 Hz`, `(-60°, +3°)` vs `(120°, -3°)`): cardioid (`0.5`) = **12.49 dB**
     (ref 13.1 dB; requirement ≥ 8 dB); hypercardioid (`0.25`) = **5.02 dB** (ref 5.3 dB).
   - Adjacent renders join bit-for-bit identically across all 4 modes (`omni`, `stereo-wide`, `stereo-narrow`, `beam`),
-    band-pass, and non-block-aligned splits (`1.37 s`).
-  - `EstimateAutoGain` (99.9th sample percentile to `-1 dBFS`): **+24.27 dB** on the fixture (resolving `defaults.yaml`'s
-    "not measured" note; revisit if Matt prefers gentler gain on playback in R6).
-- **Revisit if:** listening tests in R6 find the 99.9th sample percentile too aggressive (e.g. too many peaks hitting
+    band-pass, non-block-aligned splits (`1.37 s`), and 44.1 kHz millisecond splits (`a=0.001, b=0.036, c=0.100`).
+  - `EstimateAutoGain` (99.9th sample percentile to `-1 dBFS`): **+24.27 dB** on the fixture and **+22.92 dB** on the
+    full recording (0.33% samples limited), resolving `defaults.yaml`'s "not measured" note.
+- **Revisit if:** listening tests in R4/R6 find the 99.9th sample percentile too aggressive (e.g. too many peaks hitting
   the soft knee) or want a faster transition below 150 Hz.
+- **Kept, strengthened (29 December 2026, R3 close):** Fable's review caught 44.1 kHz millisecond join drops (H1),
+  whole-file memory footprint in `beam` (A2), fixed FIR tap count weakening at 96/192 kHz (H4), and NaN/`1e30` float
+  handling (A6). `RenderParams` now takes `From`/`To` endpoints rounded independently, `RenderToWAV` streams in
+  constant memory (~3 MB) with 8-block reads while `Render` remains for in-memory chunks, FIR taps scale with sample
+  rate with `< 20 Hz` cutoffs and `< 50 Hz` bands refused, steering vectors are precomputed once per render, and
+  non-finite source samples are counted in `RenderStats.NonFinite`.
+
+## R3.5 · Overwrite policy is fail-closed with `--force`, and Fable's R3 review findings
+
+Claude Fable 5.2 ran the Hickey × Armstrong After pass on `r2..7028137` (gate, acceptance tests 1–7, Python reference
+parity, full-recording tracker and renderer runs, Rosetta amd64 tests, and ~75 CLI/fault probes). Zero must-fix; four
+should-fix (H1, H2/A3, A1, A2) and eight consider items (H3–H7, A4–A6). Every finding was resolved:
+
+- **H1 🟠 (44.1 kHz join gap) + A1 🟠 (amd64 huge-time panic):** `RenderParams` now carries `From`/`To` endpoints
+  rounded independently to sample indices, and both `renderSampleRange` and `trackFrameRange` clamp float seconds to
+  file duration before `int64` conversion. Verified under Rosetta (`GOARCH=amd64`) with `From`/`To = 1e19, 1e300` and
+  at 44.1 kHz with millisecond splits (`0.001 / 0.036 / 0.100`).
+- **H2 🟠 + A3 🟠 (shared fail-closed overwrite rule):** replaced content-sniffing guards in `ambix beam` and
+  `ambix track --csv` with one rule (`checkExportOutputPath`): always refuse the source recording (even via symlink,
+  hard link, or `--force`) and directories; refuse any existing file unless `--force` is passed.
+- **A2 🟠 + A4 🟡 + A5 🟡 (streaming `beam`, upfront writability, `0644` permissions):** added `ambi.RenderToWAV`
+  which validates params and the 4 GB RIFF cap upfront, creates a `0644` temp file before rendering, streams PCM16 in
+  constant memory (~3 MB vs 1.46–2.76 GB), and reads 8 FIR blocks (~1 s) per call. `ambix track --csv` likewise creates
+  its `0644` temp file before running the tracker.
+- **H3 🟡 (consistent exit codes):** invalid CLI flag/parameter values (`--from -1`, `--to -1`, `--pattern 2`,
+  `--el 91`, `--az NaN`, `--from 30`, `--exclude bad`, unused beam flags in omni/stereo modes) now consistently exit
+  `2` (`exitBadUsage`); file/IO/runtime errors and Ctrl-C exit `1`.
+- **H4 🟡 (FIR cutoffs & sample-rate scaling):** FIR tap count scales with sample rate (42.7 ms at 48/96/192 kHz,
+  verified > 40 dB rejection at 80 Hz on a 96 kHz 150 Hz HPF); non-zero cutoffs `< 20 Hz` and band-pass widths
+  `< 50 Hz` are refused in both `ambi` and `config.Check`.
+- **H5 🟡 (honest CLI output):** `ambix track` formats thresholds with `%g` (not `%.2g`), names `--exclude` on bad
+  flag syntax, and emits a `note` if a narrow exclude falls between FFT bins; `ambix beam` refuses `--az`/`--el`/
+  `--pattern` when `--mode` is `omni`/`stereo*`, separates azimuth/elevation errors, and prints `context.Cause(ctx)` on
+  Ctrl-C (`interrupt signal received`).
+- **H6 🟡 (deduplication & parity):** aliased `config.Range = ambi.FreqRange`, aligned `TrackParams.check` (`Threshold
+  <= 0`), shared `checkGainParams`, enforced the 4 GB cap inside `RenderedAudio.WAV()`, precomputed beam steering
+  vectors once per render, updated `defaults.yaml`'s stale "not measured" comments, and added a defaults parity test
+  for tracker and renderer in `internal/config/config_test.go`.
+- **H7 🟡 (`parseInterspersed`):** replaced the lookback check with a clean single-pass partitioner that handles
+  `--csv --from -- -a -b` and covered `--` edge cases with unit tests.
+- **A6 🟡 (non-finite / extreme float samples):** non-finite source samples are zeroed before FIR and reported in
+  `RenderStats.NonFinite` (printed as a `problem` line by `ambix beam`) rather than lumped into `Limited`;
+  `EstimateAutoGain` ignores extreme `> 10` float glitches before FIR.
+- **Deferred / not verified at R3 close:** listening quality audition (R4/R6), Windows/Linux runtime testing (compiled
+  and vetted only; timed on Windows in R8.2), and hard-kill orphan `.tmp*` sweep (R5.1 cache folder).
+
 
 
 

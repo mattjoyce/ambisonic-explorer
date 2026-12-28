@@ -4,7 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
+	"math"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,24 +14,28 @@ import (
 )
 
 type beamOptions struct {
-	mode     string
-	az, el   float64
-	pattern  float64
-	from, to float64
-	hp       float64
-	bandLo   float64
-	bandHi   float64
-	gain     float64
-	setHP    bool
-	setGain  bool
-	layoutID string
-	cf       configFlags
+	mode       string
+	az, el     float64
+	pattern    float64
+	from, to   float64
+	hp         float64
+	bandLo     float64
+	bandHi     float64
+	gain       float64
+	setAz      bool
+	setEl      bool
+	setPattern bool
+	setHP      bool
+	setGain    bool
+	force      bool
+	layoutID   string
+	cf         configFlags
 }
 
 func beamCmd(args []string, e env) int {
 	var opt beamOptions
 	fs := newFlags("beam",
-		"ambix beam <recording.wav> <out.wav> [--az DEG] [--el DEG] [--pattern 0.25..1] [--mode beam|omni|stereo|stereo-narrow] [--from S] [--to S] [--hp HZ] [--band-lo HZ] [--band-hi HZ] [--gain DB] [--layout ID] [--config FILE] [--set section.key=value]...",
+		"ambix beam <recording.wav> <out.wav> [--az DEG] [--el DEG] [--pattern 0.25..1] [--mode beam|omni|stereo|stereo-narrow] [--from S] [--to S] [--hp HZ] [--band-lo HZ] [--band-hi HZ] [--gain DB] [--force] [--layout ID] [--config FILE] [--set section.key=value]...",
 		e.stderr)
 	fs.StringVar(&opt.mode, "mode", "beam", "render mode: beam, omni, stereo (wide ±90°), stereo-wide or stereo-narrow (±45°)")
 	fs.Float64Var(&opt.az, "az", 0, "beam azimuth in `DEGREES` (positive to the left)")
@@ -43,6 +47,7 @@ func beamCmd(args []string, e env) int {
 	fs.Float64Var(&opt.bandLo, "band-lo", 0, "optional band-pass low cutoff in `HZ`")
 	fs.Float64Var(&opt.bandHi, "band-hi", 0, "optional band-pass high cutoff in `HZ`")
 	fs.Float64Var(&opt.gain, "gain", 0, "explicit gain in `DB` (disables auto-gain)")
+	fs.BoolVar(&opt.force, "force", false, "overwrite an existing output file (never overwrites the source recording)")
 	fs.StringVar(&opt.layoutID, "layout", "", "state the layout by `ID` instead of reading it from the file ("+
 		strings.TrimPrefix(ambi.StateByHand(), "state the layout by hand with --layout ")+")")
 	opt.cf.register(fs)
@@ -57,6 +62,12 @@ func beamCmd(args []string, e env) int {
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "az":
+			opt.setAz = true
+		case "el":
+			opt.setEl = true
+		case "pattern":
+			opt.setPattern = true
 		case "hp":
 			opt.setHP = true
 		case "gain":
@@ -72,7 +83,7 @@ func runBeam(inArg, outArg string, opt *beamOptions, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix beam: %v\n", err)
 		return exitFailed
 	}
-	inPath, outPath, err := resolveBeamPaths(inArg, outArg)
+	inPath, outPath, err := resolveBeamPaths(inArg, outArg, opt.force)
 	if err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix beam: %v\n", err)
 		return exitBadUsage
@@ -94,8 +105,13 @@ func runBeam(inArg, outArg string, opt *beamOptions, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix beam: no usable layout: %v\n", err)
 		return exitFailed
 	}
+	if err := checkRenderAgainstFile(params, info); err != nil {
+		_ = r.Close()
+		_, _ = fmt.Fprintf(e.stderr, "ambix beam: %v\n", err)
+		return exitBadUsage
+	}
 	start := time.Now()
-	rendered, err := ambi.Render(e.context(), r, layout, params)
+	stats, err := ambi.RenderToWAV(e.context(), r, layout, params, outPath)
 	cerr := r.Close()
 	if err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix beam: %v\n", err)
@@ -105,11 +121,7 @@ func runBeam(inArg, outArg string, opt *beamOptions, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix beam: %v\n", cerr)
 		return exitFailed
 	}
-	if err := ambi.WriteWAV16(outPath, rendered); err != nil {
-		_, _ = fmt.Fprintf(e.stderr, "ambix beam: %v\n", err)
-		return exitFailed
-	}
-	text := beamText(inPath, outPath, info, layout, params, rendered, time.Since(start))
+	text := beamText(inPath, outPath, info, layout, params, stats, time.Since(start))
 	if _, err := io.WriteString(e.stdout, text); err != nil {
 		_, _ = fmt.Fprintf(e.stderr, "ambix beam: could not write: %v\n", err)
 		return exitFailed
@@ -122,11 +134,11 @@ func buildRenderParams(cfg config.Audio, opt *beamOptions) (ambi.RenderParams, e
 	if err != nil {
 		return ambi.RenderParams{}, err
 	}
-	if opt.to < 0 {
-		return ambi.RenderParams{}, fmt.Errorf("--to %v s: set 0 (end of file) or a time after --from", opt.to)
+	if mode != ambi.RenderBeam && (opt.setAz || opt.setEl || opt.setPattern) {
+		return ambi.RenderParams{}, fmt.Errorf("--az, --el and --pattern only apply with --mode beam (got --mode %s)", opt.mode)
 	}
-	if opt.to > 0 && opt.to <= opt.from {
-		return ambi.RenderParams{}, fmt.Errorf("time range %.3g to %.3g s is empty: set --to greater than --from", opt.from, opt.to)
+	if err := checkBeamOptionValues(mode, opt); err != nil {
+		return ambi.RenderParams{}, err
 	}
 	p := cfg.RenderParams()
 	p.Mode = mode
@@ -134,9 +146,7 @@ func buildRenderParams(cfg config.Audio, opt *beamOptions) (ambi.RenderParams, e
 	p.El = opt.el
 	p.Pattern = opt.pattern
 	p.From = opt.from
-	if opt.to > 0 {
-		p.Duration = opt.to - opt.from
-	}
+	p.To = opt.to
 	if opt.setHP {
 		p.HighpassHz = opt.hp
 	}
@@ -146,10 +156,79 @@ func buildRenderParams(cfg config.Audio, opt *beamOptions) (ambi.RenderParams, e
 		p.AutoGain = false
 		p.GainDB = opt.gain
 	}
-	return p, nil
+	return p, checkBeamFilterValues(p)
 }
 
-func resolveBeamPaths(inArg, outArg string) (inPath, outPath string, err error) {
+func checkBeamOptionValues(mode ambi.RenderMode, opt *beamOptions) error {
+	finite := func(x float64) bool { return !math.IsNaN(x) && !math.IsInf(x, 0) }
+	if !finite(opt.from) || opt.from < 0 {
+		return fmt.Errorf("--from %v s: set 0 or later", opt.from)
+	}
+	if !finite(opt.to) || opt.to < 0 {
+		return fmt.Errorf("--to %v s: set 0 (end of file) or a time after --from", opt.to)
+	}
+	if opt.to > 0 && opt.to <= opt.from {
+		return fmt.Errorf("time range %g to %g s is empty: set --to greater than --from", opt.from, opt.to)
+	}
+	if mode == ambi.RenderBeam {
+		if !finite(opt.az) {
+			return fmt.Errorf("--az %v: set a finite angle in degrees", opt.az)
+		}
+		if !finite(opt.el) || opt.el < -90 || opt.el > 90 {
+			return fmt.Errorf("--el %v: elevation must be in [-90, 90] degrees", opt.el)
+		}
+		if !finite(opt.pattern) || opt.pattern < 0.25 || opt.pattern > 1.0 {
+			return fmt.Errorf("--pattern %v: set a value in [0.25, 1.0] (0.5 cardioid)", opt.pattern)
+		}
+	}
+	if opt.setGain && !finite(opt.gain) {
+		return fmt.Errorf("--gain %v dB: set a finite gain", opt.gain)
+	}
+	return nil
+}
+
+func checkBeamFilterValues(p ambi.RenderParams) error {
+	finite := func(x float64) bool { return !math.IsNaN(x) && !math.IsInf(x, 0) }
+	if !finite(p.HighpassHz) || p.HighpassHz < 0 {
+		return fmt.Errorf("--hp %v Hz: set 0 (off) or at least 20 Hz", p.HighpassHz)
+	}
+	if !finite(p.BandLoHz) || p.BandLoHz < 0 || !finite(p.BandHiHz) || p.BandHiHz < 0 {
+		return fmt.Errorf("band cutoffs %g to %g Hz: set 0 or positive frequencies", p.BandLoHz, p.BandHiHz)
+	}
+	lo := max(p.HighpassHz, p.BandLoHz)
+	if lo > 0 && lo < 20 {
+		return fmt.Errorf("low cutoff %g Hz: set 0 (off) or at least 20 Hz", lo)
+	}
+	if p.BandHiHz > 0 && p.BandHiHz < 20 {
+		return fmt.Errorf("--band-hi %g Hz: set 0 (off) or at least 20 Hz", p.BandHiHz)
+	}
+	if p.BandHiHz > 0 && lo > 0 {
+		if p.BandHiHz <= lo {
+			return fmt.Errorf("band-pass %g to %g Hz: high cutoff must exceed low cutoff", lo, p.BandHiHz)
+		}
+		if p.BandHiHz-lo < 50 {
+			return fmt.Errorf("band-pass %g to %g Hz is too narrow: use at least a 50 Hz width", lo, p.BandHiHz)
+		}
+	}
+	return nil
+}
+
+func checkRenderAgainstFile(p ambi.RenderParams, info ambi.Info) error {
+	dur := float64(info.Frames) / float64(info.SampleRate)
+	if p.From >= dur {
+		return fmt.Errorf("--from %.2f s is past the end of the file (%.2f s)", p.From, dur)
+	}
+	nyq := float64(info.SampleRate) / 2
+	if lo := max(p.HighpassHz, p.BandLoHz); lo >= nyq {
+		return fmt.Errorf("low cutoff %g Hz must be below Nyquist (%.0f Hz)", lo, nyq)
+	}
+	if p.BandHiHz >= nyq {
+		return fmt.Errorf("--band-hi %g Hz must be below Nyquist (%.0f Hz)", p.BandHiHz, nyq)
+	}
+	return nil
+}
+
+func resolveBeamPaths(inArg, outArg string, force bool) (inPath, outPath string, err error) {
 	inPath, err = filepath.Abs(inArg)
 	if err != nil {
 		return "", "", err
@@ -158,52 +237,14 @@ func resolveBeamPaths(inArg, outArg string) (inPath, outPath string, err error) 
 	if err != nil {
 		return "", "", err
 	}
-	if samePath(inPath, outPath) {
-		return "", "", fmt.Errorf("output %s names the recording itself: the source recording is never written to", outArg)
-	}
-	if err := checkBeamOutputPath(outPath, outArg); err != nil {
+	if err := checkExportOutputPath(inPath, outPath, outArg, "output", "out.wav", force); err != nil {
 		return "", "", err
 	}
 	return inPath, outPath, nil
 }
 
-// checkBeamOutputPath refuses a directory, an existing non-WAV file, or an
-// existing 4-channel WAV recording so ambix beam cannot overwrite an unrelated
-// file or another field recording.
-func checkBeamOutputPath(outPath, outArg string) error {
-	st, err := os.Stat(outPath) //nolint:gosec // G703: user-chosen CLI output path checked before overwriting
-	if err != nil {
-		return nil
-	}
-	if st.IsDir() {
-		return fmt.Errorf("output %s is a directory: give a WAV file path, such as %s",
-			outArg, filepath.Join(outArg, "out.wav"))
-	}
-	if st.Size() == 0 {
-		return nil
-	}
-	f, err := os.Open(outPath) //nolint:gosec // G304: user-chosen CLI output path checked before overwriting
-	if err != nil {
-		return nil
-	}
-	var magic [4]byte
-	n, _ := io.ReadFull(f, magic[:])
-	_ = f.Close()
-	if n < 4 || string(magic[:]) != "RIFF" {
-		return fmt.Errorf("output %s already exists and is not a rendered WAV: choose another path or remove it first", outArg)
-	}
-	if rd, err := ambi.Open(outPath); err == nil {
-		ch := rd.Info().Channels
-		_ = rd.Close()
-		if ch >= 4 {
-			return fmt.Errorf("output %s is a %d-channel recording: choose another path so it is not overwritten", outArg, ch)
-		}
-	}
-	return nil
-}
-
 func beamText(inPath, outPath string, i ambi.Info, l ambi.Layout, p ambi.RenderParams,
-	a ambi.RenderedAudio, elapsed time.Duration,
+	a ambi.RenderStats, elapsed time.Duration,
 ) string {
 	var b strings.Builder
 	line := func(k, format string, args ...any) { fmt.Fprintf(&b, "%-15s %s\n", k, fmt.Sprintf(format, args...)) }
@@ -230,6 +271,9 @@ func beamText(inPath, outPath string, i ambi.Info, l ambi.Layout, p ambi.RenderP
 	}
 	line("level", "peak %.2f dBFS (%d samples limited)", a.PeakDBFS, a.Limited)
 	line("elapsed", "%.3f s", elapsed.Seconds())
+	if a.NonFinite > 0 {
+		line("problem", "%d non-finite source samples were zeroed before filtering", a.NonFinite)
+	}
 	for _, prob := range i.Problems {
 		line("problem", "%s", prob)
 	}
@@ -240,11 +284,11 @@ func filterSummary(p ambi.RenderParams) string {
 	lo := max(p.HighpassHz, p.BandLoHz)
 	switch {
 	case lo > 0 && p.BandHiHz > 0:
-		return fmt.Sprintf("band-pass %.0f to %.0f Hz", lo, p.BandHiHz)
+		return fmt.Sprintf("band-pass %g to %g Hz", lo, p.BandHiHz)
 	case lo > 0:
-		return fmt.Sprintf("high-pass %.0f Hz", lo)
+		return fmt.Sprintf("high-pass %g Hz", lo)
 	case p.BandHiHz > 0:
-		return fmt.Sprintf("low-pass %.0f Hz", p.BandHiHz)
+		return fmt.Sprintf("low-pass %g Hz", p.BandHiHz)
 	default:
 		return "none"
 	}
