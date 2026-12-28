@@ -57,10 +57,10 @@ func powerOfTwo(n, lo, hi int) bool { return n >= lo && n <= hi && n&(n-1) == 0 
 // Range is a frequency range in Hz.
 type Range struct{ Lo, Hi float64 }
 
-// Excludes parses tracker.exclude_hz: comma-separated "lo-hi" ranges.
-func (t Tracker) Excludes() ([]Range, error) {
+// ParseExcludeHz parses comma-separated "lo-hi" frequency ranges in Hz.
+func ParseExcludeHz(s string) ([]Range, error) {
 	var out []Range
-	for part := range strings.SplitSeq(t.ExcludeHz, ",") {
+	for part := range strings.SplitSeq(s, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -76,6 +76,31 @@ func (t Tracker) Excludes() ([]Range, error) {
 		out = append(out, Range{l, h})
 	}
 	return out, nil
+}
+
+// Excludes parses tracker.exclude_hz: comma-separated "lo-hi" ranges.
+func (t Tracker) Excludes() ([]Range, error) {
+	return ParseExcludeHz(t.ExcludeHz)
+}
+
+// Params returns the tone tracker settings for a file at sampleRate.
+func (t Tracker) Params(sampleRate int) (ambi.TrackParams, error) {
+	ex, err := t.Excludes()
+	if err != nil {
+		return ambi.TrackParams{}, err
+	}
+	p := ambi.DefaultTrackParams(sampleRate)
+	p.F0Lo = t.F0LoHz
+	p.F0Hi = t.F0HiHz
+	p.Threshold = t.Threshold
+	p.MinDirect = t.MinDirect
+	if len(ex) > 0 {
+		p.Exclude = make([]ambi.FreqRange, len(ex))
+		for i, r := range ex {
+			p.Exclude[i] = ambi.FreqRange{Lo: r.Lo, Hi: r.Hi}
+		}
+	}
+	return p, nil
 }
 
 // Params returns the analysis settings for a file at sampleRate. The FFT

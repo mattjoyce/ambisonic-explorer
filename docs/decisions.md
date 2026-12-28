@@ -544,3 +544,18 @@ stress matrix, cancellation/signal/truncation experiments). Zero must-fix; five 
   kill (A4), and file permissions in a shared cache folder (A5). Non-finite float sample diagnostics (A6) wait until
   real 32-bit float field recordings are seen.
 
+## R3.1 · Tone tracker exclude ranges also zero excluded whitened bins
+
+- **Decided (29 December 2026, R3.1):** in `ambi.Track`, `TrackParams.Exclude` skips candidate fundamentals inside an
+  excluded range **and** zeroes the whitened spectrum `Wn[k]` for bins inside those ranges before scoring
+  `Wn[k] + Wn[2k] + Wn[3k]`.
+- **Why:** measured on `261206_001.WAV` over 1439–1513 s (steady 1.88 kHz tone, excluding `1850–1910 Hz`). Skipping
+  only candidate `f0` dropped `[1850, 1910]` rows from 99 to 0, but subharmonic `[925, 955]` rows jumped from 4 to 10
+  because `2 * 940 Hz = 1880 Hz` still collected the excluded tone's peak. Zeroing `Wn[k]` in excluded bands drops
+  `[925, 955]` to 1 row while leaving runs without excludes identical to `examples/python/track_tone.py`.
+- **Measured on fixture (`circles_pack2_797s_25s.wav`):** all 496 frames match `examples/python/track_tone.py` to
+  the 6th decimal place (`max |dF0| = 0`, `max |dAz| = 5e-7°`, `max |dEl| = 5e-7°`, `max |dScore| = 5e-7`,
+  `max |dDirect| = 5e-7`; 227 filtered rows at threshold 3.4, directness 0.35; bit-identical across 1, 2, 4, 8 workers).
+- **Revisit if:** excluding a band ever needs to preserve a real source whose 2nd or 3rd harmonic crosses that band.
+
+
