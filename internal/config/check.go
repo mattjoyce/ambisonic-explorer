@@ -103,6 +103,15 @@ func (t Tracker) Params(sampleRate int) (ambi.TrackParams, error) {
 	return p, nil
 }
 
+// RenderParams returns the audio renderer defaults populated from config.
+func (au Audio) RenderParams() ambi.RenderParams {
+	p := ambi.DefaultRenderParams()
+	p.HighpassHz = au.HighpassHz
+	p.AutoGainPercentile = au.AutoGainPercentile
+	p.LimitDBFS = au.LimitDBFS
+	return p
+}
+
 // Params returns the analysis settings for a file at sampleRate. The FFT
 // length keeps the window's duration: fft_size_at_48k scaled to the rate and
 // rounded to a power of two.

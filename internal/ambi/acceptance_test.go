@@ -101,3 +101,55 @@ func TestAcceptance5SyntheticPlaneWaves(t *testing.T) {
 		}
 	}
 }
+
+// Acceptance test 7 (SPEC.md section 10, card R3.3): over 7.5 to 8.5 s, in
+// the 900 to 2200 Hz band, a cardioid beam (pattern 0.5) aimed at the source
+// (azimuth -60, elevation +3) is at least 8 dB louder than the same beam aimed
+// the opposite way (azimuth 120, elevation -3). Reference gives 13.1 dB; with
+// pattern 0.25 (hypercardioid, which has a rear lobe) reference gives 5.3 dB.
+func TestAcceptance7BeamFrontToBack(t *testing.T) {
+	t.Parallel()
+	r := mustOpen(t, fixtureWAV)
+	l, err := r.Info().Layout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rms := func(az, el, pattern float64) float64 {
+		p := DefaultRenderParams()
+		p.From = 7.5
+		p.Duration = 1.0
+		p.Mode = RenderBeam
+		p.Az = az
+		p.El = el
+		p.Pattern = pattern
+		p.BandLoHz = 900
+		p.BandHiHz = 2200
+		p.AutoGain = false
+		p.GainDB = 0
+		a, err := Render(t.Context(), r, l, p)
+		if err != nil {
+			t.Fatalf("render az=%v el=%v pat=%v: %v", az, el, pattern, err)
+		}
+		var sum float64
+		for _, s := range a.Samples {
+			v := float64(s) / 32768
+			sum += v * v
+		}
+		return math.Sqrt(sum / float64(len(a.Samples)))
+	}
+	cardFwd := rms(-60, 3, 0.5)
+	cardBack := rms(120, -3, 0.5)
+	cardDB := 20 * math.Log10(cardFwd/cardBack)
+	if cardDB < 8.0 {
+		t.Errorf("cardioid (0.5) front-to-back = %.2f dB, want >= 8.0 dB", cardDB)
+	}
+
+	hyperFwd := rms(-60, 3, 0.25)
+	hyperBack := rms(120, -3, 0.25)
+	hyperDB := 20 * math.Log10(hyperFwd/hyperBack)
+	if hyperDB < 3.0 || hyperDB > 8.0 {
+		t.Errorf("hypercardioid (0.25) front-to-back = %.2f dB, want near 5.3 dB (3 to 8 dB)", hyperDB)
+	}
+	t.Logf("7.5..8.5 s (900..2200 Hz): cardioid (0.5) = %.2f dB (ref 13.1 dB), hypercardioid (0.25) = %.2f dB (ref 5.3 dB)",
+		cardDB, hyperDB)
+}

@@ -558,4 +558,30 @@ stress matrix, cancellation/signal/truncation experiments). Zero must-fix; five 
   `max |dDirect| = 5e-7`; 227 filtered rows at threshold 3.4, directness 0.35; bit-identical across 1, 2, 4, 8 workers).
 - **Revisit if:** excluding a band ever needs to preserve a real source whose 2nd or 3rd harmonic crosses that band.
 
+## R3.3 · Audio renderer uses grid-aligned linear-phase FIR and stateless soft limiting for sample-exact joins
+
+- **Decided (29 December 2026, R3.3):**
+  - High-pass (default 150 Hz) and optional band-pass use a 2,049-tap (42.7 ms at 48 kHz) Blackman-windowed sinc FIR
+    implemented via overlap-save FFT (`N = 8192`, `step = 6144` samples) with blocks anchored to absolute file sample
+    multiples (`b * 6144`).
+  - The limiter is a stateless $C^1$-continuous soft-knee `tanh` saturator (linear 1:1 up to `0.75 * ceil`, smoothly
+    asymptoting strictly below `limit_dbfs`).
+  - `EstimateAutoGain` samples up to 24 evenly spaced 1 s windows across the file, filters omni `W/2` with at least a
+    150 Hz high-pass (keeping wind and handling noise out, `GOTCHAS.md` 22), and finds the `auto_gain_percentile`-th
+    amplitude percentile via a fixed 22 KB 0.05 dB histogram (clamped to `[-12, +36] dB`). Callers that stream chunks
+    (R6's `/api/audio`) compute this gain once per file and pass it explicitly (`AutoGain: false, GainDB: gain`).
+- **Why:** R3.3 requires adjacent renders (`0–2 s` + `2–4 s`) to join sample-exactly with `0–4 s`. A cold-started IIR
+  filter, per-chunk auto-gain, or stateful compressor would all break sample equality across chunk boundaries. Grid-
+  aligned overlap-save FIR + stateless soft limiter makes any split bit-for-bit identical.
+- **Measured on fixture (`circles_pack2_797s_25s.wav`):**
+  - Acceptance test 7 (`7.5–8.5 s`, `900–2200 Hz`, `(-60°, +3°)` vs `(120°, -3°)`): cardioid (`0.5`) = **12.49 dB**
+    (ref 13.1 dB; requirement ≥ 8 dB); hypercardioid (`0.25`) = **5.02 dB** (ref 5.3 dB).
+  - Adjacent renders join bit-for-bit identically across all 4 modes (`omni`, `stereo-wide`, `stereo-narrow`, `beam`),
+    band-pass, and non-block-aligned splits (`1.37 s`).
+  - `EstimateAutoGain` (99.9th sample percentile to `-1 dBFS`): **+24.27 dB** on the fixture (resolving `defaults.yaml`'s
+    "not measured" note; revisit if Matt prefers gentler gain on playback in R6).
+- **Revisit if:** listening tests in R6 find the 99.9th sample percentile too aggressive (e.g. too many peaks hitting
+  the soft knee) or want a faster transition below 150 Hz.
+
+
 
