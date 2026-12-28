@@ -234,4 +234,49 @@ and eight consider items (H3–H7, A4–A6). Every finding was fixed with regres
 
 **Not checked.** Audio auditioning (R4/R6), Windows runtime timing (R8.2), real RF64 file.
 
+## 29 December 2026: R4 closed (playback spike — the risk first)
+
+**Built.** Throwaway playback spike under `spike/playback/` (`373b584`): a loopback HTTP server serving `/api/info`
+and chunked `/api/audio` (via `ambi.Render` with once-per-file `EstimateAutoGain`) and an embedded HTML/Web Audio page
+scheduling 2 s chunks on `AudioBufferSourceNode`s by absolute `AudioContext` time with a 4 s lookahead queue, beam
+steering pad (150 ms cut-ahead, 0.5 s first steered chunk, 25 ms crossfade), and an inline `AudioWorklet` probe.
+
+**Measured.**
+- **R4.1 long-run playback (headless Chrome, full 1.28 GB SMB `261206_001.WAV`, `t = 600..1186.5 s`, 586.5 s / 296
+  consecutive 2 s omni chunks, auto-gain `+22.92 dB`):**
+  - `48000` Hz context: 0 underruns; `ctx.currentTime` vs `performance.now()` skewed **−177.97 ms** (~−300 ppm). File
+    position derives from `ctx.currentTime`, so sound and position stay locked; wall-clock/rAF timers would drift ~1.1 s
+    per hour.
+  - `device` default on this M1 Mac was also 48 kHz (−173.63 ms skew), so it repeated the 48000 condition rather than
+    testing a mismatched device rate.
+  - `44100` Hz forced resample: 0 underruns, −141.35 ms skew, decoded 88,199 samples instead of 88,200 (never
+    accumulated because scheduling used absolute file time). **Correction from Fable's R4.3 probe:** an independent
+    `OfflineAudioContext` chunked-vs-whole-range test revealed **0.0567 FS** edge ringing + 1-sample hole at every 2 s
+    boundary at 44.1 kHz and **0.0551 FS** edge ringing even at length-exact 96 kHz, versus **`0` (bit-exact)** at
+    48 kHz. Our `AudioWorklet` probe missed this because it checked `>= 64` zeros and global interior max delta.
+- **R4.2 beam steering (20 random opposite-bearing clicks, `pattern = 0.5`, 150 ms cut-ahead):**
+  - Fetch + render + decode ready time: local fixture median **8.0 ms** / worst **13.6 ms**; full SMB recording
+    (`800..822 s`, warm in OS page cache from the 4 s lookahead queue) median **7.9 ms** / worst **10.2 ms** — >135 ms
+    headroom against the 150 ms cut-ahead budget (20/20 on time).
+  - Independent SMB `pread` timings by Fable: cold 1 MB reads (~2 s audio) take **145–192 ms**, warm **0.2–0.4 ms** —
+    meaning sequential playback and steers are warm, while cold seeks need a buffering state rather than a 150 ms budget.
+
+**Review.** Hickey × Armstrong After pass on `r3..373b584`, by Claude Fable 5.2 (ran gate, `/tmp` server probes,
+headless Chrome `OfflineAudioContext` probe, and read-only SMB `pread` timing). Verdict: **KEEP browser playback**
+stands, conditioned on pinning `new AudioContext({ sampleRate: info.sample_rate })`. Three must-fix doc/card items
+(44.1/96 kHz per-chunk resampling correction, device-default non-independence, and recording the human-listening waiver)
+and ten concrete R6 production-player lessons (integer frame indices end to end, `ctx.currentTime` single clock, seek
+!= steer, crossfade tail preservation, `bufOffset` on all late chunks, explicit player state machine, `Host` allowlist +
+loopback enforcement, bounded concurrent renders, `OfflineAudioContext` + fault-injection tests, real headed/Windows/
+Bluetooth re-measurement) are recorded in `docs/decisions.md` (R4.3). Because `spike/playback/` is throwaway code,
+spike-only code bugs are documented as R6 requirements rather than patched in the spike.
+
+**Decided.** Keep browser Web Audio playback (`SPEC.md` §4), always pinned to the file's sample rate. Do not switch to
+`oto`. Carry the human listening check into R6 (Milestone M2); `go run ./spike/playback` remains available for Matt to
+audition at any time.
+
+**Not checked.** Human ear auditioning, mismatched default device sample rate (e.g. 44.1 kHz hardware), headed WebGL +
+audio load, cold seek playback through the spike, Windows/Firefox/Safari, Bluetooth output.
+
+
 

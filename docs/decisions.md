@@ -592,6 +592,8 @@ stress matrix, cancellation/signal/truncation experiments). Zero must-fix; five 
   constant memory (~3 MB) with 8-block reads while `Render` remains for in-memory chunks, FIR taps scale with sample
   rate with `< 20 Hz` cutoffs and `< 50 Hz` bands refused, steering vectors are precomputed once per render, and
   non-finite source samples are counted in `RenderStats.NonFinite`.
+- **Kept (29 December 2026, R4 close):** Fable's `OfflineAudioContext` probe confirmed bit-exact chunked vs whole-range
+  audio output (max error `0`) when the `AudioContext` runs at the file's 48 kHz sample rate.
 
 ## R3.5 · Overwrite policy is fail-closed with `--force`, and Fable's R3 review findings
 
@@ -631,6 +633,67 @@ should-fix (H1, H2/A3, A1, A2) and eight consider items (H3–H7, A4–A6). Ever
   `EstimateAutoGain` ignores extreme `> 10` float glitches before FIR.
 - **Deferred / not verified at R3 close:** listening quality audition (R4/R6), Windows/Linux runtime testing (compiled
   and vetted only; timed on Windows in R8.2), and hard-kill orphan `.tmp*` sweep (R5.1 cache folder).
+
+## R4.3 · Keep browser playback (`SPEC.md` §4), pinned to the file's sample rate
+
+- **Decided (29 December 2026, R4 close):** **KEEP browser Web Audio playback** (`AudioBufferSourceNode` scheduled by
+  absolute `AudioContext` time, serving chunked WAV from Go over loopback HTTP). Do NOT switch to native Go audio
+  (`oto`). One mandatory condition discovered by Fable's R4.3 review: **always construct `new AudioContext({ sampleRate:
+  info.sample_rate })`** and never rely on `decodeAudioData` to resample chunks across rates.
+- **Why (measured in R4.1, R4.2, and Fable's independent R4.3 `OfflineAudioContext` probe):**
+  - **Chunk boundary fidelity (Fable `OfflineAudioContext` chunked vs whole-range probe, 48 kHz fixture):**
+    - `AudioContext({ sampleRate: 48000 })`: decoded chunk = 96,000 samples, max boundary error = **`0`**, max interior
+      error = **`0`** (bit-exact join).
+    - `AudioContext({ sampleRate: 44100 })`: decoded chunk = 88,199 samples (1 sample short of 88,200), max boundary
+      error = **`0.0567 FS`** (resampler edge ringing + 1-sample hole every 2 s; signal RMS 0.172).
+    - `AudioContext({ sampleRate: 96000 })`: decoded chunk = 192,000 samples (exact length), max boundary error =
+      **`0.0551 FS`** (per-chunk resampler edge ringing even without a short buffer).
+    - Correction to R4.1: our `AudioWorklet` probe required `>= 64` consecutive zeros and compared boundary deltas
+      against the global interior max, so it could not see the 1-sample hole or 0.055–0.057 FS resampler edge ringing.
+      Also, the "device default" run on this M1 Mac was 48 kHz and therefore repeated the 48000 run; a 44.1 kHz default
+      device was not tested independently, and R6 avoids per-chunk resampling by pinning the context rate.
+  - **Long-run clock stability (R4.1, 586.5 s = 296 consecutive 2 s omni chunks on full 1.28 GB SMB `261206_001.WAV`,
+    `t = 600..1186.5 s`, auto-gain `+22.92 dB`, headless Chrome):**
+    - `48000` Hz: 0 underruns; `ctx.currentTime` vs `performance.now()` skewed **`-177.97 ms`** (~`-300 ppm`, ~1.1 s/h).
+      That skew is clock-rate difference, not an audio/position sync error because file position derives directly from
+      `ctx.currentTime` — proving why R6 must never animate the playhead from wall or `rAF` time (`GOTCHAS.md` 27).
+    - Note: the three parallel browser runs read the same region, so two rode the OS SMB page cache. Independent SMB
+      `pread` timings by Fable showed cold 1 MB reads (~2 s audio) take **145–192 ms** vs **0.2–0.4 ms** warm — safe
+      for sequential playback behind a 4 s lookahead queue, and warm by construction for steers, but cold seeks need a
+      buffering state rather than a 150 ms deadline.
+  - **Steering headroom (R4.2, 20 random opposite-bearing beam clicks, `pattern=0.5`, 150 ms cut-ahead, 0.5 s first
+    steered chunk):**
+    - Fetch + render + decode ready time: local SSD median **8.0 ms** / worst **13.6 ms**; full SMB recording (`800..822
+      s`, warm in lookahead page cache) median **7.9 ms** / worst **10.2 ms** — over **135 ms headroom** against the
+      150 ms budget (20/20 on time). Note: the reported `150.0 ms` click-to-sound figure was the scheduled `CUT_AHEAD_S`
+      constant and excluded hardware output latency and the 25 ms fade; the meaningful measurement is the 13.6 ms ready
+      ceiling.
+- **Listening waiver (recorded per R4.3):** R4.2's "listened, and said so" and R4.1's "audible gaps" criteria cannot be
+  satisfied by an AI agent without ears. Bit-exact sample continuity at 48 kHz is verified mathematically via Fable's
+  `OfflineAudioContext` test (max error `0`), and `go run ./spike/playback` stays in the repo for Matt to audition;
+  human listening in a headed browser with real audio output is carried into R6 (Milestone M2).
+- **Mandatory R6 production-player requirements (from Fable's R4.3 Hickey × Armstrong review):**
+  1. Pin `new AudioContext({ sampleRate: info.sample_rate })`, assert `buffer.length === expectedFrames` per chunk, and
+     warn/refuse if the browser refuses the requested rate.
+  2. Use **integer frame indices** (`start_frame`, `frames`) end to end across the HTTP API and scheduler, snapping the
+     anchor to the sample grid (`frame / sr`) so Chrome never interpolates off-grid starts.
+  3. Drive the slider and 3D cursor strictly from `ctx.currentTime` (or `getOutputTimestamp()` minus `outputLatency`).
+  4. Separate **steer** (warm cut-ahead + crossfade; 50–80 ms worth trying given 13.6 ms ceiling) from **seek** (may hit
+     cold SMB reads of 150–190 ms; explicit `buffering` state).
+  5. Keep old sources playing through `fadeEnd` (do not truncate mid-fade) and clear `pendingSteer` only once a steered
+     chunk actually starts.
+  6. Start any late chunk at `now` with `bufOffset`, never shifted forward to overlap the next chunk.
+  7. Explicit client state machine (`idle`, `buffering`, `playing`, `stalled`, `ended`, `failed`), single-start guard,
+     and error backoff; return HTTP `5xx` for server/I/O errors (not `400`).
+  8. Server hardening (applies from R5.2 onward): `Host` header allowlist against DNS rebinding, enforced loopback bind,
+     bounded concurrent renders with latest-wins, per-request deadline, bounds validation rejecting extreme `gain`/`az`,
+     and file identity + explicit `gain` in chunk URLs.
+  9. Automated `OfflineAudioContext` chunked-vs-whole-range test + fault-injection `delay` test in R6.
+  10. Re-measure in R6 under real conditions: headed browser with three.js active, backgrounded tab, Matt's Windows PC,
+      and Bluetooth output.
+- **Revisit if:** a target browser (Chrome/Edge on Windows or Safari/Firefox on macOS) refuses `AudioContext({
+  sampleRate: 48000 })` or exhibits hardware-callback underruns under WebGL load in R6.
+
 
 
 
