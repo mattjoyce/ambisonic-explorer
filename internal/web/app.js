@@ -1,0 +1,764 @@
+(function () {
+  "use strict";
+
+  var $ = function (id) { return document.getElementById(id); };
+  if (!window.THREE) {
+    $("fail").style.display = "flex";
+    return;
+  }
+
+  /* ---- WebGL scene, Z up: X = mic front, Y = mic left (GOTCHAS.md 12) ---- */
+  var host = $("view");
+  var renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+  } catch (e) {
+    $("fail").style.display = "flex";
+    return;
+  }
+  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+  renderer.setClearColor(0x0b1016, 1);
+  host.appendChild(renderer.domElement);
+
+  var scene = new THREE.Scene();
+  var cam = new THREE.PerspectiveCamera(50, 1, 0.05, 200);
+  cam.up.set(0, 0, 1);
+  cam.position.set(-2.6, -1.9, 1.5);
+  var ctl = new THREE.OrbitControls(cam, renderer.domElement);
+  ctl.enableDamping = true;
+  ctl.dampingFactor = 0.08;
+  ctl.target.set(0, 0, 0);
+  ctl.autoRotateSpeed = 0.6;
+
+  function ring(pts, color, op) {
+    var g = new THREE.BufferGeometry().setFromPoints(pts);
+    return new THREE.Line(g, new THREE.LineBasicMaterial({ color: color, transparent: true, opacity: op }));
+  }
+
+  var guide = new THREE.Group();
+  scene.add(guide);
+  [-60, -30, 0, 30, 60].forEach(function (el) {
+    var r = Math.cos(el * Math.PI / 180), z = Math.sin(el * Math.PI / 180), a = [];
+    for (var k = 0; k <= 96; k++) {
+      var th = k / 96 * 2 * Math.PI;
+      a.push(new THREE.Vector3(r * Math.cos(th), r * Math.sin(th), z));
+    }
+    guide.add(ring(a, el === 0 ? 0x6f8799 : 0x2a3a48, el === 0 ? 0.9 : 0.6));
+  });
+  for (var az = 0; az < 180; az += 30) {
+    var m = [];
+    for (var k = 0; k <= 96; k++) {
+      var ph = k / 96 * 2 * Math.PI;
+      m.push(new THREE.Vector3(
+        Math.cos(ph) * Math.cos(az * Math.PI / 180),
+        Math.cos(ph) * Math.sin(az * Math.PI / 180),
+        Math.sin(ph)
+      ));
+    }
+    guide.add(ring(m, 0x2a3a48, 0.45));
+  }
+  function axis(v, color) { guide.add(ring([new THREE.Vector3(0, 0, 0), v], color, 0.9)); }
+  axis(new THREE.Vector3(1.25, 0, 0), 0xdfe8ee);
+  axis(new THREE.Vector3(0, 1.15, 0), 0x5d7385);
+  axis(new THREE.Vector3(0, 0, 1.15), 0x5d7385);
+
+  function label(text, pos, color) {
+    var c = document.createElement("canvas"), x = c.getContext("2d");
+    c.width = 512; c.height = 64;
+    x.font = "500 30px ui-monospace, Menlo, Consolas, monospace";
+    x.fillStyle = color || "#dfe8ee";
+    x.textAlign = "center";
+    x.textBaseline = "middle";
+    x.fillText(text, 256, 32);
+    var s = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: new THREE.CanvasTexture(c), transparent: true, depthTest: false
+    }));
+    s.scale.set(1.28, 0.16, 1);
+    s.position.copy(pos);
+    guide.add(s);
+  }
+  label("MIC FRONT", new THREE.Vector3(1.42, 0, 0));
+  label("LEFT", new THREE.Vector3(0, 1.3, 0), "#8497a6");
+  label("UP", new THREE.Vector3(0, 0, 1.26), "#8497a6");
+  label("BACK", new THREE.Vector3(-1.3, 0, 0), "#8497a6");
+
+  var mic = new THREE.Mesh(
+    new THREE.SphereGeometry(0.03, 16, 12),
+    new THREE.MeshBasicMaterial({ color: 0xdfe8ee })
+  );
+  scene.add(mic);
+
+  /* ---- point cloud geometry & shader ---- */
+  var N = 0;
+  var P = new Float32Array(0);
+  var T = new Float32Array(0);
+  var F = new Float32Array(0);
+  var L = new Float32Array(0);
+  var S = new Float32Array(0);
+  var D = new Float32Array(0);
+
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(P, 3));
+  geo.setAttribute("aT", new THREE.BufferAttribute(T, 1));
+  geo.setAttribute("aF", new THREE.BufferAttribute(F, 1));
+  geo.setAttribute("aL", new THREE.BufferAttribute(L, 1));
+  geo.setAttribute("aSnr", new THREE.BufferAttribute(S, 1));
+  geo.setAttribute("aDir", new THREE.BufferAttribute(D, 1));
+  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 20);
+
+  function setPointBuffers(count, pos, tArr, fArr, lArr, sArr, dArr) {
+    N = count; P = pos; T = tArr; F = fArr; L = lArr; S = sArr; D = dArr;
+    geo.setAttribute("position", new THREE.BufferAttribute(P, 3));
+    geo.setAttribute("aT", new THREE.BufferAttribute(T, 1));
+    geo.setAttribute("aF", new THREE.BufferAttribute(F, 1));
+    geo.setAttribute("aL", new THREE.BufferAttribute(L, 1));
+    geo.setAttribute("aSnr", new THREE.BufferAttribute(S, 1));
+    geo.setAttribute("aDir", new THREE.BufferAttribute(D, 1));
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 20);
+    U.uLref.value = estimateL99(L);
+    rebuildActivityBins();
+    sync();
+  }
+
+  var U = {
+    uNow: { value: 0 },
+    uWin: { value: 10 },
+    uFlo: { value: 600 },
+    uFhi: { value: 6000 },
+    uMinL: { value: -40 },
+    uMinSnr: { value: 0 },
+    uMinDir: { value: 0 },
+    uAliasHz: { value: 6000 },
+    uRange: { value: 0 },
+    uLref: { value: 30 },
+    uFlip: { value: 1 },
+    uPix: { value: 1 }
+  };
+
+  var mat = new THREE.ShaderMaterial({
+    uniforms: U,
+    transparent: true,
+    depthWrite: false,
+    depthTest: false,
+    blending: THREE.AdditiveBlending,
+    vertexShader: [
+      "attribute float aT; attribute float aF; attribute float aL; attribute float aSnr; attribute float aDir;",
+      "uniform float uNow, uWin, uFlo, uFhi, uMinL, uMinSnr, uMinDir, uAliasHz, uRange, uLref, uFlip, uPix;",
+      "varying vec4 vC;",
+      "void main() {",
+      "  float age = uNow - aT;",
+      "  float on = step(0.0, age) * step(age, uWin)",
+      "           * step(uFlo, aF) * step(aF, uFhi)",
+      "           * step(uMinL, aL) * step(uMinSnr, aSnr) * step(uMinDir, aDir);",
+      "  float fresh = 1.0 - clamp(age / max(0.001, uWin), 0.0, 1.0);",
+      "  float r = mix(1.0, clamp(pow(10.0, (uLref - aL) / 40.0), 0.3, 4.0), uRange);",
+      "  vec3 p = position * r;",
+      "  p.xy *= uFlip;",
+      "  vec4 mv = modelViewMatrix * vec4(p, 1.0);",
+      "  gl_Position = projectionMatrix * mv;",
+      "  float k = clamp(log(max(aF, 100.0) / 600.0) / log(5600.0 / 600.0), 0.0, 1.0);",
+      "  vec3 lo = vec3(1.0, 0.69, 0.0), mi = vec3(1.0, 0.31, 0.545), hi = vec3(0.208, 0.816, 1.0);",
+      "  vec3 c = k < 0.45 ? mix(lo, mi, k / 0.45) : mix(mi, hi, (k - 0.45) / 0.55);",
+      "  float conf = aF > uAliasHz ? 0.45 : 1.0;",
+      "  vC = vec4(c, on * conf * (0.12 + 0.88 * pow(fresh, 1.6)));",
+      "  gl_PointSize = on * uPix * (3.0 + 6.0 * fresh) * (2.6 / max(0.4, -mv.z));",
+      "}"
+    ].join("\n"),
+    fragmentShader: [
+      "varying vec4 vC;",
+      "void main() {",
+      "  float d = length(gl_PointCoord - 0.5);",
+      "  if (d > 0.5) discard;",
+      "  gl_FragColor = vec4(vC.rgb, vC.a * smoothstep(0.5, 0.15, d));",
+      "}"
+    ].join("\n")
+  });
+
+  var cloud = new THREE.Points(geo, mat);
+  cloud.frustumCulled = false;
+  scene.add(cloud);
+
+  var bearing = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]),
+    new THREE.LineBasicMaterial({ color: 0xffffff })
+  );
+  bearing.visible = false;
+  scene.add(bearing);
+
+  /* ---- state ---- */
+  var DUR = 1;
+  var now = 0;
+  var playing = false;
+  var flip = 1;
+  var levelMinDB = -40.0;
+  var sessionID = "";
+  var clockStartS = null;
+  var clockIsRecorder = false;
+  var markersList = [];
+  var analysisState = "idle";
+  var chunksSeen = 0;
+  var sse = null;
+  var fetchInFlight = false;
+  var fetchQueued = false;
+
+  /* ---- binary AMBP v1 decoder (16-byte header + 12-byte records) ---- */
+  function decodeAMBP(arrayBuf, lMin) {
+    if (arrayBuf.byteLength < 16) {
+      return { n: 0, P: new Float32Array(0), T: new Float32Array(0), F: new Float32Array(0), L: new Float32Array(0), S: new Float32Array(0), D: new Float32Array(0) };
+    }
+    var dv = new DataView(arrayBuf);
+    if (dv.getUint8(0) !== 65 || dv.getUint8(1) !== 77 || dv.getUint8(2) !== 66 || dv.getUint8(3) !== 80) {
+      throw new Error("Response is not a valid AMBP points.bin");
+    }
+    var recSize = dv.getUint16(6, true);
+    if (recSize !== 12) {
+      throw new Error("Unsupported points.bin record size: " + recSize);
+    }
+    var n = Number(dv.getBigUint64(8, true));
+    var maxN = Math.floor((arrayBuf.byteLength - 16) / 12);
+    if (n > maxN) n = maxN;
+
+    var pos = new Float32Array(n * 3);
+    var tArr = new Float32Array(n);
+    var fArr = new Float32Array(n);
+    var lArr = new Float32Array(n);
+    var sArr = new Float32Array(n);
+    var dArr = new Float32Array(n);
+    for (var i = 0; i < n; i++) {
+      var o = 16 + i * 12;
+      tArr[i] = dv.getUint32(o, true) / 1000.0;
+      fArr[i] = dv.getUint16(o + 4, true);
+      var x = dv.getInt8(o + 6) / 127.0;
+      var y = dv.getInt8(o + 7) / 127.0;
+      var z = dv.getInt8(o + 8) / 127.0;
+      var len = Math.hypot(x, y, z) || 1.0;
+      pos[i * 3] = x / len;
+      pos[i * 3 + 1] = y / len;
+      pos[i * 3 + 2] = z / len;
+      lArr[i] = lMin + dv.getUint8(o + 9) * 0.5;
+      sArr[i] = dv.getUint8(o + 10) * 0.25;
+      dArr[i] = dv.getUint8(o + 11) / 255.0;
+    }
+    return { n: n, P: pos, T: tArr, F: fArr, L: lArr, S: sArr, D: dArr };
+  }
+
+  function estimateL99(lArr) {
+    if (!lArr || lArr.length === 0) return 30;
+    // Histogram in 0.5 dB bins over -40..87.5 dB (256 buckets, O(N), zero sort).
+    var hist = new Uint32Array(256);
+    for (var i = 0; i < lArr.length; i++) {
+      var idx = Math.max(0, Math.min(255, Math.round((lArr[i] - levelMinDB) * 2)));
+      hist[idx]++;
+    }
+    var target = Math.floor(lArr.length * 0.99);
+    var acc = 0;
+    for (var b = 0; b < 256; b++) {
+      acc += hist[b];
+      if (acc >= target) return levelMinDB + b * 0.5;
+    }
+    return 30;
+  }
+
+  function lower(t) {
+    var a = 0, b = N;
+    while (a < b) {
+      var m = (a + b) >> 1;
+      if (T[m] < t) a = m + 1; else b = m;
+    }
+    return a;
+  }
+
+  /* ---- formatting helpers ---- */
+  function parseHMS(s) {
+    if (!s) return null;
+    var parts = s.split(":");
+    if (parts.length !== 3) return null;
+    var h = parseInt(parts[0], 10), m = parseInt(parts[1], 10), sec = parseFloat(parts[2]);
+    if (isNaN(h) || isNaN(m) || isNaN(sec)) return null;
+    return h * 3600 + m * 60 + sec;
+  }
+  function fmtClock(secFromStart) {
+    if (clockStartS === null) return "";
+    var c = Math.floor((clockStartS + secFromStart) % 86400);
+    if (c < 0) c += 86400;
+    var h = Math.floor(c / 3600), m = Math.floor((c % 3600) / 60), x = c % 60;
+    return (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m + ":" + (x < 10 ? "0" : "") + x;
+  }
+  function mmss(s) {
+    var m = Math.floor(s / 60), r = s - m * 60;
+    return (m < 10 ? "0" : "") + m + ":" + (r < 10 ? "0" : "") + r.toFixed(1);
+  }
+  function fmtHz(f) { return f >= 1000 ? (f / 1000).toFixed(2) + " kHz" : f + " Hz"; }
+  function winSeconds(v) {
+    if (v >= 100) return DUR;
+    var maxW = Math.min(600, Math.max(10, DUR));
+    return Math.round(Math.pow(10, (v / 100) * Math.log10(maxW)) * 10) / 10;
+  }
+
+  /* ---- activity strip ---- */
+  var strip = $("strip");
+  var BK = 2, NB = 1, cLow = new Float32Array(1), cHigh = new Float32Array(1), mxL = 1, mxH = 1;
+
+  function rebuildActivityBins() {
+    BK = DUR > 600 ? 2 : (DUR > 120 ? 1 : 0.25);
+    NB = Math.max(1, Math.ceil(DUR / BK));
+    cLow = new Float32Array(NB);
+    cHigh = new Float32Array(NB);
+    var lo = +$("flo").value, hi = +$("fhi").value;
+    if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
+    var minL = +$("minLvl").value, minS = +$("minSnr").value, minD = +$("minDir").value;
+    for (var i = 0; i < N; i++) {
+      if (L[i] < minL || S[i] < minS || D[i] < minD) continue;
+      var b = Math.min(NB - 1, Math.max(0, Math.floor(T[i] / BK)));
+      if (F[i] >= lo && F[i] <= hi) cLow[b]++;
+      else if (F[i] > hi) cHigh[b]++;
+    }
+    mxL = 1; mxH = 1;
+    for (var j = 0; j < NB; j++) {
+      if (cLow[j] > mxL) mxL = cLow[j];
+      if (cHigh[j] > mxH) mxH = cHigh[j];
+    }
+  }
+
+  function drawStrip() {
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    var w = strip.clientWidth, h = strip.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    if (strip.width !== Math.round(w * dpr) || strip.height !== Math.round(h * dpr)) {
+      strip.width = Math.round(w * dpr);
+      strip.height = Math.round(h * dpr);
+    }
+    var x = strip.getContext("2d");
+    x.setTransform(dpr, 0, 0, dpr, 0, 0);
+    x.clearRect(0, 0, w, h);
+    var mid = h * 0.55;
+    for (var i = 0; i < NB; i++) {
+      var px = (i / NB) * w, bw = Math.max(1, w / NB);
+      x.fillStyle = "#ffb000";
+      var a = (cLow[i] / mxL) * (mid - 2);
+      x.fillRect(px, mid - a, bw, a);
+      x.fillStyle = "#1f7fa0";
+      var c = (cHigh[i] / mxH) * (h - mid - 2);
+      x.fillRect(px, mid, bw, c);
+    }
+    x.fillStyle = "#8497a6";
+    x.font = "10px ui-monospace, Menlo, Consolas, monospace";
+    var stepS = DUR > 600 ? 300 : (DUR > 120 ? 60 : 5);
+    for (var t = 0; t <= DUR; t += stepS) {
+      var tx = (t / DUR) * w;
+      x.fillRect(tx, 0, 1, 5);
+      var lbl = stepS >= 60 ? Math.round(t / 60) + " min" : t + " s";
+      x.fillText(lbl, tx + 3, 10);
+    }
+    x.fillStyle = "#ff4f8b";
+    markersList.forEach(function (mk) {
+      x.fillRect((mk.time_s / DUR) * w - 1, h - 9, 2, 9);
+    });
+    var wsec = U.uWin.value;
+    var x0 = Math.max(0, ((now - wsec) / DUR) * w);
+    var x1 = (now / DUR) * w;
+    x.fillStyle = "rgba(223,232,238,.16)";
+    x.fillRect(x0, 0, Math.max(1, x1 - x0), h);
+    x.fillStyle = "#fff";
+    x.fillRect(x1 - 1, 0, 2, h);
+  }
+
+  /* ---- UI sync ---- */
+  function sync() {
+    var w = winSeconds(+$("win").value);
+    U.uWin.value = w;
+    $("winv").textContent = w >= DUR ? "whole recording" : (w < 60 ? w + " s" : (w / 60).toFixed(1) + " min");
+
+    var lo = +$("flo").value, hi = +$("fhi").value;
+    if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
+    U.uFlo.value = lo; U.uFhi.value = hi;
+    $("flov").textContent = fmtHz(lo);
+    $("fhiv").textContent = fmtHz(hi);
+    $("aliasNote").style.display = hi > 6000 ? "block" : "none";
+
+    var minL = +$("minLvl").value;
+    var minS = +$("minSnr").value;
+    var minD = +$("minDir").value;
+    U.uMinL.value = minL; U.uMinSnr.value = minS; U.uMinDir.value = minD;
+    $("minLvlv").textContent = minL <= -40 ? "all" : (minL >= 0 ? "+" : "") + minL.toFixed(1) + " dB";
+    $("minSnrv").textContent = minS <= 0 ? "all" : "≥ " + minS.toFixed(1) + " dB";
+    $("minDirv").textContent = minD <= 0 ? "all" : "≥ " + minD.toFixed(2);
+
+    U.uNow.value = now;
+    var clkTxt = fmtClock(now);
+    $("clock").textContent = clkTxt ? mmss(now) + " · " + clkTxt : mmss(now);
+    if (document.activeElement !== $("t")) $("t").value = now;
+
+    var a = lower(now - w), b = lower(now + 0.05);
+    geo.setDrawRange(a, Math.max(0, b - a));
+
+    var a2 = lower(now - Math.min(3, w));
+    var sx = 0, sy = 0, sz = 0, n = 0, shown = 0, lowConfShown = 0;
+    for (var i = a; i < b; i++) {
+      if (F[i] >= lo && F[i] <= hi && L[i] >= minL && S[i] >= minS && D[i] >= minD) {
+        shown++;
+        if (F[i] > 6000) lowConfShown++;
+        if (i >= a2) {
+          var wgt = Math.pow(10, L[i] / 20);
+          sx += P[i * 3] * wgt; sy += P[i * 3 + 1] * wgt; sz += P[i * 3 + 2] * wgt;
+          n++;
+        }
+      }
+    }
+    var txt = "<span>dots shown</span> " + shown.toLocaleString() + " <span>of " + N.toLocaleString() + "</span>";
+    if (lowConfShown > 0) {
+      txt += " <span>(" + lowConfShown.toLocaleString() + " &gt;6 kHz)</span>";
+    }
+    if (n >= 8) {
+      var len = Math.hypot(sx, sy, sz) || 1;
+      sx = (sx / len) * flip; sy = (sy / len) * flip; sz /= len;
+      var pos = bearing.geometry.attributes.position;
+      pos.setXYZ(1, sx * 1.1, sy * 1.1, sz * 1.1);
+      pos.needsUpdate = true;
+      bearing.visible = true;
+      var azd = Math.atan2(sy, sx) * 180 / Math.PI;
+      var eld = Math.asin(Math.max(-1, Math.min(1, sz))) * 180 / Math.PI;
+      txt += "<br><span>last 3 s, mean bearing</span> " + (azd >= 0 ? "left " : "right ") + Math.abs(azd).toFixed(0) + "°"
+          + "<br><span>elevation</span> " + eld.toFixed(0) + "° <span>(" + n + " dots)</span>";
+    } else {
+      bearing.visible = false;
+      txt += "<br><span>last 3 s: too few dots for a bearing</span>";
+    }
+    $("read").innerHTML = txt;
+    drawStrip();
+  }
+
+  /* ---- control bindings ---- */
+  ["win"].forEach(function (id) { $(id).addEventListener("input", sync); });
+  ["flo", "fhi", "minLvl", "minSnr", "minDir"].forEach(function (id) {
+    $(id).addEventListener("input", function () { rebuildActivityBins(); sync(); });
+  });
+  $("t").addEventListener("input", function () { now = +this.value; sync(); });
+
+  function press(on, off) { on.setAttribute("aria-pressed", "true"); off.setAttribute("aria-pressed", "false"); }
+  $("mSphere").onclick = function () { U.uRange.value = 0; press(this, $("mRange")); };
+  $("mRange").onclick = function () { U.uRange.value = 1; press(this, $("mSphere")); };
+  $("flip").onclick = function () {
+    flip = -flip;
+    U.uFlip.value = flip;
+    this.setAttribute("aria-pressed", flip < 0 ? "true" : "false");
+    sync();
+  };
+  $("spin").onclick = function () {
+    ctl.autoRotate = !ctl.autoRotate;
+    this.setAttribute("aria-pressed", ctl.autoRotate ? "true" : "false");
+  };
+  $("pDefault").onclick = function () { $("flo").value = 600; $("fhi").value = 6000; rebuildActivityBins(); sync(); };
+  $("pBand").onclick = function () { $("flo").value = 900; $("fhi").value = 2200; rebuildActivityBins(); sync(); };
+  $("pAll").onclick = function () { $("flo").value = 600; $("fhi").value = 12000; rebuildActivityBins(); sync(); };
+
+  function setPlay(p) { playing = p; $("play").textContent = p ? "Pause" : "Play"; }
+  $("play").onclick = function () { if (now >= DUR - 0.2) now = 0; setPlay(!playing); };
+
+  window.addEventListener("keydown", function (e) {
+    var tag = (e.target.tagName || "").toLowerCase();
+    if (e.code === "Space" && tag !== "button" && tag !== "select" && tag !== "input") {
+      e.preventDefault();
+      $("play").click();
+    } else if (tag !== "input" && tag !== "select" && (e.code === "ArrowRight" || e.code === "ArrowLeft")) {
+      now = Math.max(0, Math.min(DUR, now + (e.code === "ArrowRight" ? 5 : -5)));
+      sync();
+    }
+  });
+
+  var drag = false;
+  function seek(e) {
+    var r = strip.getBoundingClientRect();
+    now = Math.max(0, Math.min(DUR, ((e.clientX - r.left) / r.width) * DUR));
+    sync();
+  }
+  strip.addEventListener("pointerdown", function (e) { drag = true; strip.setPointerCapture(e.pointerId); seek(e); });
+  strip.addEventListener("pointermove", function (e) { if (drag) seek(e); });
+  strip.addEventListener("pointerup", function () { drag = false; });
+
+  /* ---- API & SSE lifecycle ---- */
+  function showStatus(kind, text, prog) {
+    var b = $("statusBanner");
+    b.className = kind || "";
+    $("statusText").textContent = text || "";
+    if (typeof prog === "number") {
+      $("statusBar").style.width = Math.round(Math.max(0, Math.min(1, prog)) * 100) + "%";
+    }
+  }
+
+  function showActionMsg(msg) {
+    var el = $("actionMsg");
+    if (!msg) { el.style.display = "none"; el.textContent = ""; return; }
+    el.style.display = "block";
+    el.textContent = msg;
+  }
+
+  function renderMarkersButtons() {
+    var box = $("marks");
+    box.innerHTML = "";
+    markersList.forEach(function (mk) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.textContent = mk.label + " " + mmss(mk.time_s).slice(0, 5);
+      b.onclick = function () { now = Math.max(0, Math.min(DUR, mk.time_s)); sync(); };
+      box.appendChild(b);
+    });
+  }
+
+  function applyFileInfo(f) {
+    sessionID = f.session_id;
+    DUR = Math.max(0.1, f.format.duration_s || 1);
+    $("t").max = DUR.toFixed(1);
+    $("openPath").value = f.path || "";
+    document.title = f.name + " — ambix";
+    var cacheNote = f.cache.fallback ? "fallback cache" : ".ambix cache";
+    $("fileMeta").textContent = f.name + " · " + mmss(DUR) + " · " + f.format.sample_rate + " Hz " +
+      f.format.bits_per_sample + "-bit · " + f.layout.id + " (" + cacheNote + ")";
+
+    if (f.problems && f.problems.length > 0) {
+      $("problems").style.display = "block";
+      $("problems").textContent = "File warnings: " + f.problems.join("; ");
+    } else {
+      $("problems").style.display = "none";
+    }
+
+    var mSettings = (f.markers && f.markers.settings) || {};
+    markersList = (f.markers && f.markers.markers) || [];
+    if (mSettings.clock_start) {
+      clockStartS = parseHMS(mSettings.clock_start);
+      clockIsRecorder = false;
+    } else if (f.recorder_clock && f.recorder_clock.time) {
+      clockStartS = parseHMS(f.recorder_clock.time);
+      clockIsRecorder = true;
+    } else {
+      clockStartS = null;
+      clockIsRecorder = false;
+    }
+    if (clockStartS !== null) {
+      $("note").textContent = clockIsRecorder
+        ? "Left: recording time. Right: recorder's own clock (may be off; set real start in settings). Space plays, arrows step 5 s."
+        : "Left: recording time. Right: real clock from markers.json. Space plays, arrows step 5 s.";
+    } else {
+      $("note").textContent = "Recording time. Space plays, arrows step 5 s.";
+    }
+    flip = mSettings.swap_front_back ? -1 : 1;
+    U.uFlip.value = flip;
+    $("flip").setAttribute("aria-pressed", flip < 0 ? "true" : "false");
+    renderMarkersButtons();
+    if (now > DUR) now = 0;
+    sync();
+  }
+
+  var formSyncedSession = "";
+  function applyAnalysisForm(st, forceSync) {
+    if (!st || !st.params) return;
+    if (typeof st.level_min_db === "number") levelMinDB = st.level_min_db;
+    if (!forceSync && formSyncedSession === sessionID) return;
+    formSyncedSession = sessionID;
+    $("cfgFlo").value = st.params.FLo || 600;
+    $("cfgFhi").value = st.params.FHi || 12000;
+    $("cfgSnr").value = st.params.SNRdB || 10;
+    $("cfgDir").value = st.params.MinDirect || 0.7;
+    $("cfgMed").value = st.params.MedianWindowS > 0 ? "window" : "file";
+    $("cfgWinS").value = st.params.MedianWindowS > 0 ? st.params.MedianWindowS : 60;
+  }
+
+  function fetchPointsNow() {
+    if (fetchInFlight) { fetchQueued = true; return; }
+    var wantSession = sessionID;
+    fetchInFlight = true;
+    fetchQueued = false;
+    fetch("/api/points", { cache: "no-store" })
+      .then(function (resp) {
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        var respSess = resp.headers.get("X-Session-ID") || "";
+        var lminHdr = parseFloat(resp.headers.get("X-Level-Min-DB"));
+        return resp.arrayBuffer().then(function (buf) {
+          return { buf: buf, respSess: respSess, lminHdr: lminHdr };
+        });
+      })
+      .then(function (res) {
+        if (wantSession && sessionID !== wantSession) return;
+        if (res.respSess && sessionID && res.respSess !== sessionID) return;
+        if (!isNaN(res.lminHdr)) levelMinDB = res.lminHdr;
+        var dec = decodeAMBP(res.buf, levelMinDB);
+        setPointBuffers(dec.n, dec.P, dec.T, dec.F, dec.L, dec.S, dec.D);
+      })
+      .catch(function (err) {
+        if (wantSession && sessionID !== wantSession) return;
+        showStatus("error", "Could not load points: " + err.message);
+      })
+      .finally(function () {
+        fetchInFlight = false;
+        if (fetchQueued) fetchPointsNow();
+      });
+  }
+
+  function handleAnalysisUpdate(st, isChunk) {
+    if (!st) return;
+    if (st.session_id && sessionID && st.session_id !== sessionID) return;
+    analysisState = st.state;
+    applyAnalysisForm(st, false);
+    if (isChunk) chunksSeen++;
+    if (st.state === "running") {
+      var pct = Math.round((st.progress || 0) * 100);
+      var chDone = (st.chunks && st.chunks.length) || 0;
+      showStatus("running", "Analysing " + pct + "% · chunk " + chDone + "/" + (st.total_chunks || "?") +
+        " · " + (st.point_count || 0).toLocaleString() + " points", st.progress || 0);
+      if ((st.point_count || 0) > N) fetchPointsNow();
+    } else if (st.state === "ready") {
+      showStatus("", "", 1);
+      fetchPointsNow();
+    } else if (st.state === "failed") {
+      showStatus("error", "Analysis failed: " + (st.error || "unknown error"));
+    }
+  }
+
+  function connectEvents() {
+    if (sse) { sse.close(); sse = null; }
+    sse = new EventSource("/api/analysis/events");
+    sse.addEventListener("status", function (e) {
+      try {
+        var ev = JSON.parse(e.data);
+        handleAnalysisUpdate(ev.status, false);
+      } catch (_) {}
+    });
+    sse.addEventListener("chunk", function (e) {
+      try {
+        var ev = JSON.parse(e.data);
+        handleAnalysisUpdate(ev.status, true);
+      } catch (_) {}
+    });
+  }
+
+  function bootstrap() {
+    // Allow URL query parameters for reproducible positioning (e.g. ?t=801&win=10&flo=900&fhi=2200).
+    var qp = new URLSearchParams(window.location.search);
+    if (qp.has("flo")) $("flo").value = qp.get("flo");
+    if (qp.has("fhi")) $("fhi").value = qp.get("fhi");
+    if (qp.has("minLvl")) $("minLvl").value = qp.get("minLvl");
+    if (qp.has("minSnr")) $("minSnr").value = qp.get("minSnr");
+    if (qp.has("minDir")) $("minDir").value = qp.get("minDir");
+    if (qp.has("t")) now = parseFloat(qp.get("t")) || 0;
+
+    fetch("/api/file", { cache: "no-store" })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (!res.ok) {
+          showStatus("error", res.body.error || "No recording is open.");
+          return;
+        }
+        applyFileInfo(res.body);
+        if (qp.has("win")) {
+          var wantW = parseFloat(qp.get("win"));
+          var maxW = Math.min(600, Math.max(10, DUR));
+          if (!isNaN(wantW) && wantW > 0) {
+            $("win").value = Math.min(100, Math.max(0, Math.round(Math.log10(wantW) / Math.log10(maxW) * 100)));
+          }
+        } else {
+          var defMax = Math.min(600, Math.max(10, DUR));
+          $("win").value = Math.round(Math.log10(Math.min(10, defMax)) / Math.log10(defMax) * 100);
+        }
+        if (qp.has("t")) {
+          now = Math.max(0, Math.min(DUR, parseFloat(qp.get("t")) || 0));
+        } else {
+          now = Math.min(10, DUR * 0.5);
+        }
+        sync();
+        connectEvents();
+      })
+      .catch(function (err) {
+        showStatus("error", "Could not connect to ambix server: " + err.message);
+      });
+  }
+
+  $("openBtn").onclick = function () {
+    showActionMsg("");
+    var path = $("openPath").value.trim();
+    fetch("/api/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: path })
+    })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (!res.ok) { showActionMsg(res.body.error || "Could not open recording."); return; }
+        chunksSeen = 0;
+        setPointBuffers(0, new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0));
+        applyFileInfo(res.body);
+        now = Math.min(10, DUR * 0.5);
+        sync();
+        connectEvents();
+      })
+      .catch(function (err) { showActionMsg("Open failed: " + err.message); });
+  };
+
+  $("reanalyseBtn").onclick = function () {
+    showActionMsg("");
+    var payload = {
+      f_lo_hz: parseFloat($("cfgFlo").value),
+      f_hi_hz: parseFloat($("cfgFhi").value),
+      snr_db: parseFloat($("cfgSnr").value),
+      min_direct: parseFloat($("cfgDir").value),
+      median: $("cfgMed").value,
+      median_window_s: parseFloat($("cfgWinS").value),
+      force: false
+    };
+    fetch("/api/analysis", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (!res.ok) { showActionMsg(res.body.error || "Re-analysis rejected."); return; }
+        chunksSeen = 0;
+        setPointBuffers(0, new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0));
+        handleAnalysisUpdate(res.body, false);
+      })
+      .catch(function (err) { showActionMsg("Re-analysis failed: " + err.message); });
+  };
+
+  /* ---- render loop ---- */
+  function size() {
+    var w = host.clientWidth, h = host.clientHeight;
+    renderer.setSize(w, h, false);
+    renderer.domElement.style.width = w + "px";
+    renderer.domElement.style.height = h + "px";
+    cam.aspect = w / h;
+    cam.updateProjectionMatrix();
+    U.uPix.value = renderer.getPixelRatio() * Math.max(0.7, h / 800);
+    drawStrip();
+  }
+  window.addEventListener("resize", size);
+
+  var last = performance.now();
+  function frame(ts) {
+    var dt = Math.min(0.1, (ts - last) / 1000);
+    last = ts;
+    if (playing) {
+      now += dt * (+$("speed").value);
+      if (now >= DUR) { now = DUR; setPlay(false); }
+      sync();
+    }
+    ctl.update();
+    renderer.render(scene, cam);
+    requestAnimationFrame(frame);
+  }
+
+  window.__AMBIX_STATE = function () {
+    return {
+      sessionID: sessionID,
+      state: analysisState,
+      points: N,
+      chunksSeen: chunksSeen,
+      now: now,
+      dur: DUR,
+      webgl: !!renderer
+    };
+  };
+
+  size();
+  bootstrap();
+  requestAnimationFrame(frame);
+})();

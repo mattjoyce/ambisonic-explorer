@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ambix — Ambisonic Direction Explorer</title>
+<link rel="icon" href="data:,">
+<style>
+/* Layout: one screen. 3D view fills it; settings float top left; time controls dock at the bottom. Single dark theme by choice: additive points need a dark field. No external fonts or CDNs. */
+:root{
+  color-scheme:dark;
+  --field:#0b1016; --panel:rgba(16,24,33,.88); --line:#263442; --ink:#dfe8ee; --dim:#8497a6;
+  --low:#ffb000; --high:#35d0ff; --mid:#ff4f8b; --warn:#ffcf5c; --err:#ff6b7a;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--field);color:var(--ink);font:13.5px/1.35 var(--sans);overflow:hidden}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--high);outline-offset:2px}
+#view{position:absolute;inset:0}
+#view canvas{display:block}
+.panel{position:absolute;background:var(--panel);border:1px solid var(--line);border-radius:6px;backdrop-filter:blur(6px)}
+#side{top:12px;left:12px;width:min(316px,calc(100% - 24px));padding:12px 14px;display:flex;flex-direction:column;gap:9px;max-height:calc(100% - 196px);overflow:auto}
+#side h1{font:600 16px/1.2 var(--sans);margin:0;letter-spacing:.01em}
+#side p{margin:0;color:var(--dim);font-size:12px}
+#fileMeta{font:11.5px/1.4 var(--mono);color:var(--dim);word-break:break-word}
+#statusBanner{display:none;padding:7px 9px;border-radius:4px;border:1px solid var(--line);background:#12202d;font:12px/1.35 var(--mono)}
+#statusBanner.running{display:block;border-color:#2d5672}
+#statusBanner.error{display:block;border-color:var(--err);color:var(--err);background:rgba(60,16,22,.85)}
+#statusProg{height:4px;margin-top:6px;background:#1a2936;border-radius:2px;overflow:hidden}
+#statusProg i{display:block;height:100%;width:0%;background:var(--high);transition:width .12s linear}
+#problems{display:none;padding:6px 8px;border-radius:4px;border:1px solid #6b5320;background:rgba(52,38,10,.7);color:var(--warn);font-size:11.5px}
+.row{display:flex;flex-direction:column;gap:2px}
+.row label{display:flex;justify-content:space-between;font-size:12px;color:var(--dim)}
+.row label b{font:500 12px var(--mono);color:var(--ink)}
+input[type=range]{width:100%;accent-color:var(--high);margin:0}
+input[type=text],input[type=number],select{background:#111b24;border:1px solid var(--line);border-radius:4px;padding:3px 7px;color:var(--ink)}
+.seg{display:flex;gap:5px;flex-wrap:wrap}
+.seg button,#dock button,.btn{background:#15202b;border:1px solid var(--line);border-radius:4px;padding:4px 8px;cursor:pointer;font-size:12px}
+.seg button[aria-pressed=true]{background:#20384a;border-color:var(--high)}
+.seg button:hover,#dock button:hover,.btn:hover{border-color:#446078}
+.key{display:flex;align-items:center;gap:7px;font:11.5px var(--mono);color:var(--dim)}
+.key i{flex:1;height:8px;border-radius:4px;background:linear-gradient(90deg,var(--low),var(--mid) 45%,var(--high))}
+.aliasNote{font-size:11.5px;color:var(--warn);display:none}
+#read{font:12px/1.5 var(--mono);border-top:1px solid var(--line);padding-top:8px}
+#read span{color:var(--dim)}
+.honest{border-top:1px solid var(--line);padding-top:7px;color:var(--ink)!important;font-size:12px!important}
+.honest small{display:block;color:var(--dim);margin-top:2px}
+details{border-top:1px solid var(--line);padding-top:7px}
+details summary{cursor:pointer;font-size:12px;color:var(--dim);user-select:none}
+.formGrid{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:7px;font-size:11.5px}
+.formGrid label{display:flex;flex-direction:column;gap:2px;color:var(--dim)}
+.openRow{display:flex;gap:5px;margin-top:7px}
+.openRow input{flex:1;min-width:0;font-size:11.5px;font-family:var(--mono)}
+#actionMsg{font:11.5px/1.35 var(--mono);color:var(--err);margin-top:5px;display:none}
+#dock{left:12px;right:12px;bottom:12px;padding:10px 12px;display:flex;flex-direction:column;gap:7px}
+#strip{width:100%;height:56px;display:block;cursor:crosshair;border-radius:3px;background:#0a0f14}
+#bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#clock{font:500 18px var(--mono);font-variant-numeric:tabular-nums;min-width:19ch}
+#marks button{font-size:12px}
+#t{flex:1;min-width:160px}
+#note{color:var(--dim);font-size:11.5px}
+#fail{position:absolute;inset:0;display:none;align-items:center;justify-content:center;padding:24px;text-align:center}
+</style>
+</head>
+<body>
+<div id="view"></div>
+
+<section class="panel" id="side" aria-label="Settings">
+  <h1>Where the sound came from</h1>
+  <div id="fileMeta">Loading recording…</div>
+  <div id="statusBanner" aria-live="polite">
+    <div id="statusText">Analysing…</div>
+    <div id="statusProg"><i id="statusBar"></i></div>
+  </div>
+  <div id="problems" role="status"></div>
+
+  <div class="key"><span>600 Hz</span><i></i><span>6 kHz+</span></div>
+  <div class="row"><label for="win">Trail length <b id="winv"></b></label><input id="win" type="range" min="0" max="100" value="38"></div>
+  <div class="row"><label for="flo">Lowest pitch shown <b id="flov"></b></label><input id="flo" type="range" min="100" max="12000" step="50" value="600"></div>
+  <div class="row"><label for="fhi">Highest pitch shown <b id="fhiv"></b></label><input id="fhi" type="range" min="100" max="12000" step="50" value="6000"></div>
+  <div id="aliasNote" class="aliasNote">Points above 6 kHz are dimmed (lower confidence from spatial aliasing).</div>
+  <div class="seg" role="group" aria-label="Pitch presets">
+    <button id="pDefault" type="button">≤ 6 kHz</button>
+    <button id="pBand" type="button">0.9–2.2 kHz</button>
+    <button id="pAll" type="button">All ≤ 12 kHz</button>
+  </div>
+
+  <div class="row"><label for="minLvl">Min level <b id="minLvlv"></b></label><input id="minLvl" type="range" min="-40" max="50" step="0.5" value="-40"></div>
+  <div class="row"><label for="minSnr">Min SNR <b id="minSnrv"></b></label><input id="minSnr" type="range" min="0" max="50" step="0.5" value="0"></div>
+  <div class="row"><label for="minDir">Min directness <b id="minDirv"></b></label><input id="minDir" type="range" min="0" max="1" step="0.02" value="0"></div>
+
+  <div class="seg" role="group" aria-label="Distance">
+    <button id="mSphere" type="button" aria-pressed="true">On a sphere</button>
+    <button id="mRange" type="button" aria-pressed="false">Louder = closer</button>
+  </div>
+  <div class="seg" role="group" aria-label="Options">
+    <button id="flip" type="button" aria-pressed="false">Swap front and back</button>
+    <button id="spin" type="button" aria-pressed="false">Slow spin</button>
+  </div>
+
+  <div id="read" aria-live="off"></div>
+
+  <p class="honest"><strong>Direction is measured. Distance is not.</strong>
+    <small>"Louder = closer" is a guess assuming constant loudness. Bearings are relative to the mic's front.</small>
+  </p>
+
+  <details>
+    <summary>Open file / Re-analyse</summary>
+    <div class="openRow">
+      <input id="openPath" type="text" placeholder="/path/to/recording.wav" aria-label="Recording path">
+      <button id="openBtn" class="btn" type="button">Open</button>
+    </div>
+    <div class="formGrid">
+      <label>Low Hz<input id="cfgFlo" type="number" step="50" min="20" max="20000"></label>
+      <label>High Hz<input id="cfgFhi" type="number" step="50" min="50" max="24000"></label>
+      <label>SNR dB<input id="cfgSnr" type="number" step="0.5" min="0" max="60"></label>
+      <label>Min direct<input id="cfgDir" type="number" step="0.05" min="0.05" max="1"></label>
+      <label>Background
+        <select id="cfgMed">
+          <option value="file">Whole file</option>
+          <option value="window">Sliding window</option>
+        </select>
+      </label>
+      <label>Window s<input id="cfgWinS" type="number" step="5" min="5" max="300"></label>
+    </div>
+    <div class="seg" style="margin-top:7px">
+      <button id="reanalyseBtn" class="btn" type="button">Re-analyse</button>
+    </div>
+    <div id="actionMsg" role="alert"></div>
+  </details>
+</section>
+
+<section class="panel" id="dock" aria-label="Time">
+  <canvas id="strip" aria-label="Activity over the whole recording. Amber up: selected pitch band. Blue down: higher pitches. Click to jump."></canvas>
+  <div class="seg" id="marks" role="group" aria-label="Jump to a moment"></div>
+  <div id="bar">
+    <button id="play" type="button">Play</button>
+    <span id="clock">00:00.0</span>
+    <input id="t" type="range" min="0" max="1" step="0.1" value="0" aria-label="Time in the recording">
+    <label for="speed" class="key">Speed
+      <select id="speed"><option value="1">1×</option><option value="4" selected>4×</option><option value="16">16×</option><option value="60">60×</option></select>
+    </label>
+    <span id="note">Space plays (visual scrub; audio arrives in R6), arrow keys step 5 s.</span>
+  </div>
+</section>
+
+<div id="fail"><p>The 3D view could not start. This page needs WebGL.</p></div>
+
+<script src="/vendor/three.min.js"></script>
+<script src="/vendor/OrbitControls.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
