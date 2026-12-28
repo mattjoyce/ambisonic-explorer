@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -35,7 +34,7 @@ func (cf *configFlags) load(e env) (config.Loaded, error) {
 	if dir, err := e.cacheDir(); err == nil {
 		o.CacheDir = filepath.Join(dir, "ambix")
 	}
-	return config.Load(context.Background(), o)
+	return config.Load(e.context(), o)
 }
 
 // newFlags makes a command's flag set. Errors and -h go to stderr.

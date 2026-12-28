@@ -281,6 +281,15 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Decided (10 December 2026, no input needed):** R2.5 times the full recording cold as well as warm. At R1, a 20 s
   read off the external volume took 1.4 to 1.9 s cold and 11 ms warm. The 15 s budget is still checked on Matt's PC
   in R8.2.
+- **Measured (28 December 2026, R2.5, M1 8 GB, `ambix analyse`, 8 workers, default 600–12000 Hz, file median stride 5):**
+  - SMB share (`/Volumes/Projects/.../261206_001.WAV`, 1.28 GB): **232.0 s** cold, **233.8 s** warm (`user` 25.3–25.8 s;
+    macOS SMB did not keep the 1.28 GB file cached across opens; copying the file over the share took 182.9 s).
+  - Local SSD copy (written with `F_NOCACHE`; `mincore` confirmed 0/78,386 pages resident before cold, 47,178/78,386
+    = 60.2% before warm): **5.58 s** cold (`user` 26.5 s), **7.64 s** warm (`user` 26.9 s; CPU-bound under 8 GB M1
+    load/thermals, vs 2.2 s on a quiet machine in R2.4).
+  - Points: **176,791** at 12 kHz default (10,599 above 6 kHz, 2,121,508 bytes, byte-identical across all four runs);
+    **165,566** at 5.6 kHz (`--set analysis.f_hi_hz=5600`) against the reference's **165,615** (-49, -0.03%, from
+    R2.1's 0.05 dB histogram and stride-5 pass 1).
 
 ## R2.1 · Measured: the histogram costs 3 fixture points, and two passes double the reading over the share
 
@@ -457,4 +466,23 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   477 MB, failing `TestPeakMemoryDoesNotGrowWithTheFile` against the 1-chunk fixture (81 MB). The 3-frame ring drops
   8-worker file-mode peak heap to 105.5 MB (75.7 MB on the fixture; pass) with no change to any number or runtime.
 - **Revisit if:** window mode's ~370 MB heap across 8 workers matters on Matt's PC (R8.2).
+
+## R5.4 · General explorer controls: live intensity and directness sliders, and revisiting Bark Huts defaults
+
+- **Decided (Matt, 28 December 2026, before R2.5):** ambix is a general first-order ambisonic explorer, not a drone
+  app; Bark Huts is only the ground-truth test recording. The R5.4 viewer adds live sliders for intensity
+  (`level` / `snr`) and `direct` alongside pitch range, time and trail length — `points.bin` already carries all
+  three bytes per point, so no format change is needed.
+- **Revisit when a non-drone recording is tested (R5/R7/R8):** whether analysis defaults tuned on Bark Huts
+  (`f_lo_hz: 600`, `snr_db: 10`, `min_direct: 0.7`, `PointLevelMinDB: -40`, tracker `700–2600 Hz` / `3.4`) should
+  be looser out of the box so quieter or lower-pitched sources are not dropped before reaching `points.bin`.
+
+## R2.5 · `ambix analyse` requires `--out FILE` until R5.1's cache folder
+
+- **Decided (28 December 2026, R2.5):** before the cache folder exists, `ambix analyse` requires `--out FILE`,
+  refuses a path that points to the recording itself (including via symlink) or a directory, and writes through
+  `ambi.PointsWriter` so a failed or interrupted run leaves any earlier file untouched.
+- **Why:** SPEC.md section 4 forbids writing to the recording or guessing an output path outside the cache folder.
+- **Revisit at:** R5.1, when `--out` becomes optional and omitting it writes `<recording>.ambix/points.bin` (or the
+  fallback cache dir).
 

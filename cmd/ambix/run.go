@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"strings"
@@ -8,10 +9,18 @@ import (
 
 // env is everything run takes from the process, so tests can give their own.
 type env struct {
+	ctx            context.Context
 	stdout, stderr io.Writer
 	environ        []string               // os.Environ()
 	configDir      func() (string, error) // os.UserConfigDir
 	cacheDir       func() (string, error) // os.UserCacheDir
+}
+
+func (e env) context() context.Context {
+	if e.ctx != nil {
+		return e.ctx
+	}
+	return context.Background()
 }
 
 // command is one subcommand. Until a command is built, fn is nil and card
@@ -25,7 +34,7 @@ type command struct {
 
 var commands = []command{
 	{"info", "print what the file says about itself", "R1.3", infoCmd},
-	{"analyse", "find directions in the whole file and write the cache", "R2.5", nil},
+	{"analyse", "find directions in the whole file and write points.bin", "R2.5", analyseCmd},
 	{"track", "follow one harmonic source and print its bearing", "R3.2", nil},
 	{"beam", "render a virtual microphone to a WAV", "R3.4", nil},
 	{"config", "print the effective configuration and where each value came from", "R1.2", configCmd},

@@ -17,12 +17,17 @@
 package main
 
 import (
+	"context"
 	"os"
+	"os/signal"
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], env{
-		stdout: os.Stdout, stderr: os.Stderr, environ: os.Environ(),
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	code := run(os.Args[1:], env{
+		ctx: ctx, stdout: os.Stdout, stderr: os.Stderr, environ: os.Environ(),
 		configDir: os.UserConfigDir, cacheDir: os.UserCacheDir,
-	}))
+	})
+	stop()
+	os.Exit(code)
 }
