@@ -67,8 +67,8 @@ func TestStubsNameTheirCard(t *testing.T) {
 		}
 	}
 	code, _, errOut := runArgs("recording.wav", "--no-browser")
-	if code != exitFailed || !strings.Contains(errOut, "R5.2") {
-		t.Errorf("open: exit %d, stderr %q", code, errOut)
+	if code != exitFailed || !strings.Contains(errOut, "could not open recording") {
+		t.Errorf("open missing file: exit %d, stderr %q", code, errOut)
 	}
 }
 
