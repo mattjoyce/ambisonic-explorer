@@ -142,7 +142,10 @@ func Resolve(recordingPath string, opts Options) (Folder, error) {
 		besideErr = err
 	}
 	if strings.TrimSpace(opts.FallbackDir) == "" {
-		return Folder{}, fmt.Errorf("cache folder beside %s is not writable (%w) and no fallback cache directory is set: set cache.fallback_dir", absPath, besideErr)
+		if besideErr != nil {
+			return Folder{}, fmt.Errorf("cache folder beside %s is not writable (%w) and no fallback cache directory is set: set cache.fallback_dir", absPath, besideErr)
+		}
+		return Folder{}, errors.New("fallback cache was requested, but no fallback cache directory is set: set cache.fallback_dir")
 	}
 	fbAbs, err := filepath.Abs(opts.FallbackDir)
 	if err != nil {
@@ -411,6 +414,16 @@ func formatEqual(a, b FormatMeta) bool {
 		slices.Equal(a.LayoutTracks, b.LayoutTracks)
 }
 
+// RemoveMeta deletes meta.json if present so a crash between committing a new
+// points.bin and writing the new meta.json cannot pair old metadata with new
+// points (Fable R5.5 C1).
+func (f Folder) RemoveMeta() error {
+	if err := os.Remove(f.MetaPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing stale meta.json: %w", err)
+	}
+	return nil
+}
+
 func writeFileAtomic(path, pattern string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), pattern)
 	if err != nil {
@@ -425,9 +438,13 @@ func writeFileAtomic(path, pattern string, data []byte) error {
 		cleanup()
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil { //nolint:gosec // G302: cache files should be normal user readable
+	if err := tmp.Chmod(0o644); err != nil {
 		cleanup()
 		return fmt.Errorf("setting permissions on %s: %w", path, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("syncing %s: %w", path, err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)

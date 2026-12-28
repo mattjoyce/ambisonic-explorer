@@ -127,7 +127,7 @@ func (s *Server) prepareSession(recordingPath, layoutID string) (*session, ambi.
 		return nil, ambi.Params{}, ambi.Plan{}, cache.Meta{}, fmt.Errorf("could not prepare cache folder: %w", err)
 	}
 	markers, markersErr := folder.LoadMarkers()
-	if markersErr != nil {
+	if markersErr != nil && !errors.Is(markersErr, cache.ErrNewerMarkersVersion) {
 		markers = cache.MarkersData{Version: cache.MarkersVersion, Markers: []cache.Marker{}}
 	}
 
@@ -155,6 +155,19 @@ func (s *Server) prepareSession(recordingPath, layoutID string) (*session, ambi.
 	expected := cache.BuildExpectedMeta(fp, info, layout, params, plan, cache.AnalysisProvenance(s.opts.Loaded), s.opts.AppVersion)
 	sess := newSession("", absPath, r, info, layout, folder, fp, s.opts.Loaded, s.opts.AppVersion, markers, markersErr)
 	return sess, params, plan, expected, nil
+}
+
+// StopStreams immediately cancels any active analysis and closes all connected
+// SSE subscriber channels without waiting for HTTP handlers to return. Call it
+// before http.Server.Shutdown so Ctrl-C exits immediately even with browser
+// tabs attached (Fable R5.5 M1/S7).
+func (s *Server) StopStreams() {
+	s.mu.RLock()
+	active := s.active
+	s.mu.RUnlock()
+	if active != nil {
+		active.stopStreams()
+	}
 }
 
 // Close cancels any running analysis and closes the active recording reader.
@@ -220,6 +233,13 @@ func (s *Server) Handler() http.Handler {
 				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("unknown endpoint %s", r.URL.Path))
 				return
 			}
+			if r.URL.Path != "/" {
+				clean := strings.TrimPrefix(r.URL.Path, "/")
+				if st, err := fs.Stat(s.opts.WebFS, strings.TrimSuffix(clean, "/")); err == nil && st.IsDir() {
+					writeJSONError(w, http.StatusNotFound, fmt.Sprintf("not found: %s", r.URL.Path))
+					return
+				}
+			}
 			if r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, ".html") || strings.HasSuffix(r.URL.Path, ".js") {
 				w.Header().Set("Cache-Control", "no-store")
 			}
@@ -239,18 +259,18 @@ func (s *Server) Handler() http.Handler {
 }
 
 // hostGuard blocks DNS rebinding and cross-origin browser writes by requiring
-// loopback Host headers on every request and loopback Origin headers (when
-// present) on mutating requests (Fable R4.3 review, lesson #8).
+// loopback Host headers on every request and same-port loopback Origin headers
+// (when present) on mutating requests (Fable R4.3 lesson #8, R5.5 S5).
 func hostGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if !isLoopbackHost(r.Host) {
 			writeJSONError(w, http.StatusForbidden, "request Host header is not loopback: open ambix directly via its local URL")
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if origin := r.Header.Get("Origin"); origin != "" {
-				u, err := url.Parse(origin)
-				if err != nil || !isLoopbackHost(u.Host) {
+				if !isSameOriginLoopback(origin, r.Host) {
 					writeJSONError(w, http.StatusForbidden, "cross-origin requests are not allowed: open ambix from its own local URL")
 					return
 				}
@@ -260,26 +280,60 @@ func hostGuard(next http.Handler) http.Handler {
 	})
 }
 
+func isSameOriginLoopback(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	origHost, origPort, ok1 := splitLoopbackHostPort(u.Host)
+	wantHost, wantPort, ok2 := splitLoopbackHostPort(reqHost)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if origPort == "" {
+		if u.Scheme == "https" {
+			origPort = "443"
+		} else {
+			origPort = "80"
+		}
+	}
+	if wantPort == "" {
+		wantPort = "80"
+	}
+	return origHost != "" && wantHost != "" && origPort == wantPort
+}
+
 func isLoopbackHost(hostport string) bool {
+	_, _, ok := splitLoopbackHostPort(hostport)
+	return ok
+}
+
+func splitLoopbackHostPort(hostport string) (string, string, bool) {
 	h := strings.TrimSpace(hostport)
 	if h == "" {
-		return false
+		return "", "", false
 	}
-	if strings.HasPrefix(h, "[") {
-		if host, _, err := net.SplitHostPort(h); err == nil {
-			h = host
+	var host, port string
+	switch {
+	case strings.HasPrefix(h, "["):
+		if splitH, splitP, err := net.SplitHostPort(h); err == nil {
+			host, port = splitH, splitP
 		} else {
-			h = strings.Trim(h, "[]")
+			host = strings.Trim(h, "[]")
 		}
-	} else if strings.Count(h, ":") == 1 {
-		if host, _, err := net.SplitHostPort(h); err == nil {
-			h = host
+	case strings.Count(h, ":") == 1:
+		if splitH, splitP, err := net.SplitHostPort(h); err == nil {
+			host, port = splitH, splitP
+		} else {
+			return "", "", false
 		}
-	}
-	switch strings.ToLower(h) {
-	case "127.0.0.1", "localhost", "::1":
-		return true
 	default:
-		return false
+		host = h
+	}
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "localhost", "::1":
+		return strings.ToLower(host), port, true
+	default:
+		return "", "", false
 	}
 }

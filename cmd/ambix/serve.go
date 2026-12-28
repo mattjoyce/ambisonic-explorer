@@ -117,7 +117,7 @@ func serveCmd(args []string, e env) int {
 	if loaded.Config.Server.OpenBrowser && !opts.noBrowser {
 		maybeOpenBrowser(url, e)
 	}
-	return runHTTPServer(e.context(), ln, srv.Handler(), e.stderr)
+	return runHTTPServer(e.context(), ln, srv.Handler(), srv.StopStreams, e.stderr)
 }
 
 func maybeOpenBrowser(url string, e env) {
@@ -130,7 +130,7 @@ func maybeOpenBrowser(url string, e env) {
 	}
 }
 
-func runHTTPServer(ctx context.Context, ln net.Listener, handler http.Handler, stderr io.Writer) int {
+func runHTTPServer(ctx context.Context, ln net.Listener, handler http.Handler, stopStreams func(), stderr io.Writer) int {
 	httpSrv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -145,9 +145,17 @@ func runHTTPServer(ctx context.Context, ln net.Listener, handler http.Handler, s
 
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		// End SSE streams first so open browser tabs do not stall graceful
+		// shutdown (S7); force-close remaining connections if Shutdown times
+		// out on a stalled client (M1).
+		if stopStreams != nil {
+			stopStreams()
+		}
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			_ = httpSrv.Close()
+		}
 		return exitOK
 	case err := <-errCh:
 		if err != nil {

@@ -24,7 +24,9 @@ type ChunkInfo struct {
 // streamed by GET /api/analysis/events.
 type AnalysisStatus struct {
 	SessionID          string      `json:"session_id"`
+	RunID              uint64      `json:"run_id"`
 	State              string      `json:"state"` // running | ready | failed | canceled
+	Phase              string      `json:"phase"` // idle | pass1 | pass2 | ready | failed | canceled
 	Progress           float64     `json:"progress"`
 	CacheHit           bool        `json:"cache_hit"`
 	CacheReason        string      `json:"cache_reason,omitempty"`
@@ -121,9 +123,14 @@ type session struct {
 	// launch overlapping workers on the same cache folder.
 	startMu sync.Mutex
 
+	// markersMu serializes PUT /api/markers disk writes with memory updates
+	// so concurrent PUTs cannot leave disk and memory holding different data (M3).
+	markersMu sync.Mutex
+
 	// Analysis state protected by mu.
 	mu            sync.RWMutex
 	markers       cache.MarkersData
+	runID         uint64
 	state         string
 	progress      float64
 	cacheHit      bool
@@ -189,6 +196,20 @@ func (s *session) release() {
 	}
 }
 
+func (s *session) stopStreams() {
+	s.mu.Lock()
+	cancel := s.cancelRun
+	s.subsClosed = true
+	for ch := range s.subs {
+		delete(s.subs, ch)
+		close(ch)
+	}
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (s *session) close() {
 	s.refMu.Lock()
 	if s.closed {
@@ -239,6 +260,17 @@ func (s *session) startAnalysis(params ambi.Params, plan ambi.Plan, expected cac
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
 
+	// If an identical analysis is already running and force is false, do not
+	// cancel and discard progress (Fable R5.5 S1).
+	if !force {
+		s.mu.RLock()
+		sameRunning := s.state == "running" && s.params == params && s.plan == plan
+		s.mu.RUnlock()
+		if sameRunning {
+			return
+		}
+	}
+
 	s.cancelCurrentRun()
 
 	totalChunks := 1
@@ -266,6 +298,7 @@ func (s *session) startAnalysis(params ambi.Params, plan ambi.Plan, expected cac
 
 func (s *session) applyCacheHit(params ambi.Params, plan ambi.Plan, existing cache.Meta, totalChunks int) {
 	s.mu.Lock()
+	s.runID++
 	s.state = "ready"
 	s.progress = 1
 	s.cacheHit = true
@@ -293,6 +326,7 @@ func (s *session) resetForRun(params ambi.Params, plan ambi.Plan, reason string,
 	cancel context.CancelFunc, done chan struct{},
 ) {
 	s.mu.Lock()
+	s.runID++
 	s.state = "running"
 	s.progress = 0
 	s.cacheHit = false
@@ -333,6 +367,13 @@ func (s *session) runAnalysisWorker(ctx context.Context, done chan struct{},
 	if streamErr != nil {
 		w.Abort()
 		s.finishError(streamErr, errors.Is(ctx.Err(), context.Canceled))
+		return
+	}
+	// Remove any older meta.json before renaming the new points.bin into place
+	// so a crash between rename and WriteMeta cannot leave mismatched metadata (C1).
+	if err := s.folder.RemoveMeta(); err != nil {
+		w.Abort()
+		s.finishError(err, false)
 		return
 	}
 	if err := w.Close(); err != nil {
@@ -439,9 +480,19 @@ func (s *session) status() AnalysisStatus {
 func (s *session) statusLocked() AnalysisStatus {
 	chunksCopy := make([]ChunkInfo, len(s.chunks))
 	copy(chunksCopy, s.chunks)
+	phase := s.state
+	if s.state == "running" {
+		if len(s.chunks) == 0 {
+			phase = "pass1"
+		} else {
+			phase = "pass2"
+		}
+	}
 	return AnalysisStatus{
 		SessionID:          s.id,
+		RunID:              s.runID,
 		State:              s.state,
+		Phase:              phase,
 		Progress:           s.progress,
 		CacheHit:           s.cacheHit,
 		CacheReason:        s.cacheReason,
@@ -463,14 +514,15 @@ func (s *session) fileResponse() FileResponse {
 	cacheReason := s.cacheReason
 	state := s.state
 	markers := s.markers
+	markersErr := s.markersErr
 	s.mu.RUnlock()
 
 	probs := make([]string, 0, len(s.info.Problems)+1)
 	for _, p := range s.info.Problems {
 		probs = append(probs, p.String())
 	}
-	if s.markersErr != nil {
-		probs = append(probs, fmt.Sprintf("markers.json: %v", s.markersErr))
+	if markersErr != nil {
+		probs = append(probs, fmt.Sprintf("markers.json: %v", markersErr))
 	}
 
 	return FileResponse{
@@ -552,9 +604,10 @@ func (s *session) broadcastLocked(ev AnalysisEvent) {
 	}
 }
 
-func (s *session) pointsRange(fromS, toS float64) ([]byte, uint64, error) {
+func (s *session) pointsRange(fromS, toS float64) ([]byte, uint64, uint64, error) {
 	s.mu.RLock()
 	state := s.state
+	runID := s.runID
 	var liveCopy []byte
 	if state == "running" {
 		liveCopy = append([]byte(nil), s.liveRaw...)
@@ -564,12 +617,15 @@ func (s *session) pointsRange(fromS, toS float64) ([]byte, uint64, error) {
 
 	switch state {
 	case "ready":
-		return ambi.ReadPointsRangeBin(s.folder.PointsPath(), fromS, toS)
+		raw, count, err := ambi.ReadPointsRangeBin(s.folder.PointsPath(), fromS, toS)
+		return raw, count, runID, err
 	case "running":
-		return ambi.SlicePointsRecords(liveCopy, fromS, toS)
+		raw, count, err := ambi.SlicePointsRecords(liveCopy, fromS, toS)
+		return raw, count, runID, err
 	case "failed":
-		return nil, 0, fmt.Errorf("analysis failed: %s", errMsg)
+		return nil, 0, runID, fmt.Errorf("analysis failed: %s", errMsg)
 	default:
-		return ambi.SlicePointsRecords(nil, fromS, toS)
+		raw, count, err := ambi.SlicePointsRecords(nil, fromS, toS)
+		return raw, count, runID, err
 	}
 }

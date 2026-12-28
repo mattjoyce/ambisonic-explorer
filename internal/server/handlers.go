@@ -272,17 +272,21 @@ func (s *Server) handlePoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, count, err := sess.pointsRange(fromS, toS)
+	raw, count, runID, err := sess.pointsRange(fromS, toS)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("could not read points: %v", err))
 		return
 	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.Header().Set("X-Points-Count", strconv.FormatUint(count, 10))
 	w.Header().Set("X-Level-Min-DB", strconv.FormatFloat(ambi.PointLevelMinDB, 'f', 1, 64))
 	w.Header().Set("X-Session-ID", sess.id)
+	w.Header().Set("X-Run-ID", strconv.FormatUint(runID, 10))
 	_, _ = w.Write(raw) //nolint:gosec // G705: binary AMBP points.bin payload, not HTML
 }
 
@@ -299,6 +303,12 @@ func (s *Server) handleMarkersGet(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, m)
 }
 
+type markersPutRequest struct {
+	Version  *int                `json:"version"`
+	Settings *cache.FileSettings `json:"settings"`
+	Markers  *[]cache.Marker     `json:"markers"`
+}
+
 func (s *Server) handleMarkersPut(w http.ResponseWriter, r *http.Request) {
 	sess := s.currentSession()
 	if sess == nil {
@@ -307,12 +317,48 @@ func (s *Server) handleMarkersPut(w http.ResponseWriter, r *http.Request) {
 	}
 	defer sess.release()
 
-	var m cache.MarkersData
-	if err := decodeStrictJSON(w, r, &m); err != nil {
+	var req *markersPutRequest
+	if err := decodeStrictJSON(w, r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req == nil {
+		writeJSONError(w, http.StatusBadRequest, "markers request body must be a JSON object, not null")
+		return
+	}
+	if req.Version == nil && req.Settings == nil && req.Markers == nil {
+		writeJSONError(w, http.StatusBadRequest, "markers request body is empty: include settings or markers to save")
+		return
+	}
+	m := cache.MarkersData{
+		Version: cache.MarkersVersion,
+		Markers: []cache.Marker{},
+	}
+	if req.Version != nil {
+		m.Version = *req.Version
+		if m.Version == 0 {
+			m.Version = cache.MarkersVersion
+		}
+	}
+	if req.Settings != nil {
+		m.Settings = *req.Settings
+	}
+	if req.Markers != nil && *req.Markers != nil {
+		m.Markers = *req.Markers
+	}
+	if err := cache.ValidateMarkers(m); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	sess.markersMu.Lock()
+	defer sess.markersMu.Unlock()
+
 	if err := sess.folder.SaveMarkers(m); err != nil {
+		if errors.Is(err, cache.ErrNewerMarkersVersion) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("could not save markers.json: %v", err))
 		return
 	}

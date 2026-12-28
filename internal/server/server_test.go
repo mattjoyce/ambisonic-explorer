@@ -376,3 +376,179 @@ func TestConcurrentReanalysisAndOpen(t *testing.T) {
 		t.Fatalf("after concurrent mutations: state=%s points=%d", st.State, st.PointCount)
 	}
 }
+
+func TestMarkersRaceValidationAndProtection(t *testing.T) {
+	dir := t.TempDir()
+	rec := copyFixture(t, dir, "mrec.wav")
+	beside := rec + ".ambix"
+	if err := os.MkdirAll(beside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := []byte(`{"version":1,"settings":{"clock_start":"06:24:34",}}`)
+	if err := os.WriteFile(filepath.Join(beside, "markers.json"), corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, ts := newTestServer(t)
+	if _, err := srv.Open(rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitReady(t, ts.URL)
+
+	// S4: reject null, empty object, and invalid domain values.
+	badBodies := []string{
+		`null`,
+		`{}`,
+		`{"version":99,"markers":[]}`,
+		`{"version":1,"settings":{"clock_start":"banana"},"markers":[]}`,
+		`{"version":1,"settings":{"heading_deg":99999},"markers":[]}`,
+		`{"version":1,"markers":[{"id":"a","time_s":1e300,"label":"x"}]}`,
+		`{"version":1,"markers":[{"id":"a","time_s":1,"label":"x"},{"id":"a","time_s":2,"label":"y"}]}`,
+	}
+	for _, body := range badBodies {
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("PUT %s: status=%d, want 400", body, resp.StatusCode)
+		}
+	}
+
+	// M3: concurrent GET /api/file and PUT /api/markers must be race-free,
+	// and M2: the initial corrupt markers.json must be backed up.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Get(ts.URL + "/api/file")
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			body := `{"version":1,"settings":{"clock_start":"06:24:34"},"markers":[{"id":"m1","time_s":5.0,"label":"ok"}]}`
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+
+	backups, err := filepath.Glob(filepath.Join(beside, "markers.json.corrupt-*"))
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected 1 corrupt backup beside markers.json, got %v (err=%v)", backups, err)
+	}
+}
+
+func TestNewerMarkersVersionProtectedOnOpenAndPut(t *testing.T) {
+	dir := t.TempDir()
+	rec := copyFixture(t, dir, "v7.wav")
+	beside := rec + ".ambix"
+	if err := os.MkdirAll(beside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v7 := []byte(`{"version":7,"settings":{"clock_start":"06:24:34","future_setting":true},"markers":[{"id":"m1","time_s":10,"label":"x","colour":"red"}]}`)
+	if err := os.WriteFile(filepath.Join(beside, "markers.json"), v7, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, ts := newTestServer(t)
+	// S3: opening with explicit layout must NOT rewrite a version 7 markers.json.
+	if _, err := srv.Open(rec, "h3vr-a-upright"); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitReady(t, ts.URL)
+
+	afterOpen, err := os.ReadFile(filepath.Join(beside, "markers.json"))
+	if err != nil || !bytes.Equal(afterOpen, v7) {
+		t.Fatalf("version 7 markers.json was modified on Open: %q", afterOpen)
+	}
+
+	// PUT /api/markers must return 409 Conflict instead of overwriting.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers",
+		strings.NewReader(`{"version":1,"markers":[]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("PUT over version 7 markers.json: status=%d, want 409", resp.StatusCode)
+	}
+}
+
+func TestOriginMustMatchServerPort(t *testing.T) {
+	dir := t.TempDir()
+	rec := copyFixture(t, dir, "orig.wav")
+	srv, ts := newTestServer(t)
+	if _, err := srv.Open(rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitReady(t, ts.URL)
+
+	body := `{"version":1,"markers":[]}`
+	// Different loopback port must be rejected (S5).
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers", strings.NewReader(body))
+	req.Header.Set("Origin", "http://localhost:3000")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("different loopback port Origin: status=%d, want 403", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("missing X-Content-Type-Options: nosniff header")
+	}
+
+	// Exact same Origin as server URL must succeed.
+	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers", strings.NewReader(body))
+	req2.Header.Set("Origin", ts.URL)
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("same-port Origin: status=%d, want 200", resp2.StatusCode)
+	}
+}
+
+func TestUnchangedPostAnalysisDoesNotRestartRun(t *testing.T) {
+	dir := t.TempDir()
+	rec := copyFixture(t, dir, "noop.wav")
+	srv, ts := newTestServer(t)
+	if _, err := srv.Open(rec, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Immediately send an empty POST /api/analysis while run 1 is running (or ready).
+	resp, err := http.Post(ts.URL+"/api/analysis", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st server.AnalysisStatus
+	err = json.NewDecoder(resp.Body).Decode(&st)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.RunID != 1 {
+		t.Fatalf("unchanged POST /api/analysis restarted run: run_id=%d, want 1", st.RunID)
+	}
+	_ = waitReady(t, ts.URL)
+}

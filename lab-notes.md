@@ -278,5 +278,54 @@ audition at any time.
 **Not checked.** Human ear auditioning, mismatched default device sample rate (e.g. 44.1 kHz hardware), headed WebGL +
 audio load, cold seek playback through the spike, Windows/Firefox/Safari, Bluetooth output.
 
+## 29 December 2026: R5 closed (serve and see — Milestone M1)
+
+**Built.**
+- R5.1: `internal/cache` — beside-recording `<stem>.ambix/` cache folder with `--cache-fallback` / `cache.fallback_dir`
+  support, `meta.json` staleness detection + Ashlar provenance, orphan `.tmp*` sweep, `markers.json` preservation and
+  schema/corrupt-file protection; `ambix analyse` now defaults to the cache folder (optional `--out`, skips when up to
+  date, rebuilds on `--force` or parameter change).
+- R5.2–R5.3: `internal/server` + `ambix serve` / `ambix <file>` — loopback-only HTTP server with `Host` and same-port
+  `Origin` guards, `GET /api/file`, `POST /api/open`, `GET/POST /api/analysis`, `GET /api/analysis/events` (SSE),
+  `GET /api/points?from=&to=` (`AMBP` v1 binary, live mid-run and cached), and `GET/PUT /api/markers`.
+- R5.4: `internal/web` — zero-CDN `go:embed` viewer with vendored three.js r128 + `OrbitControls`, live streaming cloud
+  updates during analysis, colour-by-frequency, live GPU+CPU `Min level` / `Min SNR` / `Min directness` / pitch / time
+  / trail sliders, `<= 6 kHz` default with `> 6 kHz` dimming and spatial-aliasing warning, file-problem banner, and
+  re-analyse panel.
+
+**Review.** Hickey × Armstrong, After pass on `r4..b08611f`, by Claude Fable 5.2 (ran gate, `/tmp` binary HTTP probes,
+full 1.28 GB SMB recording mid-run, stalled-client and SSE SIGINT tests, and a `-race` test). Three must-fix (M1–M3),
+nine should-fix (S1–S9), and seven consider items (C1–C7). Every must-fix and S1–S7, C1, and C7 were fixed with
+regression tests; S8, S9, and C2–C6 are recorded in `docs/decisions.md`:
+- M1 + S7: `StopStreams()` closes SSE clients before `Shutdown` (2 s timeout), `httpSrv.Close()` forces exit on timeout,
+  and `/api/points` sets a 30 s write deadline (verified ~0.32 s shutdown with both an open SSE stream and a stalled
+  client).
+- M2: corrupt `markers.json` is backed up to `markers.json.corrupt-<timestamp>` before `SaveMarkers` writes, and
+  `writeFileAtomic` fsyncs before rename (C7).
+- M3: `fileResponse` reads `markersErr` under `s.mu.RLock()`, and `session.markersMu` serialises concurrent marker PUTs.
+- S1: unchanged `POST /api/analysis` no-ops while an identical run is in flight.
+- S2: `AnalysisStatus.Phase` (`pass1` / `pass2`) lets the banner show pass-1 progress instead of staying at 0% / 0/38.
+- S3 + S4: `cache.ErrNewerMarkersVersion` prevents overwriting newer schema versions (open or PUT → 409) and
+  `cache.ValidateMarkers` validates PUT payloads (`version`, `clock_start`, `heading_deg`, `layout_id`, `time_s`, IDs).
+- S5: same-port loopback `Origin` check rejects requests from other local ports.
+- S6: `run_id` (`X-Run-ID`) lets the viewer re-bootstrap on session switches and clear stale points on re-analysis.
+- C1: `RemoveMeta()` runs before `PointsWriter.Close` renames `points.bin` into place.
+
+**Measured at Milestone M1 close.**
+- Offline browser open of full 37.2 min Bark Huts recording (`261206_001.WAV`, 1.28 GB over SMB, `--cache-fallback`,
+  all non-loopback DNS blocked in headless Chrome):
+  - **176,791 points**, **38 SSE chunks** streamed live (**22** incremental UI updates from `0 → 1,498 → 26,547 → … →
+    176,791`), **0** external network requests, **0** console errors, **0** server requests during live slider moves.
+  - Side-by-side 2880×1800 comparison screenshots against `examples/web` show the matching Pack 2 circling arc and
+    overhead pass at `t = 811.3 s`, plus the honest pitch/directness/level controls.
+  - `/Volumes/Projects/fpv/...` left untouched (no `.ambix` folder created beside the source recording).
+- Cache rebuild behaviour verified end-to-end: second run skips (`up to date`), parameter change (`f_hi_hz=5600`)
+  rebuilds `points.bin` + `meta.json` (1,791 points on fixture) while preserving `markers.json`.
+- Gate (`~/go-quality/check.sh .`) and `GOOS=windows GOARCH=amd64 go build ./...`: PASS.
+
+**Not checked.** Headed browser visual audition on Windows, multi-process simultaneous cache access (C2), non-drone
+recordings.
+
+
 
 

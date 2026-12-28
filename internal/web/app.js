@@ -550,15 +550,19 @@
   }
 
   var formSyncedSession = "";
+  var currentRunID = 0;
+  function clearPoints() {
+    setPointBuffers(0, new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0), new Float32Array(0));
+  }
   function applyAnalysisForm(st, forceSync) {
     if (!st || !st.params) return;
     if (typeof st.level_min_db === "number") levelMinDB = st.level_min_db;
     if (!forceSync && formSyncedSession === sessionID) return;
     formSyncedSession = sessionID;
-    $("cfgFlo").value = st.params.FLo || 600;
-    $("cfgFhi").value = st.params.FHi || 12000;
-    $("cfgSnr").value = st.params.SNRdB || 10;
-    $("cfgDir").value = st.params.MinDirect || 0.7;
+    $("cfgFlo").value = st.params.FLo != null ? st.params.FLo : 600;
+    $("cfgFhi").value = st.params.FHi != null ? st.params.FHi : 12000;
+    $("cfgSnr").value = st.params.SNRdB != null ? st.params.SNRdB : 10;
+    $("cfgDir").value = st.params.MinDirect != null ? st.params.MinDirect : 0.7;
     $("cfgMed").value = st.params.MedianWindowS > 0 ? "window" : "file";
     $("cfgWinS").value = st.params.MedianWindowS > 0 ? st.params.MedianWindowS : 60;
   }
@@ -566,20 +570,24 @@
   function fetchPointsNow() {
     if (fetchInFlight) { fetchQueued = true; return; }
     var wantSession = sessionID;
+    var wantRun = currentRunID;
     fetchInFlight = true;
     fetchQueued = false;
     fetch("/api/points", { cache: "no-store" })
       .then(function (resp) {
         if (!resp.ok) throw new Error("HTTP " + resp.status);
         var respSess = resp.headers.get("X-Session-ID") || "";
+        var respRun = parseInt(resp.headers.get("X-Run-ID") || "0", 10) || 0;
         var lminHdr = parseFloat(resp.headers.get("X-Level-Min-DB"));
         return resp.arrayBuffer().then(function (buf) {
-          return { buf: buf, respSess: respSess, lminHdr: lminHdr };
+          return { buf: buf, respSess: respSess, respRun: respRun, lminHdr: lminHdr };
         });
       })
       .then(function (res) {
         if (wantSession && sessionID !== wantSession) return;
         if (res.respSess && sessionID && res.respSess !== sessionID) return;
+        if (wantRun && currentRunID && currentRunID !== wantRun) return;
+        if (res.respRun && currentRunID && res.respRun !== currentRunID) return;
         if (!isNaN(res.lminHdr)) levelMinDB = res.lminHdr;
         var dec = decodeAMBP(res.buf, levelMinDB);
         setPointBuffers(dec.n, dec.P, dec.T, dec.F, dec.L, dec.S, dec.D);
@@ -596,16 +604,32 @@
 
   function handleAnalysisUpdate(st, isChunk) {
     if (!st) return;
-    if (st.session_id && sessionID && st.session_id !== sessionID) return;
+    if (st.session_id && sessionID && st.session_id !== sessionID) {
+      // Another tab opened a different recording: reload file metadata and points (S6).
+      currentRunID = 0;
+      clearPoints();
+      bootstrap();
+      return;
+    }
+    var runChanged = st.run_id && currentRunID && st.run_id !== currentRunID;
+    if (st.run_id) currentRunID = st.run_id;
+    if (runChanged) {
+      chunksSeen = 0;
+      clearPoints();
+    }
     analysisState = st.state;
-    applyAnalysisForm(st, false);
+    applyAnalysisForm(st, Boolean(runChanged));
     if (isChunk) chunksSeen++;
     if (st.state === "running") {
-      var pct = Math.round((st.progress || 0) * 100);
-      var chDone = (st.chunks && st.chunks.length) || 0;
-      showStatus("running", "Analysing " + pct + "% · chunk " + chDone + "/" + (st.total_chunks || "?") +
-        " · " + (st.point_count || 0).toLocaleString() + " points", st.progress || 0);
-      if ((st.point_count || 0) > N) fetchPointsNow();
+      if (st.phase === "pass1") {
+        showStatus("running", "Pass 1: scanning background noise floor…", 0.05);
+      } else {
+        var pct = Math.round((st.progress || 0) * 100);
+        var chDone = (st.chunks && st.chunks.length) || 0;
+        showStatus("running", "Pass 2: analysing " + pct + "% · chunk " + chDone + "/" + (st.total_chunks || "?") +
+          " · " + (st.point_count || 0).toLocaleString() + " points", st.progress || 0);
+      }
+      if ((st.point_count || 0) > N || (runChanged && (st.point_count || 0) > 0)) fetchPointsNow();
     } else if (st.state === "ready") {
       showStatus("", "", 1);
       fetchPointsNow();

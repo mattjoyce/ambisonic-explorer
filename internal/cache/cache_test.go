@@ -2,6 +2,7 @@ package cache_test
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -290,5 +291,104 @@ func TestFingerprintHeadTailAndModTime(t *testing.T) {
 	}
 	if fp2.HeadSHA256 != fp1.HeadSHA256 || fp2.TailSHA256 == fp1.TailSHA256 {
 		t.Fatalf("tail change not detected: fp1=%+v fp2=%+v", fp1, fp2)
+	}
+}
+
+func TestCorruptMarkersBackedUpBeforeSave(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	rec := copyFixture(t, root, "rec.wav")
+	folder, err := cache.Resolve(rec, cache.Options{FallbackDir: filepath.Join(root, "fb")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := []byte(`{"version":1,"settings":{"clock_start":"06:24:34",},}`)
+	if err := os.WriteFile(folder.MarkersPath(), corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := folder.LoadMarkers(); err == nil {
+		t.Fatal("expected error loading corrupt markers.json")
+	}
+
+	replacement := cache.MarkersData{
+		Version:  cache.MarkersVersion,
+		Settings: cache.FileSettings{ClockStart: "07:00:00"},
+		Markers:  []cache.Marker{{ID: "m1", TimeS: 1.0, Label: "new"}},
+	}
+	if err := folder.SaveMarkers(replacement); err != nil {
+		t.Fatalf("SaveMarkers over corrupt file failed: %v", err)
+	}
+	matches, err := filepath.Glob(folder.MarkersPath() + ".corrupt-*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 corrupt backup file, got %v (err=%v)", matches, err)
+	}
+	backedUp, err := os.ReadFile(matches[0])
+	if err != nil || !bytes.Equal(backedUp, corrupt) {
+		t.Fatalf("backup content mismatch: got %q, want %q", backedUp, corrupt)
+	}
+}
+
+func TestNewerMarkersVersionRefusedOnSave(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	rec := copyFixture(t, root, "rec.wav")
+	folder, err := cache.Resolve(rec, cache.Options{FallbackDir: filepath.Join(root, "fb")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := []byte(`{"version":7,"settings":{"clock_start":"06:24:34","future_setting":true},"markers":[{"id":"m1","time_s":10,"label":"x","colour":"red"}]}`)
+	if err := os.WriteFile(folder.MarkersPath(), newer, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := folder.LoadMarkers()
+	if !errors.Is(err, cache.ErrNewerMarkersVersion) {
+		t.Fatalf("expected ErrNewerMarkersVersion, got %v", err)
+	}
+	if loaded.Settings.ClockStart != "06:24:34" || len(loaded.Markers) != 1 {
+		t.Fatalf("expected readable fields preserved on newer-version load: %+v", loaded)
+	}
+
+	err = folder.SaveMarkers(cache.MarkersData{Version: 1, Markers: []cache.Marker{}})
+	if !errors.Is(err, cache.ErrNewerMarkersVersion) {
+		t.Fatalf("expected ErrNewerMarkersVersion on SaveMarkers, got %v", err)
+	}
+	still, err := os.ReadFile(folder.MarkersPath())
+	if err != nil || !bytes.Equal(still, newer) {
+		t.Fatalf("newer markers.json was modified: %q", still)
+	}
+}
+
+func TestValidateMarkersRejectsBadDomainValues(t *testing.T) {
+	t.Parallel()
+	badHeading := 99999.0
+	cases := []struct {
+		name string
+		data cache.MarkersData
+	}{
+		{"newer version", cache.MarkersData{Version: 99}},
+		{"bad clock", cache.MarkersData{Version: 1, Settings: cache.FileSettings{ClockStart: "banana"}}},
+		{"bad heading", cache.MarkersData{Version: 1, Settings: cache.FileSettings{HeadingDeg: &badHeading}}},
+		{"unknown layout", cache.MarkersData{Version: 1, Settings: cache.FileSettings{LayoutID: "no-such-layout"}}},
+		{"empty id", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: " ", TimeS: 1}}}},
+		{"dup id", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: "a", TimeS: 1}, {ID: "a", TimeS: 2}}}},
+		{"huge time", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: "a", TimeS: 1e300}}}},
+	}
+	for _, tc := range cases {
+		if err := cache.ValidateMarkers(tc.data); err == nil {
+			t.Errorf("%s: expected validation error, got nil", tc.name)
+		}
+	}
+}
+
+func TestForceFallbackWithoutFallbackDirGivesCleanError(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	rec := copyFixture(t, root, "rec.wav")
+	_, err := cache.Resolve(rec, cache.Options{ForceFallback: true})
+	if err == nil {
+		t.Fatal("expected error when ForceFallback=true and FallbackDir is empty")
+	}
+	if strings.Contains(err.Error(), "%!w") || strings.Contains(err.Error(), "<nil>") {
+		t.Fatalf("malformed error string: %v", err)
 	}
 }

@@ -203,6 +203,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   cache yet to keep it in.
 - **Revisit at:** R5, when `markers.json` exists: a stated layout is saved there with the recording's other settings.
 - **Deferred (8 December 2026, R1 close):** to R5 (`markers.json`).
+- **Done / Kept (29 December 2026, R5 close):** an explicit `--layout` / `POST /api/open` layout is saved in `markers.json` (`layout_id`) when the cache folder is writable and the schema version is supported (never rewriting a newer schema version, Fable S3), and restored automatically on reopen.
 
 ## R1.3 · The two track lists must agree, and iXML is read by index
 
@@ -414,6 +415,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   12 kHz. SNR reaches 46.8 dB; its byte holds 63.75. Nothing in the recording clips.
 - **Revisit if:** a real recording reports clipped points.
 - **Kept (29 December 2026, R2 close):** still deferred to R5 (`meta.json`) and non-drone recordings for revisiting `-40 dB`.
+- **Kept / Done (29 December 2026, R5 close):** `meta.json` now records `level_min_db` (`-40.0`) alongside the file fingerprint and analysis params; `-40 dB` remains to be revisited on non-drone recordings.
 
 ## R2.3 · points.bin appears only when it is complete
 
@@ -426,6 +428,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   (Fable A1), so a truncated mid-run read aborts rather than renaming a partial `points.bin`; SIGTERM also aborts
   cleanly (Fable A4). Sweeping orphan `points.bin.tmp*` after a hard kill (`SIGKILL`/power cut) waits for R5.1's cache
   folder.
+- **Kept, strengthened (29 December 2026, R5 close):** live chunks stream to the browser from `session.liveRaw` (not from `points.bin`), `cache.Resolve` sweeps orphan `.tmp*` files on open, and `runAnalysisWorker` removes `meta.json` right before `PointsWriter.Close` renames the new `points.bin` into place (closing Fable C1's crash window).
 
 ## R2.4 · Default band is 600 to 12000 Hz; low confidence is derived from `freq_hz`
 
@@ -508,6 +511,9 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Revisit when a non-drone recording is tested (R5/R7/R8):** whether analysis defaults tuned on Bark Huts
   (`f_lo_hz: 600`, `snr_db: 10`, `min_direct: 0.7`, `PointLevelMinDB: -40`, tracker `700–2600 Hz` / `3.4`) should
   be looser out of the box so quieter or lower-pitched sources are not dropped before reaching `points.bin`.
+- **Kept / Shipped (29 December 2026, R5 close):** live `Min level`, `Min SNR`, and `Min directness` sliders are
+  shipped in the embedded viewer (`internal/web/`), filtering on the GPU/CPU with zero server requests; revisiting
+  analysis defaults waits for non-drone recordings in R7/R8.
 
 ## R2.5 · `ambix analyse` requires `--out FILE` until R5.1's cache folder
 
@@ -519,6 +525,9 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   fallback cache dir).
 - **Kept, tightened (29 December 2026, R2 close):** `--out` now also refuses to overwrite any existing non-empty file
   that does not start with `AMBP` (Fable A5).
+- **Changed / Done (29 December 2026, R5 close):** `--out` is now optional; omitting it resolves the cache folder
+  (`<recording>.ambix/` or `--cache-fallback`), writes `points.bin` + `meta.json`, skips rebuilds when up to date, and
+  rebuilds on `--force` or parameter change while preserving `markers.json`.
 
 ## R2.6 · Fable's R2 review: what was fixed, and what stays deferred
 
@@ -693,6 +702,71 @@ should-fix (H1, H2/A3, A1, A2) and eight consider items (H3–H7, A4–A6). Ever
       and Bluetooth output.
 - **Revisit if:** a target browser (Chrome/Edge on Windows or Safari/Firefox on macOS) refuses `AudioContext({
   sampleRate: 48000 })` or exhibits hardware-callback underruns under WebGL load in R6.
+
+## R5.1 · Cache folder naming, fallback mode, and single-process assumption (S8, C2)
+
+- **Decided (29 December 2026, R5.1 / R5.5):**
+  - Default cache folder lives beside the recording at `<stem>.ambix/` (`points.bin`, `meta.json`, `markers.json`),
+    falling back to `<cache.fallback_dir>/<stem>-<sha256(absPath)[:12]>.ambix/` when the recording's directory is not
+    writable or `--cache-fallback` is passed.
+  - `markers.json` lives in the active cache folder (beside the recording vs fallback dir), so `ambix rec.wav` and
+    `ambix --cache-fallback rec.wav` do not share a `markers.json`, and fallback folders are keyed by absolute path
+    (not content fingerprint).
+  - `cache.Resolve` sweeps orphan `*.tmp*` files on open, assuming a single `ambix` process operates on a given cache
+    folder at a time (C2).
+- **Why:** beside-the-recording `.ambix/` keeps markers and cache portable with the WAV (`SPEC.md` §6), while
+  path-hashed fallback keeps read-only volumes untouched without scanning gigabytes of WAV bytes on open.
+- **Revisit if (S8, C2):** Matt opens the same recording from both macOS (`/Volumes/...`) and Windows (`P:\...`) in
+  fallback mode and wants markers to follow the recording across paths (key fallback by header+size fingerprint, or
+  keep markers in a dedicated path), or if concurrent `ambix` processes against one cache folder become a workflow (add
+  a lockfile or sweep only temp files older than an age threshold).
+
+## R5.2–R5.5 · Server security, analysis API contracts, and Fable's R5.5 review findings
+
+Claude Fable 5.2 ran the Hickey × Armstrong After pass on `r4..b08611f` (gate, `/tmp` binary probes, real 1.28 GB SMB
+recording mid-run, stalled-client and SSE SIGINT tests, and a `-race` test). Three must-fix (M1–M3), nine should-fix
+(S1–S9), and seven consider items (C1–C7).
+
+- **Fixed with regression tests (R5.5):**
+  - **M1 + S7 (unbounded Ctrl-C with stalled client; 3.2 s shutdown with open SSE tab):** `Server.StopStreams()` closes
+    active SSE streams before `httpSrv.Shutdown` (2 s timeout), `runHTTPServer` calls `httpSrv.Close()` if `Shutdown`
+    times out, and `/api/points` sets a 30 s per-response write deadline (`TestServeFastShutdownWithSSEAndNoVendorListing`
+    shuts down in ~0.3 s with both an open SSE tab and a stalled TCP reader).
+  - **M2 (corrupt `markers.json` overwritten on PUT):** `SaveMarkers` backs up any unreadable `markers.json` to
+    `markers.json.corrupt-<timestamp>` before writing, and `writeFileAtomic` calls `tmp.Sync()` (C7).
+  - **M3 (data race on `session.markersErr` & concurrent PUT skew):** `fileResponse` reads `s.markersErr` inside
+    `s.mu.RLock()`, and `session.markersMu` serialises disk write + in-memory assignment in `handleMarkersPut`.
+  - **S1 (unchanged `POST /api/analysis` cancels running job):** `startAnalysis` no-ops when `!force` and the running
+    analysis already matches the requested params and plan.
+  - **S2 (pass 1 invisible at 0% / chunk 0/38):** added `phase` (`idle|pass1|pass2|ready|failed|canceled`) to
+    `AnalysisStatus`; viewer displays `"Pass 1: scanning background noise floor…"` during pass 1.
+  - **S3 + S4 (`markers.json` schema policy & PUT validation):** added `cache.ErrNewerMarkersVersion` and
+    `cache.ValidateMarkers`; opening with an explicit layout never rewrites a newer-version `markers.json`, `PUT
+    /api/markers` returns `409 Conflict` for newer versions, rejects `null`/`{}` and invalid domain values (`version`,
+    `clock_start`, `heading_deg`, `layout_id`, `time_s`, empty/duplicate IDs), and never emits `"markers": null`.
+  - **S5 (Origin port pinning):** `isSameOriginLoopback` requires the `Origin` host and port to match the request
+    `Host` (rejecting cross-port local pages).
+  - **S6 (multi-tab session/run coherence):** added `run_id` to `AnalysisStatus` and `X-Run-ID` on `/api/points`; the
+    viewer re-bootstraps on `session_id` change and clears stale points on `run_id` change.
+  - **C1 (commit order):** `runAnalysisWorker` removes `meta.json` right before `PointsWriter.Close` renames the new
+    `points.bin` into place, eliminating the old-meta-with-new-points crash window.
+  - **C7 (cleanup):** clean error when `--cache-fallback` is used with empty `cache.fallback_dir`, `X-Content-Type-Options:
+    nosniff`, 404 on `/vendor/` directory listing, and `!= null` in `app.js` so `0` SNR displays as `0`.
+- **Recorded as conscious R5 decisions (deferred / kept for now):**
+  - **S8 (markers location & path keying)** and **C2 (single-process cache folder):** recorded under R5.1 above.
+  - **S9 (R5.1–R5.3 design choices):** same-port loopback Origin policy (S5); drop-oldest 16-event SSE channel (each
+    event carries full status so a slow reader self-heals on the next event or terminal status); in-memory `liveRaw`
+    backing mid-run `/api/points`; `POST /api/analysis` overrides apply relative to startup Ashlar config and are not
+    persisted across restarts (revisit in R7 if saved per-recording analysis presets are wanted).
+  - **C3 (`[from, to]` inclusive range):** kept for R5 compatibility; revisit half-open `[from, to)` if R7 slicing needs
+    strict partition composition.
+  - **C4 (whole-cloud refetch per chunk):** the viewer refetches `/api/points` on chunk updates (<2 MB at 176k points,
+    acceptable for R5); incremental chunk appends or slice-header sharing without copy can be optimised if larger files
+    make it noticeable.
+  - **C5 (`AnalysisStatus.Params` / `meta.json` Go field names):** kept stable so existing caches are not invalidated;
+    R7's settings drawer can map cleanly without breaking `meta.json` equality.
+  - **C6 (`refs`/`closed` + `wg` in `session`):** kept as-is; small internal cleanup if `session` is refactored in R6/R7.
+
 
 
 
