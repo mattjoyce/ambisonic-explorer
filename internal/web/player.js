@@ -21,7 +21,7 @@
   var CHUNK_S = 2.0;
   var STEER_HEAD_S = 0.5;
   var LOOKAHEAD_CTX_S = 4.0;
-  var CUT_AHEAD_S = 0.090;
+  var CUT_AHEAD_S = 0.115;
   var FADE_S = 0.025;
   var REFILL_MS = 100;
   var MAX_RETRIES = 4;
@@ -43,6 +43,8 @@
 
     this.file = null; // { sessionID, sampleRate, totalFrames, durationS }
     this.ctx = null;
+    this.masterGain = null;
+    this.muted = false;
     this.rateMismatchWarning = "";
 
     this.state = "idle"; // idle | buffering | playing | stalled | ended | failed
@@ -145,7 +147,15 @@
     if (this.ctx && prevSR && prevSR !== fileInfo.sampleRate) {
       var oldCtx = this.ctx;
       this.ctx = null;
+      this.masterGain = null;
       try { oldCtx.close(); } catch (_) {}
+    }
+  };
+
+  AmbixPlayer.prototype.setMuted = function (muted) {
+    this.muted = !!muted;
+    if (this.masterGain) {
+      this.masterGain.gain.value = this.muted ? 0.0 : 1.0;
     }
   };
 
@@ -162,6 +172,9 @@
       } catch (_) {
         this.ctx = new Ctor();
       }
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this.muted ? 0.0 : 1.0;
+      this.masterGain.connect(this.ctx.destination);
       if (this.ctx.sampleRate !== this.file.sampleRate) {
         this.rateMismatchWarning = "AudioContext is running at " + this.ctx.sampleRate +
           " Hz instead of " + this.file.sampleRate + " Hz; chunk joins may have resampling artefacts.";
@@ -482,7 +495,7 @@
     }
 
     src.connect(gainNode);
-    gainNode.connect(this.ctx.destination);
+    gainNode.connect(this.masterGain || this.ctx.destination);
 
     var endCtx = startAt + Math.max(0, durCtx - (bufOffset / this.rate));
     var entry = {

@@ -29,6 +29,9 @@
   ctl.dampingFactor = 0.08;
   ctl.target.set(0, 0, 0);
   ctl.autoRotateSpeed = 0.6;
+  var needsRender = true;
+  function markDirty() { needsRender = true; }
+  ctl.addEventListener("change", markDirty);
 
   function ring(pts, color, op) {
     var g = new THREE.BufferGeometry().setFromPoints(pts);
@@ -407,34 +410,14 @@
   }
 
   /* ---- UI sync ---- */
-  function sync() {
-    var w = winSeconds(+$("win").value);
-    U.uWin.value = w;
-    $("winv").textContent = w >= DUR ? "whole recording" : (w < 60 ? w + " s" : (w / 60).toFixed(1) + " min");
+  var lastSlowSyncTs = 0;
+  var lastClockStr = "";
 
-    var lo = +$("flo").value, hi = +$("fhi").value;
-    if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
-    U.uFlo.value = lo; U.uFhi.value = hi;
-    $("flov").textContent = fmtHz(lo);
-    $("fhiv").textContent = fmtHz(hi);
-    $("aliasNote").style.display = hi > 6000 ? "block" : "none";
-
-    var minL = +$("minLvl").value;
-    var minS = +$("minSnr").value;
-    var minD = +$("minDir").value;
-    U.uMinL.value = minL; U.uMinSnr.value = minS; U.uMinDir.value = minD;
-    $("minLvlv").textContent = minL <= -40 ? "all" : (minL >= 0 ? "+" : "") + minL.toFixed(1) + " dB";
-    $("minSnrv").textContent = minS <= 0 ? "all" : "≥ " + minS.toFixed(1) + " dB";
-    $("minDirv").textContent = minD <= 0 ? "all" : "≥ " + minD.toFixed(2);
-
-    U.uNow.value = now;
-    var clkTxt = fmtClock(now);
-    $("clock").textContent = clkTxt ? mmss(now) + " · " + clkTxt : mmss(now);
-    if (document.activeElement !== $("t")) $("t").value = now;
-
+  function updateReadout() {
+    var w = U.uWin.value;
+    var lo = U.uFlo.value, hi = U.uFhi.value;
+    var minL = U.uMinL.value, minS = U.uMinSnr.value, minD = U.uMinDir.value;
     var a = lower(now - w), b = lower(now + 0.05);
-    geo.setDrawRange(a, Math.max(0, b - a));
-
     var a2 = lower(now - Math.min(3, w));
     var sx = 0, sy = 0, sz = 0, n = 0, shown = 0, lowConfShown = 0;
     for (var i = a; i < b; i++) {
@@ -468,7 +451,51 @@
       txt += "<br><span>last 3 s: too few dots for a bearing</span>";
     }
     $("read").innerHTML = txt;
-    drawStrip();
+  }
+
+  function syncPlayhead(ts, forceSlow) {
+    markDirty();
+    U.uNow.value = now;
+    var clkTxt = fmtClock(now);
+    var clkStr = clkTxt ? mmss(now) + " · " + clkTxt : mmss(now);
+    if (clkStr !== lastClockStr) {
+      lastClockStr = clkStr;
+      $("clock").textContent = clkStr;
+    }
+    if (document.activeElement !== $("t")) $("t").value = now;
+
+    var w = U.uWin.value;
+    var a = lower(now - w), b = lower(now + 0.05);
+    geo.setDrawRange(a, Math.max(0, b - a));
+
+    if (forceSlow || !ts || (ts - lastSlowSyncTs) >= 100) {
+      lastSlowSyncTs = ts || performance.now();
+      updateReadout();
+      drawStrip();
+    }
+  }
+
+  function sync() {
+    var w = winSeconds(+$("win").value);
+    U.uWin.value = w;
+    $("winv").textContent = w >= DUR ? "whole recording" : (w < 60 ? w + " s" : (w / 60).toFixed(1) + " min");
+
+    var lo = +$("flo").value, hi = +$("fhi").value;
+    if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
+    U.uFlo.value = lo; U.uFhi.value = hi;
+    $("flov").textContent = fmtHz(lo);
+    $("fhiv").textContent = fmtHz(hi);
+    $("aliasNote").style.display = hi > 6000 ? "block" : "none";
+
+    var minL = +$("minLvl").value;
+    var minS = +$("minSnr").value;
+    var minD = +$("minDir").value;
+    U.uMinL.value = minL; U.uMinSnr.value = minS; U.uMinDir.value = minD;
+    $("minLvlv").textContent = minL <= -40 ? "all" : (minL >= 0 ? "+" : "") + minL.toFixed(1) + " dB";
+    $("minSnrv").textContent = minS <= 0 ? "all" : "≥ " + minS.toFixed(1) + " dB";
+    $("minDirv").textContent = minD <= 0 ? "all" : "≥ " + minD.toFixed(2);
+
+    syncPlayhead(0, true);
   }
 
   /* ---- listening & 3D beam reticle (R6.1-R6.4) ---- */
@@ -514,6 +541,7 @@
     var ringR = 0.08 + (beamPattern - 0.25) * 0.24;
     beamReticle.scale.set(ringR, ringR, 1);
     beamGroup.visible = audioMode === "beam";
+    markDirty();
   }
 
   function updateNoteText() {
@@ -816,10 +844,12 @@
     seekTo(+this.value);
   });
   window.addEventListener("pointerup", function () { sliderDragging = false; });
+  window.addEventListener("pointercancel", function () { sliderDragging = false; drag = false; });
+  window.addEventListener("blur", function () { sliderDragging = false; drag = false; });
 
   function press(on, off) { on.setAttribute("aria-pressed", "true"); off.setAttribute("aria-pressed", "false"); }
-  $("mSphere").onclick = function () { U.uRange.value = 0; press(this, $("mRange")); };
-  $("mRange").onclick = function () { U.uRange.value = 1; press(this, $("mSphere")); };
+  $("mSphere").onclick = function () { U.uRange.value = 0; press(this, $("mRange")); markDirty(); };
+  $("mRange").onclick = function () { U.uRange.value = 1; press(this, $("mSphere")); markDirty(); };
   $("flip").onclick = function () {
     flip = -flip;
     U.uFlip.value = flip;
@@ -830,6 +860,7 @@
   $("spin").onclick = function () {
     ctl.autoRotate = !ctl.autoRotate;
     this.setAttribute("aria-pressed", ctl.autoRotate ? "true" : "false");
+    markDirty();
   };
   $("pDefault").onclick = function () {
     $("flo").value = 600; $("fhi").value = 6000; rebuildActivityBins(); sync();
@@ -1210,6 +1241,7 @@
     cam.aspect = w / h;
     cam.updateProjectionMatrix();
     U.uPix.value = renderer.getPixelRatio() * Math.max(0.7, h / 800);
+    markDirty();
     drawStrip();
   }
   window.addEventListener("resize", size);
@@ -1223,7 +1255,7 @@
         if (player.state === "playing") {
           var audioT = player.currentTimeS();
           now = audioT;
-          sync();
+          syncPlayhead(ts, false);
           // Measure visual uniform against live AudioContext time right after sync.
           var afterAudioT = player.currentTimeS();
           lastSyncDiffMs = Math.abs(U.uNow.value - afterAudioT) * 1000;
@@ -1232,11 +1264,14 @@
       } else {
         now += dt * audioSpeed;
         if (now >= DUR) { now = DUR; setPlay(false); }
-        sync();
+        syncPlayhead(ts, false);
       }
     }
     ctl.update();
-    renderer.render(scene, cam);
+    if (needsRender || playing || ctl.autoRotate) {
+      needsRender = false;
+      renderer.render(scene, cam);
+    }
     requestAnimationFrame(frame);
   }
 
