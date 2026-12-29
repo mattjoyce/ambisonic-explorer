@@ -69,6 +69,7 @@ type FileResponse struct {
 	Cache         CacheInfo         `json:"cache"`
 	Markers       cache.MarkersData `json:"markers"`
 	Audio         AudioInfo         `json:"audio"`
+	Spec          ambi.SpecLayout   `json:"spec"`
 }
 
 // AudioInfo reports the active audio defaults and cached per-file auto-gain
@@ -118,6 +119,18 @@ type CacheInfo struct {
 	State    string `json:"state"`
 }
 
+type specRangeCall struct {
+	done chan struct{}
+	rng  ambi.SpecRange
+	err  error
+}
+
+type specTileCall struct {
+	done chan struct{}
+	png  []byte
+	err  error
+}
+
 type session struct {
 	id         string
 	path       string
@@ -129,9 +142,11 @@ type session struct {
 	loaded     config.Loaded
 	appVersion string
 	markersErr error
+	specLayout ambi.SpecLayout
 
 	// audioCtx is canceled when the session stops or closes so any blocked
-	// /api/audio render or auto-gain estimation unblocks promptly.
+	// /api/audio, /api/spec, /api/track, /api/presence or /api/export call
+	// unblocks promptly.
 	audioCtx    context.Context
 	audioCancel context.CancelFunc
 
@@ -142,6 +157,16 @@ type session struct {
 	autoGainCall  *autoGainCall
 	autoGainReady bool
 	autoGainDB    float64
+
+	// specRangeMu and specTileMu deduplicate spectrogram calibration and
+	// concurrent requests for the same tile.
+	specRangeMu    sync.Mutex
+	specRangeCall  *specRangeCall
+	specRangeReady bool
+	specRange      ambi.SpecRange
+
+	specTileMu    sync.Mutex
+	specTileCalls map[string]*specTileCall
 
 	// Ref-counting ensures reader is closed only after all in-flight HTTP
 	// handlers and background analysis goroutines finish.
@@ -188,22 +213,24 @@ func newSession(id, path string, r *ambi.Reader, info ambi.Info, layout ambi.Lay
 ) *session {
 	audioCtx, audioCancel := context.WithCancel(context.Background())
 	s := &session{
-		id:          id,
-		path:        path,
-		reader:      r,
-		info:        info,
-		layout:      layout,
-		folder:      folder,
-		fp:          fp,
-		loaded:      loaded,
-		appVersion:  appVersion,
-		markers:     markers,
-		markersErr:  markersErr,
-		audioCtx:    audioCtx,
-		audioCancel: audioCancel,
-		refs:        1, // held by Server until close()
-		state:       "idle",
-		subs:        make(map[chan AnalysisEvent]struct{}),
+		id:            id,
+		path:          path,
+		reader:        r,
+		info:          info,
+		layout:        layout,
+		folder:        folder,
+		fp:            fp,
+		loaded:        loaded,
+		appVersion:    appVersion,
+		markers:       markers,
+		markersErr:    markersErr,
+		specLayout:    ambi.PlanSpec(info),
+		audioCtx:      audioCtx,
+		audioCancel:   audioCancel,
+		specTileCalls: make(map[string]*specTileCall),
+		refs:          1, // held by Server until close()
+		state:         "idle",
+		subs:          make(map[chan AnalysisEvent]struct{}),
 	}
 	s.wg.Add(1)
 	return s
@@ -667,6 +694,7 @@ func (s *session) fileResponse() FileResponse {
 		},
 		Markers: markers,
 		Audio:   s.audioInfoSummary(autoGainReady, autoGainDB),
+		Spec:    s.specLayout,
 	}
 }
 

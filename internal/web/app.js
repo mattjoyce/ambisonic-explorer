@@ -213,8 +213,54 @@
   beamGroup.visible = false;
   scene.add(beamGroup);
 
+  var R7 = window.AmbixR7;
+
+  /* ---- 3D tone track polyline & playhead dot (R7.4) ---- */
+  var trackGroup = new THREE.Group();
+  var trackGeo = new THREE.BufferGeometry();
+  var trackLine = new THREE.Line(
+    trackGeo,
+    new THREE.LineBasicMaterial({ color: 0x5ce09e, transparent: true, opacity: 0.92 })
+  );
+  var trackDot = new THREE.Mesh(
+    new THREE.SphereGeometry(0.032, 12, 10),
+    new THREE.MeshBasicMaterial({ color: 0xffcf5c })
+  );
+  trackDot.visible = false;
+  trackGroup.add(trackLine);
+  trackGroup.add(trackDot);
+  trackGroup.visible = false;
+  scene.add(trackGroup);
+
+  /* ---- 3D compass horizon labels (R7.6, shown only when heading_deg is set) ---- */
+  var compassGroup = new THREE.Group();
+  function makeSpriteLabel(text, color) {
+    var c = document.createElement("canvas"), x = c.getContext("2d");
+    c.width = 256; c.height = 64;
+    x.font = "600 32px ui-monospace, Menlo, Consolas, monospace";
+    x.fillStyle = color || "#ffcf5c";
+    x.textAlign = "center";
+    x.textBaseline = "middle";
+    x.fillText(text, 128, 32);
+    var s = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: new THREE.CanvasTexture(c), transparent: true, depthTest: false
+    }));
+    s.scale.set(0.64, 0.16, 1);
+    return s;
+  }
+  var compassSprites = [
+    { deg: 0, sprite: makeSpriteLabel("N", "#ffcf5c") },
+    { deg: 90, sprite: makeSpriteLabel("E", "#8497a6") },
+    { deg: 180, sprite: makeSpriteLabel("S", "#8497a6") },
+    { deg: 270, sprite: makeSpriteLabel("W", "#8497a6") }
+  ];
+  compassSprites.forEach(function (cs) { compassGroup.add(cs.sprite); });
+  compassGroup.visible = false;
+  scene.add(compassGroup);
+
   /* ---- state ---- */
   var DUR = 1;
+  var filePath = "";
   var fileSampleRate = 48000;
   var fileTotalFrames = 48000;
   var now = 0;
@@ -223,13 +269,29 @@
   var levelMinDB = -40.0;
   var sessionID = "";
   var clockStartS = null;
-  var clockIsRecorder = false;
+  var clockStartStr = "";
+  var recorderClockStr = "";
+  var headingDeg = null;
+  var markersDoc = { version: 1, settings: {}, markers: [] };
   var markersList = [];
+  var lastMeanBearing = null; // { az, el } in raw mic frame
   var analysisState = "idle";
   var chunksSeen = 0;
   var sse = null;
   var fetchInFlight = false;
   var fetchQueued = false;
+
+  /* ---- R7 state (spectrogram, track, presence, tools) ---- */
+  var specLayout = { tile_width_px: 512, height_px: 256, max_hz: 12000, zooms: [{ zoom: 0, tile_seconds: 60, tile_count: 1 }, { zoom: 1, tile_seconds: 15, tile_count: 1 }] };
+  var specMode = "60s"; // off | 15s | 60s | 5m | all
+  var specPanS = 0;
+  var specTileCache = new Map();
+  var specDragBox = null;
+  var trackRows = [];
+  var presenceResult = null;
+  var activeToolTab = null;
+  var markersSaveInFlight = false;
+  var markersSaveQueued = false;
 
   /* ---- listening state (R6.1-R6.4) ---- */
   var audioMode = "omni"; // omni | stereo-wide | stereo-narrow | beam
@@ -396,6 +458,14 @@
       var lbl = stepS >= 60 ? Math.round(t / 60) + " min" : t + " s";
       x.fillText(lbl, tx + 3, 10);
     }
+    x.fillStyle = "rgba(92,224,158,.32)";
+    if (presenceResult && presenceResult.intervals) {
+      presenceResult.intervals.forEach(function (iv) {
+        var px0 = (iv.from_s / DUR) * w;
+        var px1 = (iv.to_s / DUR) * w;
+        x.fillRect(px0, 0, Math.max(2, px1 - px0), h);
+      });
+    }
     x.fillStyle = "#ff4f8b";
     markersList.forEach(function (mk) {
       x.fillRect((mk.time_s / DUR) * w - 1, h - 9, 2, 9);
@@ -412,6 +482,13 @@
   /* ---- UI sync ---- */
   var lastSlowSyncTs = 0;
   var lastClockStr = "";
+
+  function fmtCompassSuffix(effAzDeg) {
+    if (headingDeg === null) return "";
+    var c = R7.compassBearing(headingDeg, effAzDeg);
+    if (c === null) return "";
+    return " · " + c.toFixed(0) + "° " + R7.cardinal16(c);
+  }
 
   function updateReadout() {
     var w = U.uWin.value;
@@ -437,16 +514,22 @@
     }
     if (n >= 8) {
       var len = Math.hypot(sx, sy, sz) || 1;
-      sx = (sx / len) * flip; sy = (sy / len) * flip; sz /= len;
+      var rawX = sx / len, rawY = sy / len, rawZ = sz / len;
+      lastMeanBearing = {
+        az: Math.atan2(rawY, rawX) * 180 / Math.PI,
+        el: Math.asin(Math.max(-1, Math.min(1, rawZ))) * 180 / Math.PI
+      };
+      sx = rawX * flip; sy = rawY * flip; sz = rawZ;
       var pos = bearing.geometry.attributes.position;
       pos.setXYZ(1, sx * 1.1, sy * 1.1, sz * 1.1);
       pos.needsUpdate = true;
       bearing.visible = true;
       var azd = Math.atan2(sy, sx) * 180 / Math.PI;
       var eld = Math.asin(Math.max(-1, Math.min(1, sz))) * 180 / Math.PI;
-      txt += "<br><span>last 3 s, mean bearing</span> " + (azd >= 0 ? "left " : "right ") + Math.abs(azd).toFixed(0) + "°"
+      txt += "<br><span>last 3 s, mean bearing</span> " + (azd >= 0 ? "left " : "right ") + Math.abs(azd).toFixed(0) + "°" + fmtCompassSuffix(azd)
           + "<br><span>elevation</span> " + eld.toFixed(0) + "° <span>(" + n + " dots)</span>";
     } else {
+      lastMeanBearing = null;
       bearing.visible = false;
       txt += "<br><span>last 3 s: too few dots for a bearing</span>";
     }
@@ -467,11 +550,13 @@
     var w = U.uWin.value;
     var a = lower(now - w), b = lower(now + 0.05);
     geo.setDrawRange(a, Math.max(0, b - a));
+    updateTrackDot();
 
     if (forceSlow || !ts || (ts - lastSlowSyncTs) >= 100) {
       lastSlowSyncTs = ts || performance.now();
       updateReadout();
       drawStrip();
+      drawSpecStrip();
     }
   }
 
@@ -504,12 +589,10 @@
   }
 
   function formatAzEl(azDeg, elDeg) {
-    var a = azDeg;
-    while (a > 180) a -= 360;
-    while (a < -180) a += 360;
+    var a = R7.wrapAz180(azDeg);
     var side = a >= 0 ? "left " : "right ";
     var elSign = elDeg >= 0 ? "+" : "";
-    return side + Math.abs(a).toFixed(0) + "° · el " + elSign + elDeg.toFixed(0) + "°";
+    return side + Math.abs(a).toFixed(0) + "° · el " + elSign + elDeg.toFixed(0) + "°" + fmtCompassSuffix(a);
   }
 
   function patternLabel(p) {
@@ -551,15 +634,18 @@
     } else if (!isSoundSpeed(audioSpeed)) {
       speedNote = audioSpeed + "× silent scrub.";
     } else {
-      speedNote = "Space plays with sound, arrows step 5 s, click sphere to steer beam.";
+      speedNote = "Space plays, arrows ±5 s, M drops marker, click sphere to steer beam.";
     }
     if (clockStartS !== null) {
-      var clkPrefix = clockIsRecorder
-        ? "Left: recording time. Right: recorder's own clock (may be off). "
-        : "Left: recording time. Right: real clock from markers.json. ";
-      $("note").textContent = clkPrefix + speedNote;
+      $("note").textContent = "Left: rec time. Right: synced clock (" + clockStartStr + "). " + speedNote;
     } else {
       $("note").textContent = speedNote;
+    }
+    if ($("honestNote")) {
+      var bearNote = headingDeg !== null
+        ? "Compass bearings use heading " + headingDeg.toFixed(0) + "° CW from North" + (flip < 0 ? " (front/back swapped)." : ".")
+        : "Bearings are relative to the mic's front (set mic heading in Sync for compass).";
+      $("honestNote").textContent = "\"Louder = closer\" is a guess assuming constant loudness. First-order beam listens toward a direction (~6 dB directivity), not isolating it. " + bearNote;
     }
   }
 
@@ -881,13 +967,22 @@
   function press(on, off) { on.setAttribute("aria-pressed", "true"); off.setAttribute("aria-pressed", "false"); }
   $("mSphere").onclick = function () { U.uRange.value = 0; press(this, $("mRange")); markDirty(); };
   $("mRange").onclick = function () { U.uRange.value = 1; press(this, $("mSphere")); markDirty(); };
-  $("flip").onclick = function () {
-    flip = -flip;
+  function setSwapFrontBack(swapped, persist) {
+    flip = swapped ? -1 : 1;
     U.uFlip.value = flip;
-    this.setAttribute("aria-pressed", flip < 0 ? "true" : "false");
+    $("flip").setAttribute("aria-pressed", flip < 0 ? "true" : "false");
+    if ($("swapSyncChk")) $("swapSyncChk").checked = flip < 0;
+    markersDoc.settings.swap_front_back = flip < 0;
+    rebuildTrack3D();
+    updateCompass3D();
+    updateOriNote();
     updateListenUI();
+    renderMarkersUI();
+    drawTrackPlots();
     sync();
-  };
+    if (persist) saveMarkers("sync");
+  }
+  $("flip").onclick = function () { setSwapFrontBack(flip > 0, true); };
   $("spin").onclick = function () {
     ctl.autoRotate = !ctl.autoRotate;
     this.setAttribute("aria-pressed", ctl.autoRotate ? "true" : "false");
@@ -962,6 +1057,9 @@
     } else if (!isOtherInput && (e.code === "ArrowRight" || e.code === "ArrowLeft")) {
       e.preventDefault();
       seekTo(now + (e.code === "ArrowRight" ? 5 : -5));
+    } else if (!isOtherInput && !e.ctrlKey && !e.metaKey && !e.altKey && e.code === "KeyM") {
+      e.preventDefault();
+      dropMarker();
     }
   });
 
@@ -1022,6 +1120,7 @@
   function applyFileInfo(f) {
     setPlay(false);
     sessionID = f.session_id;
+    filePath = f.path || "";
     fileSampleRate = f.format.sample_rate || 48000;
     fileTotalFrames = f.format.frames || Math.round((f.format.duration_s || 1) * fileSampleRate);
     DUR = Math.max(0.1, f.format.duration_s || (fileTotalFrames / fileSampleRate));
@@ -1031,7 +1130,7 @@
     $("fhi").max = String(nyqMax);
     if (+$("flo").value > nyqMax) $("flo").value = nyqMax;
     if (+$("fhi").value > nyqMax) $("fhi").value = nyqMax;
-    $("openPath").value = f.path || "";
+    $("openPath").value = filePath;
     document.title = f.name + " — ambix";
     var cacheNote = f.cache.fallback ? "fallback cache" : ".ambix cache";
     $("fileMeta").textContent = f.name + " · " + mmss(DUR) + " · " + fileSampleRate + " Hz " +
@@ -1043,6 +1142,17 @@
     } else {
       $("problems").style.display = "none";
     }
+
+    if (f.spec && f.spec.zooms && f.spec.zooms.length > 0) {
+      specLayout = f.spec;
+    }
+    specPanS = 0;
+    specTileCache.clear();
+    trackRows = [];
+    presenceResult = null;
+    rebuildTrack3D();
+    renderTrackResults();
+    renderPresenceResults();
 
     var aud = f.audio || {};
     var hpMax = Math.min(500, Math.max(20, Math.floor(fileSampleRate / 2) - 100));
@@ -1061,23 +1171,48 @@
     });
     pushAudioParams(false);
 
-    var mSettings = (f.markers && f.markers.settings) || {};
-    markersList = (f.markers && f.markers.markers) || [];
-    if (mSettings.clock_start) {
-      clockStartS = parseHMS(mSettings.clock_start);
-      clockIsRecorder = false;
-    } else if (f.recorder_clock && f.recorder_clock.time) {
-      clockStartS = parseHMS(f.recorder_clock.time);
-      clockIsRecorder = true;
+    var mObj = f.markers || {};
+    var mSettings = mObj.settings || {};
+    markersDoc = {
+      version: mObj.version || 1,
+      settings: {
+        layout_id: mSettings.layout_id || "",
+        clock_start: mSettings.clock_start || "",
+        heading_deg: (typeof mSettings.heading_deg === "number" && isFinite(mSettings.heading_deg)) ? mSettings.heading_deg : null,
+        swap_front_back: Boolean(mSettings.swap_front_back)
+      },
+      markers: Array.isArray(mObj.markers) ? mObj.markers.slice() : []
+    };
+    markersList = markersDoc.markers;
+
+    // R7.6: Recorder header time is NEVER silently trusted as wall-clock time.
+    recorderClockStr = (f.recorder_clock && f.recorder_clock.time) ? f.recorder_clock.time : "";
+    if (markersDoc.settings.clock_start) {
+      clockStartStr = markersDoc.settings.clock_start;
+      clockStartS = R7.parseHMS(clockStartStr);
     } else {
+      clockStartStr = "";
       clockStartS = null;
-      clockIsRecorder = false;
     }
-    flip = mSettings.swap_front_back ? -1 : 1;
+    headingDeg = markersDoc.settings.heading_deg;
+    flip = markersDoc.settings.swap_front_back ? -1 : 1;
     U.uFlip.value = flip;
     $("flip").setAttribute("aria-pressed", flip < 0 ? "true" : "false");
-    renderMarkersButtons();
+    $("swapSyncChk").checked = flip < 0;
+
+    $("trFrom").value = "0";
+    $("trTo").value = Math.min(30, DUR).toFixed(1);
+    $("prFrom").value = "0";
+    $("prTo").value = "0";
+    $("expBeamT0").value = "0";
+    $("expBeamT1").value = Math.min(10, DUR).toFixed(1);
+    updateDefaultExportPath(true);
+
     if (now > DUR) now = 0;
+    updateCompass3D();
+    updateOriNote();
+    renderMarkersUI();
+    updateSyncUI();
     updateListenUI();
     sync();
   }
@@ -1275,6 +1410,1188 @@
       .catch(function (err) { showActionMsg("Re-analysis failed: " + err.message); });
   };
 
+  /* ---- R7: Tools drawer ---- */
+  function showMiniMsg(id, kind, text) {
+    var el = $(id);
+    if (!el) return;
+    if (!text) {
+      el.className = "miniMsg";
+      el.textContent = "";
+      return;
+    }
+    el.className = "miniMsg " + (kind || "info");
+    el.textContent = text;
+  }
+
+  function setToolTab(tab) {
+    activeToolTab = tab || null;
+    var tools = $("tools");
+    var closeBtn = $("btnToolsClose");
+    if (!activeToolTab) {
+      tools.classList.add("collapsed");
+      closeBtn.style.display = "none";
+    } else {
+      tools.classList.remove("collapsed");
+      closeBtn.style.display = "inline-block";
+    }
+    var map = {
+      markers: { btn: "btnTabMarkers", pane: "paneMarkers" },
+      track: { btn: "btnTabTrack", pane: "paneTrack" },
+      sync: { btn: "btnTabSync", pane: "paneSync" },
+      export: { btn: "btnTabExport", pane: "paneExport" }
+    };
+    Object.keys(map).forEach(function (k) {
+      var active = activeToolTab === k;
+      $(map[k].btn).setAttribute("aria-selected", active ? "true" : "false");
+      $(map[k].pane).classList.toggle("active", active);
+    });
+    if (activeToolTab === "track") {
+      drawTrackPlots();
+      drawPresencePlot();
+    } else if (activeToolTab === "sync") {
+      updateSyncUI();
+    } else if (activeToolTab === "export") {
+      updateDefaultExportPath(false);
+    }
+  }
+  ["btnTabMarkers", "btnTabTrack", "btnTabSync", "btnTabExport"].forEach(function (id) {
+    $(id).onclick = function () {
+      var t = this.getAttribute("data-tab");
+      setToolTab(activeToolTab === t ? null : t);
+    };
+  });
+  $("btnToolsClose").onclick = function () { setToolTab(null); };
+
+  /* ---- R7.1: Zoomable spectrogram strip ---- */
+  var specCanvas = $("specStrip");
+
+  function specMaxHz() {
+    return (specLayout && specLayout.max_hz) ? specLayout.max_hz : Math.min(12000, fileSampleRate / 2);
+  }
+
+  function specZoomInfo(tileZoom) {
+    var zooms = (specLayout && specLayout.zooms) || [];
+    for (var i = 0; i < zooms.length; i++) {
+      if (zooms[i].zoom === tileZoom) return zooms[i];
+    }
+    return { zoom: tileZoom, tile_seconds: tileZoom === 1 ? 15 : 60, tile_count: Math.max(1, Math.ceil(DUR / (tileZoom === 1 ? 15 : 60))) };
+  }
+
+  function getSpecTile(tileZoom, idx) {
+    if (!sessionID) return null;
+    var key = sessionID + ":" + tileZoom + ":" + idx;
+    var entry = specTileCache.get(key);
+    if (entry) {
+      // Refresh LRU order.
+      specTileCache.delete(key);
+      specTileCache.set(key, entry);
+      return entry;
+    }
+    if (specTileCache.size >= 48) {
+      var oldest = specTileCache.keys().next().value;
+      if (oldest !== undefined) specTileCache.delete(oldest);
+    }
+    var wantSession = sessionID;
+    var img = new Image();
+    entry = { status: "loading", img: img, error: "" };
+    specTileCache.set(key, entry);
+    img.onload = function () {
+      if (sessionID !== wantSession) return;
+      entry.status = "ready";
+      drawSpecStrip();
+    };
+    img.onerror = function () {
+      if (sessionID !== wantSession) return;
+      entry.status = "error";
+      drawSpecStrip();
+    };
+    img.src = "/api/spec/" + tileZoom + "/" + idx + ".png?session_id=" + encodeURIComponent(sessionID);
+    return entry;
+  }
+
+  function currentSpecWindow() {
+    return R7.specWindowForZoom(specMode, now, DUR, specPanS);
+  }
+
+  function drawSpecStrip() {
+    var wrap = $("specWrap");
+    if (!wrap || !specCanvas) return;
+    if (specMode === "off") {
+      wrap.classList.add("hidden");
+      $("specInfo").textContent = "Spectrogram off";
+      return;
+    }
+    wrap.classList.remove("hidden");
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    var w = specCanvas.clientWidth, h = specCanvas.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    if (specCanvas.width !== Math.round(w * dpr) || specCanvas.height !== Math.round(h * dpr)) {
+      specCanvas.width = Math.round(w * dpr);
+      specCanvas.height = Math.round(h * dpr);
+    }
+    var ctx = specCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#0a0f14";
+    ctx.fillRect(0, 0, w, h);
+
+    var win = currentSpecWindow();
+    var span = Math.max(0.01, win.t1 - win.t0);
+    var maxHz = specMaxHz();
+    var zi = specZoomInfo(win.tileZoom);
+    var tileSec = zi.tile_seconds || 60;
+    var tileCount = Math.max(1, zi.tile_count || Math.ceil(DUR / tileSec));
+    var firstIdx = Math.max(0, Math.floor(win.t0 / tileSec));
+    var lastIdx = Math.min(tileCount - 1, Math.floor(Math.max(0, win.t1 - 1e-6) / tileSec));
+
+    var loadingCount = 0;
+    for (var idx = firstIdx; idx <= lastIdx; idx++) {
+      var tileT0 = idx * tileSec;
+      var tileT1 = tileT0 + tileSec;
+      var x0 = ((tileT0 - win.t0) / span) * w;
+      var x1 = ((tileT1 - win.t0) / span) * w;
+      var tile = getSpecTile(win.tileZoom, idx);
+      if (tile && tile.status === "ready") {
+        ctx.drawImage(tile.img, x0, 0, x1 - x0, h);
+      } else if (tile && tile.status === "loading") {
+        loadingCount++;
+        ctx.fillStyle = "#111c26";
+        ctx.fillRect(Math.max(0, x0), 0, Math.min(w, x1) - Math.max(0, x0), h);
+      }
+    }
+
+    // Current pitch filter band overlay [flo..fhi].
+    var lo = U.uFlo.value, hi = U.uFhi.value;
+    var yHi = (1 - Math.min(1, hi / maxHz)) * h;
+    var yLo = (1 - Math.min(1, lo / maxHz)) * h;
+    ctx.fillStyle = "rgba(53,208,255,.10)";
+    ctx.fillRect(0, yHi, w, Math.max(1, yLo - yHi));
+    ctx.strokeStyle = "rgba(53,208,255,.65)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, yHi + 0.5); ctx.lineTo(w, yHi + 0.5);
+    ctx.moveTo(0, yLo + 0.5); ctx.lineTo(w, yLo + 0.5);
+    ctx.stroke();
+
+    // Frequency scale labels on left.
+    ctx.fillStyle = "rgba(223,232,238,.72)";
+    ctx.font = "9.5px ui-monospace, Menlo, Consolas, monospace";
+    var kSteps = maxHz >= 8000 ? [2000, 6000, 10000] : [1000, 3000, 5000];
+    kSteps.forEach(function (hz) {
+      if (hz >= maxHz) return;
+      var y = (1 - hz / maxHz) * h;
+      ctx.fillStyle = "rgba(255,255,255,.12)";
+      ctx.fillRect(0, y, w, 1);
+      ctx.fillStyle = "rgba(223,232,238,.78)";
+      ctx.fillText((hz / 1000).toFixed(0) + "k", 4, Math.max(10, y - 2));
+    });
+
+    // Presence intervals highlight at top.
+    if (presenceResult && presenceResult.intervals) {
+      ctx.fillStyle = "rgba(92,224,158,.75)";
+      presenceResult.intervals.forEach(function (iv) {
+        if (iv.to_s < win.t0 || iv.from_s > win.t1) return;
+        var px0 = Math.max(0, ((iv.from_s - win.t0) / span) * w);
+        var px1 = Math.min(w, ((iv.to_s - win.t0) / span) * w);
+        ctx.fillRect(px0, 0, Math.max(2, px1 - px0), 4);
+      });
+    }
+
+    // Markers ticks.
+    ctx.fillStyle = "#ff4f8b";
+    markersList.forEach(function (mk) {
+      if (mk.time_s < win.t0 || mk.time_s > win.t1) return;
+      var mx = ((mk.time_s - win.t0) / span) * w;
+      ctx.fillRect(mx - 1, h - 10, 2, 10);
+    });
+
+    // Playhead line.
+    if (now >= win.t0 && now <= win.t1) {
+      var px = ((now - win.t0) / span) * w;
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(px - 1, 0, 2, h);
+    }
+
+    // Drag selection box.
+    if (specDragBox) {
+      var bx = Math.min(specDragBox.x0, specDragBox.x1);
+      var by = Math.min(specDragBox.y0, specDragBox.y1);
+      var bw = Math.abs(specDragBox.x1 - specDragBox.x0);
+      var bh = Math.abs(specDragBox.y1 - specDragBox.y0);
+      ctx.fillStyle = "rgba(255,176,0,.20)";
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = "#ffb000";
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(bx + 0.5, by + 0.5, bw, bh);
+    }
+
+    var infoTxt = mmss(win.t0) + "–" + mmss(win.t1) + " · 0–" + (maxHz / 1000).toFixed(1) + " kHz";
+    if (loadingCount > 0) infoTxt += " · rendering tile…";
+    else infoTxt += " · drag box to set time + pitch";
+    $("specInfo").textContent = infoTxt;
+  }
+
+  function setSpecMode(mode) {
+    specMode = mode;
+    if (mode === "all" || mode === "off") specPanS = 0;
+    var btns = { off: "spOff", "15s": "sp15", "60s": "sp60", "5m": "sp5m", all: "spAll" };
+    Object.keys(btns).forEach(function (k) {
+      $(btns[k]).setAttribute("aria-pressed", k === specMode ? "true" : "false");
+    });
+    drawSpecStrip();
+  }
+  $("spOff").onclick = function () { setSpecMode("off"); };
+  $("sp15").onclick = function () { setSpecMode("15s"); };
+  $("sp60").onclick = function () { setSpecMode("60s"); };
+  $("sp5m").onclick = function () { setSpecMode("5m"); };
+  $("spAll").onclick = function () { setSpecMode("all"); };
+  $("spPrev").onclick = function () {
+    var win = currentSpecWindow();
+    specPanS -= Math.max(5, (win.t1 - win.t0) * 0.5);
+    drawSpecStrip();
+  };
+  $("spNext").onclick = function () {
+    var win = currentSpecWindow();
+    specPanS += Math.max(5, (win.t1 - win.t0) * 0.5);
+    drawSpecStrip();
+  };
+  $("spFollow").onclick = function () { specPanS = 0; drawSpecStrip(); };
+
+  specCanvas.addEventListener("pointerdown", function (e) {
+    if (specMode === "off") return;
+    var r = specCanvas.getBoundingClientRect();
+    specDragBox = {
+      x0: e.clientX - r.left,
+      y0: e.clientY - r.top,
+      x1: e.clientX - r.left,
+      y1: e.clientY - r.top,
+      w: r.width,
+      h: r.height
+    };
+    specCanvas.setPointerCapture(e.pointerId);
+    drawSpecStrip();
+  });
+  specCanvas.addEventListener("pointermove", function (e) {
+    if (!specDragBox) return;
+    var r = specCanvas.getBoundingClientRect();
+    specDragBox.x1 = Math.max(0, Math.min(r.width, e.clientX - r.left));
+    specDragBox.y1 = Math.max(0, Math.min(r.height, e.clientY - r.top));
+    drawSpecStrip();
+  });
+  specCanvas.addEventListener("pointerup", function (e) {
+    if (!specDragBox) return;
+    var box = specDragBox;
+    specDragBox = null;
+    var win = currentSpecWindow();
+    var maxHz = specMaxHz();
+    var dx = Math.abs(box.x1 - box.x0);
+    var dy = Math.abs(box.y1 - box.y0);
+    if (dx < 6 && dy < 6) {
+      var pt = R7.specCoordsToTimeFreq(box.x0, box.y0, box.w, box.h, win.t0, win.t1, maxHz);
+      seekTo(pt.timeS);
+      drawSpecStrip();
+      return;
+    }
+    var pA = R7.specCoordsToTimeFreq(Math.min(box.x0, box.x1), Math.max(box.y0, box.y1), box.w, box.h, win.t0, win.t1, maxHz);
+    var pB = R7.specCoordsToTimeFreq(Math.max(box.x0, box.x1), Math.min(box.y0, box.y1), box.w, box.h, win.t0, win.t1, maxHz);
+    var t0 = Math.max(0, Math.min(DUR, pA.timeS));
+    var t1 = Math.max(t0 + 0.1, Math.min(DUR, pB.timeS));
+    var nyqMax = +$("fhi").max || 12000;
+    var fLo = Math.max(100, Math.min(nyqMax, Math.round(pA.freqHz / 50) * 50));
+    var fHi = Math.max(fLo + 50, Math.min(nyqMax, Math.round(pB.freqHz / 50) * 50));
+    $("flo").value = String(fLo);
+    $("fhi").value = String(fHi);
+    $("trFrom").value = t0.toFixed(1);
+    $("trTo").value = t1.toFixed(1);
+    $("expBeamT0").value = t0.toFixed(1);
+    $("expBeamT1").value = t1.toFixed(1);
+    rebuildActivityBins();
+    seekTo(t0);
+    if (audioMatchPitch) pushAudioParams(true);
+    drawSpecStrip();
+  });
+
+  /* ---- R7.3: Markers CRUD & persistence ---- */
+  function buildMarkersPayload() {
+    var settings = {
+      swap_front_back: Boolean(markersDoc.settings.swap_front_back)
+    };
+    if (markersDoc.settings.layout_id) settings.layout_id = markersDoc.settings.layout_id;
+    if (markersDoc.settings.clock_start) settings.clock_start = markersDoc.settings.clock_start;
+    if (typeof markersDoc.settings.heading_deg === "number" && isFinite(markersDoc.settings.heading_deg)) {
+      settings.heading_deg = markersDoc.settings.heading_deg;
+    }
+    return {
+      version: markersDoc.version || 1,
+      settings: settings,
+      markers: markersList.slice()
+    };
+  }
+
+  var markersSaveQueuedTarget = "markers";
+  function saveMarkers(msgTarget) {
+    if (!sessionID) return Promise.resolve(false);
+    if (markersSaveInFlight) {
+      markersSaveQueued = true;
+      markersSaveQueuedTarget = msgTarget || markersSaveQueuedTarget;
+      return Promise.resolve(true);
+    }
+    markersSaveInFlight = true;
+    markersSaveQueued = false;
+    var wantSession = sessionID;
+    var payload = buildMarkersPayload();
+    var targetID = msgTarget === "sync" ? "syncStatus" : "mkStatus";
+    return fetch("/api/markers", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (sessionID !== wantSession) return false;
+        if (!res.ok) {
+          showMiniMsg(targetID, "err", res.body.error || "Could not save markers.");
+          return false;
+        }
+        // Only adopt server echo when no newer local mutation was queued while in flight.
+        if (!markersSaveQueued) {
+          markersDoc.version = res.body.version || 1;
+          markersDoc.settings = Object.assign({
+            layout_id: "",
+            clock_start: "",
+            heading_deg: null,
+            swap_front_back: false
+          }, res.body.settings || {});
+          if (typeof markersDoc.settings.heading_deg !== "number" || !isFinite(markersDoc.settings.heading_deg)) {
+            markersDoc.settings.heading_deg = null;
+          }
+          markersList = Array.isArray(res.body.markers) ? res.body.markers.slice() : [];
+          markersDoc.markers = markersList;
+          showMiniMsg(targetID, "ok", "Saved to markers.json.");
+          renderMarkersUI();
+          updateSyncUI();
+          drawStrip();
+          drawSpecStrip();
+        }
+        return true;
+      })
+      .catch(function (err) {
+        showMiniMsg(targetID, "err", "Save failed: " + err.message);
+        return false;
+      })
+      .finally(function () {
+        markersSaveInFlight = false;
+        if (markersSaveQueued) {
+          var nextTarget = markersSaveQueuedTarget;
+          saveMarkers(nextTarget);
+        }
+      });
+  }
+
+  function makeMarkerID() {
+    return "m-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
+  }
+
+  function dropMarker() {
+    if (!sessionID) return;
+    var lo = +$("flo").value, hi = +$("fhi").value;
+    if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
+    var az = null, el = null;
+    if (audioMode === "beam") {
+      az = Math.round(beamAz * 10) / 10;
+      el = Math.round(beamEl * 10) / 10;
+    } else if (lastMeanBearing) {
+      az = Math.round(lastMeanBearing.az * 10) / 10;
+      el = Math.round(lastMeanBearing.el * 10) / 10;
+    }
+    var mk = {
+      id: makeMarkerID(),
+      time_s: Math.round(now * 100) / 100,
+      label: "Marker " + (markersList.length + 1),
+      note: "",
+      f_lo_hz: lo,
+      f_hi_hz: hi
+    };
+    if (az !== null && el !== null) {
+      mk.az_deg = az;
+      mk.el_deg = el;
+    }
+    markersList.push(mk);
+    markersList.sort(function (a, b) { return a.time_s - b.time_s; });
+    renderMarkersUI();
+    updateSyncUI();
+    drawStrip();
+    drawSpecStrip();
+    if (!activeToolTab) setToolTab("markers");
+    saveMarkers("markers");
+  }
+  $("mkAddBtn").onclick = dropMarker;
+
+  function renderMarkersUI() {
+    renderMarkersButtons();
+    var list = $("mkList");
+    if (!list) return;
+    list.innerHTML = "";
+    if (markersList.length === 0) {
+      var empty = document.createElement("div");
+      empty.className = "mkMeta";
+      empty.textContent = "No markers yet. Press M or click \"+ Drop marker\" to capture the current time, bearing, and pitch filter.";
+      list.appendChild(empty);
+      return;
+    }
+    markersList.forEach(function (mk) {
+      var card = document.createElement("div");
+      card.className = "mkItem";
+
+      var top = document.createElement("div");
+      top.className = "mkTop";
+      var lblInp = document.createElement("input");
+      lblInp.type = "text";
+      lblInp.value = mk.label || "";
+      lblInp.setAttribute("aria-label", "Marker label");
+      lblInp.onchange = function () {
+        var v = this.value.trim();
+        if (!v) { this.value = mk.label; return; }
+        mk.label = v;
+        saveMarkers("markers");
+      };
+      var jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.className = "btn";
+      jumpBtn.textContent = "Jump";
+      jumpBtn.onclick = function () { seekTo(mk.time_s); };
+      var applyBtn = document.createElement("button");
+      applyBtn.type = "button";
+      applyBtn.className = "btn";
+      applyBtn.textContent = "View";
+      applyBtn.title = "Jump to time, restore pitch band, and aim beam if recorded";
+      applyBtn.onclick = function () {
+        if (typeof mk.f_lo_hz === "number" && typeof mk.f_hi_hz === "number") {
+          $("flo").value = String(mk.f_lo_hz);
+          $("fhi").value = String(mk.f_hi_hz);
+          rebuildActivityBins();
+        }
+        if (typeof mk.az_deg === "number" && typeof mk.el_deg === "number") {
+          aimBeamMic(mk.az_deg, mk.el_deg);
+        }
+        seekTo(mk.time_s);
+      };
+      var delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn";
+      delBtn.textContent = "✕";
+      delBtn.setAttribute("aria-label", "Delete marker " + mk.label);
+      delBtn.onclick = function () {
+        markersList = markersList.filter(function (x) { return x.id !== mk.id; });
+        markersDoc.markers = markersList;
+        renderMarkersUI();
+        updateSyncUI();
+        saveMarkers("markers");
+      };
+      top.appendChild(lblInp);
+      top.appendChild(jumpBtn);
+      top.appendChild(applyBtn);
+      top.appendChild(delBtn);
+
+      var meta = document.createElement("div");
+      meta.className = "mkMeta";
+      var parts = [mmss(mk.time_s) + " (" + mk.time_s.toFixed(1) + " s)"];
+      var clk = fmtClock(mk.time_s);
+      if (clk) parts.push(clk);
+      if (typeof mk.az_deg === "number" && typeof mk.el_deg === "number") {
+        var effAz = R7.applySwapAz(mk.az_deg, flip < 0);
+        parts.push(formatAzEl(effAz, mk.el_deg));
+      }
+      if (typeof mk.f_lo_hz === "number" && typeof mk.f_hi_hz === "number") {
+        parts.push(fmtHz(mk.f_lo_hz) + "–" + fmtHz(mk.f_hi_hz));
+      }
+      meta.textContent = parts.join(" · ");
+
+      var noteInp = document.createElement("input");
+      noteInp.type = "text";
+      noteInp.className = "mkNote";
+      noteInp.placeholder = "Note…";
+      noteInp.value = mk.note || "";
+      noteInp.setAttribute("aria-label", "Marker note");
+      noteInp.onchange = function () {
+        mk.note = this.value;
+        saveMarkers("markers");
+      };
+
+      card.appendChild(top);
+      card.appendChild(meta);
+      card.appendChild(noteInp);
+      list.appendChild(card);
+    });
+  }
+
+  /* ---- R7.4: Harmonic tone tracker ---- */
+  function rebuildTrack3D() {
+    if (!trackRows || trackRows.length < 2) {
+      trackLine.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(0), 3));
+      trackGroup.visible = false;
+      trackDot.visible = false;
+      markDirty();
+      return;
+    }
+    var arr = new Float32Array(trackRows.length * 3);
+    for (var i = 0; i < trackRows.length; i++) {
+      var r = trackRows[i];
+      var azR = r.az * Math.PI / 180;
+      var elR = r.el * Math.PI / 180;
+      var radius = 1.02;
+      arr[i * 3] = Math.cos(elR) * Math.cos(azR) * flip * radius;
+      arr[i * 3 + 1] = Math.cos(elR) * Math.sin(azR) * flip * radius;
+      arr[i * 3 + 2] = Math.sin(elR) * radius;
+    }
+    trackLine.geometry.setAttribute("position", new THREE.BufferAttribute(arr, 3));
+    trackLine.geometry.computeBoundingSphere();
+    trackGroup.visible = true;
+    updateTrackDot();
+    markDirty();
+  }
+
+  function updateTrackDot() {
+    if (!trackRows || trackRows.length === 0) {
+      trackDot.visible = false;
+      return;
+    }
+    var best = null, bestDt = 1.5;
+    for (var i = 0; i < trackRows.length; i++) {
+      var dt = Math.abs(trackRows[i].t - now);
+      if (dt < bestDt) { bestDt = dt; best = trackRows[i]; }
+    }
+    if (!best) {
+      trackDot.visible = false;
+      return;
+    }
+    var azR = best.az * Math.PI / 180;
+    var elR = best.el * Math.PI / 180;
+    trackDot.position.set(
+      Math.cos(elR) * Math.cos(azR) * flip * 1.02,
+      Math.cos(elR) * Math.sin(azR) * flip * 1.02,
+      Math.sin(elR) * 1.02
+    );
+    trackDot.visible = true;
+  }
+
+  function drawTrackPlots() {
+    var box = $("trPlots");
+    if (!box) return;
+    if (!trackRows || trackRows.length === 0) {
+      box.style.display = "none";
+      return;
+    }
+    box.style.display = "flex";
+    var tMin = trackRows[0].t, tMax = trackRows[trackRows.length - 1].t;
+    var tSpan = Math.max(0.1, tMax - tMin);
+    var fMin = Infinity, fMax = -Infinity;
+    trackRows.forEach(function (r) {
+      if (r.f0 < fMin) fMin = r.f0;
+      if (r.f0 > fMax) fMax = r.f0;
+    });
+    if (fMax <= fMin) { fMin -= 50; fMax += 50; }
+    $("trF0Span").textContent = Math.round(fMin) + "–" + Math.round(fMax) + " Hz";
+    $("trAzLbl").textContent = headingDeg !== null ? "Compass bearing (°)" : "Azimuth (°)";
+
+    function drawLineCanvas(canvasId, yFn, yLo, yHi, color) {
+      var c = $(canvasId);
+      if (!c) return;
+      var dpr = Math.min(2, window.devicePixelRatio || 1);
+      var w = c.clientWidth, h = c.clientHeight;
+      if (w <= 0 || h <= 0) return;
+      if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+        c.width = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
+      }
+      var x = c.getContext("2d");
+      x.setTransform(dpr, 0, 0, dpr, 0, 0);
+      x.fillStyle = "#0a0f14";
+      x.fillRect(0, 0, w, h);
+      // Midline grid.
+      x.strokeStyle = "rgba(255,255,255,.10)";
+      x.beginPath();
+      x.moveTo(0, h / 2); x.lineTo(w, h / 2);
+      x.stroke();
+      // Points + polyline (break segments across gaps > 2s or wraparound).
+      x.strokeStyle = color;
+      x.fillStyle = color;
+      x.lineWidth = 1.5;
+      var prevPx = null, prevPy = null, prevT = null, prevVal = null;
+      for (var i = 0; i < trackRows.length; i++) {
+        var r = trackRows[i];
+        var val = yFn(r);
+        var px = ((r.t - tMin) / tSpan) * (w - 8) + 4;
+        var py = h - 6 - ((val - yLo) / Math.max(1e-6, yHi - yLo)) * (h - 12);
+        if (prevPx !== null && (r.t - prevT) < 2.0 && Math.abs(val - prevVal) < (yHi - yLo) * 0.45) {
+          x.beginPath();
+          x.moveTo(prevPx, prevPy);
+          x.lineTo(px, py);
+          x.stroke();
+        }
+        x.fillRect(px - 1.5, py - 1.5, 3, 3);
+        prevPx = px; prevPy = py; prevT = r.t; prevVal = val;
+      }
+      // Playhead cursor.
+      if (now >= tMin && now <= tMax) {
+        var cx = ((now - tMin) / tSpan) * (w - 8) + 4;
+        x.fillStyle = "rgba(255,255,255,.85)";
+        x.fillRect(cx - 0.5, 0, 1, h);
+      }
+    }
+
+    drawLineCanvas("trAzPlot", function (r) {
+      var eff = R7.applySwapAz(r.az, flip < 0);
+      return headingDeg !== null ? R7.compassBearing(headingDeg, eff) : eff;
+    }, headingDeg !== null ? 0 : -180, headingDeg !== null ? 360 : 180, "#5ce09e");
+
+    drawLineCanvas("trF0Plot", function (r) { return r.f0; }, fMin - 20, fMax + 20, "#ffb000");
+  }
+
+  function bindTrackPlotClick(canvasId) {
+    $(canvasId).addEventListener("pointerdown", function (e) {
+      if (!trackRows || trackRows.length === 0) return;
+      var r = this.getBoundingClientRect();
+      var u = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      var tMin = trackRows[0].t, tMax = trackRows[trackRows.length - 1].t;
+      seekTo(tMin + u * (tMax - tMin));
+      drawTrackPlots();
+    });
+  }
+  bindTrackPlotClick("trAzPlot");
+  bindTrackPlotClick("trF0Plot");
+
+  function renderTrackResults() {
+    var sum = $("trSummary");
+    if (!trackRows || trackRows.length === 0) {
+      sum.textContent = "";
+      drawTrackPlots();
+      return;
+    }
+    var t0 = trackRows[0].t, t1 = trackRows[trackRows.length - 1].t;
+    var fMin = Infinity, fMax = -Infinity;
+    trackRows.forEach(function (r) { if (r.f0 < fMin) fMin = r.f0; if (r.f0 > fMax) fMax = r.f0; });
+    sum.textContent = trackRows.length + " detections · " + mmss(t0) + "–" + mmss(t1) + " · f0 " + Math.round(fMin) + "–" + Math.round(fMax) + " Hz";
+    drawTrackPlots();
+  }
+
+  function buildTrackPayload() {
+    var exRes = R7.parseExcludeBands($("trExclude").value);
+    if (!exRes.ok) return { ok: false, error: exRes.error };
+    var t0 = parseFloat($("trFrom").value);
+    var t1 = parseFloat($("trTo").value);
+    if (!isFinite(t0) || !isFinite(t1) || t1 <= t0) {
+      return { ok: false, error: "Track range must have From < To." };
+    }
+    var payload = {
+      session_id: sessionID,
+      t0: t0,
+      t1: t1,
+      f_lo: parseFloat($("trFlo").value),
+      f_hi: parseFloat($("trFhi").value),
+      threshold: parseFloat($("trThresh").value),
+      min_direct: parseFloat($("trMinDir").value)
+    };
+    if (exRes.bands.length > 0) payload.exclude = exRes.bands;
+    return { ok: true, payload: payload };
+  }
+
+  $("trSpan30").onclick = function () {
+    $("trFrom").value = Math.max(0, now - 15).toFixed(1);
+    $("trTo").value = Math.min(DUR, now + 15).toFixed(1);
+  };
+  $("trSpanSpec").onclick = function () {
+    var win = currentSpecWindow();
+    $("trFrom").value = win.t0.toFixed(1);
+    $("trTo").value = win.t1.toFixed(1);
+  };
+  $("trSpanAll").onclick = function () {
+    $("trFrom").value = "0";
+    $("trTo").value = DUR.toFixed(1);
+  };
+  $("trClearBtn").onclick = function () {
+    trackRows = [];
+    rebuildTrack3D();
+    renderTrackResults();
+    showMiniMsg("trStatus", "", "");
+  };
+  $("trRunBtn").onclick = function () {
+    var built = buildTrackPayload();
+    if (!built.ok) { showMiniMsg("trStatus", "err", built.error); return; }
+    var wantSession = sessionID;
+    $("trRunBtn").disabled = true;
+    showMiniMsg("trStatus", "info", "Running harmonic tone tracker…");
+    fetch("/api/track", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(built.payload)
+    })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (sessionID !== wantSession) return;
+        if (!res.ok) { showMiniMsg("trStatus", "err", res.body.error || "Tracker failed."); return; }
+        trackRows = res.body.rows || [];
+        rebuildTrack3D();
+        renderTrackResults();
+        if (trackRows.length === 0) {
+          showMiniMsg("trStatus", "warn", "No harmonic tone detections in that range.");
+        } else {
+          showMiniMsg("trStatus", "ok", "Tracked " + trackRows.length + " points (green path on sphere).");
+        }
+      })
+      .catch(function (err) { showMiniMsg("trStatus", "err", "Tracker failed: " + err.message); })
+      .finally(function () { $("trRunBtn").disabled = false; });
+  };
+
+  /* ---- R7.5: Narrow-band tone presence ---- */
+  function drawPresencePlot() {
+    var wrap = $("prPlotWrap");
+    if (!wrap) return;
+    if (!presenceResult || !presenceResult.rows || presenceResult.rows.length === 0) {
+      wrap.style.display = "none";
+      return;
+    }
+    wrap.style.display = "flex";
+    var rows = presenceResult.rows;
+    var thresh = (presenceResult.params && presenceResult.params.threshold_db) || 12;
+    $("prCountLbl").textContent = (presenceResult.intervals ? presenceResult.intervals.length : 0) + " intervals";
+
+    var c = $("prPlot");
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    var w = c.clientWidth, h = c.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(h * dpr);
+    }
+    var x = c.getContext("2d");
+    x.setTransform(dpr, 0, 0, dpr, 0, 0);
+    x.fillStyle = "#0a0f14";
+    x.fillRect(0, 0, w, h);
+
+    var t0 = rows[0].t_s, t1 = rows[rows.length - 1].t_s;
+    var tSpan = Math.max(1, t1 - t0);
+    var maxDB = Math.max(thresh + 10, 30);
+    rows.forEach(function (r) { if (r.excess_db > maxDB) maxDB = r.excess_db + 2; });
+
+    var yThr = h - 4 - (thresh / maxDB) * (h - 8);
+    x.strokeStyle = "rgba(255,207,92,.65)";
+    x.setLineDash([3, 3]);
+    x.beginPath();
+    x.moveTo(0, yThr); x.lineTo(w, yThr);
+    x.stroke();
+    x.setLineDash([]);
+
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      var px = ((r.t_s - t0) / tSpan) * w;
+      var bw = Math.max(1, w / rows.length);
+      var clamped = Math.max(0, r.excess_db);
+      var barH = (clamped / maxDB) * (h - 8);
+      x.fillStyle = r.on ? "#5ce09e" : "#2e5266";
+      x.fillRect(px, h - 4 - barH, bw, barH);
+    }
+  }
+
+  $("prPlot").addEventListener("pointerdown", function (e) {
+    if (!presenceResult || !presenceResult.rows || presenceResult.rows.length === 0) return;
+    var r = this.getBoundingClientRect();
+    var u = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    var rows = presenceResult.rows;
+    var t0 = rows[0].t_s, t1 = rows[rows.length - 1].t_s;
+    seekTo(t0 + u * (t1 - t0));
+  });
+
+  function renderPresenceResults() {
+    drawPresencePlot();
+    drawStrip();
+    drawSpecStrip();
+    var box = $("prList");
+    if (!box) return;
+    box.innerHTML = "";
+    if (!presenceResult || !presenceResult.intervals || presenceResult.intervals.length === 0) return;
+    var p = presenceResult.params || {};
+    var exLo = Math.max(0, Math.round((p.center_hz || 1880) - (p.half_band_hz || 25)));
+    var exHi = Math.round((p.center_hz || 1880) + (p.half_band_hz || 25));
+
+    presenceResult.intervals.forEach(function (iv) {
+      var row = document.createElement("div");
+      row.className = "ivRow";
+      var effAz = R7.applySwapAz(iv.az_deg, flip < 0);
+      var clkTxt = fmtClock(iv.from_s);
+      var line = document.createElement("div");
+      line.textContent = mmss(iv.from_s) + "–" + mmss(iv.to_s) + " (" + iv.duration_s.toFixed(0) + " s)" +
+        (clkTxt ? " · " + clkTxt : "") + " · " + Math.round(iv.median_hz) + " Hz · +" + iv.peak_db.toFixed(1) + " dB";
+      var line2 = document.createElement("div");
+      line2.style.color = "var(--dim)";
+      line2.textContent = "DOA: " + formatAzEl(effAz, iv.el_deg);
+
+      var btns = document.createElement("div");
+      btns.className = "seg";
+      var jBtn = document.createElement("button");
+      jBtn.type = "button"; jBtn.textContent = "Jump";
+      jBtn.onclick = function () { seekTo(iv.from_s); };
+      var aBtn = document.createElement("button");
+      aBtn.type = "button"; aBtn.textContent = "Aim beam";
+      aBtn.onclick = function () { aimBeamMic(iv.az_deg, iv.el_deg); seekTo(iv.from_s); };
+      var exBtn = document.createElement("button");
+      exBtn.type = "button"; exBtn.textContent = "Exclude in tracker";
+      exBtn.onclick = function () {
+        var band = exLo + "-" + exHi;
+        var cur = $("trExclude").value.trim();
+        if (cur.indexOf(band) < 0) {
+          $("trExclude").value = cur ? cur + ", " + band : band;
+        }
+        showMiniMsg("trStatus", "info", "Added " + band + " Hz to tracker exclude bands.");
+      };
+      btns.appendChild(jBtn);
+      btns.appendChild(aBtn);
+      btns.appendChild(exBtn);
+
+      row.appendChild(line);
+      row.appendChild(line2);
+      row.appendChild(btns);
+      box.appendChild(row);
+    });
+  }
+
+  $("prClearBtn").onclick = function () {
+    presenceResult = null;
+    renderPresenceResults();
+    showMiniMsg("prStatus", "", "");
+  };
+  $("prRunBtn").onclick = function () {
+    var center = parseFloat($("prCenter").value);
+    var half = parseFloat($("prHalf").value);
+    var thresh = parseFloat($("prThresh").value);
+    var gapRaw = parseInt($("prGap").value, 10);
+    var fromS = parseFloat($("prFrom").value) || 0;
+    var toS = parseFloat($("prTo").value) || 0;
+    if (!isFinite(center) || center <= 0) {
+      showMiniMsg("prStatus", "err", "Enter a positive center frequency in Hz.");
+      return;
+    }
+    var payload = {
+      session_id: sessionID,
+      center_hz: center,
+      half_band_hz: isFinite(half) ? half : 25,
+      threshold_db: isFinite(thresh) ? thresh : 12,
+      from_s: fromS,
+      to_s: toS,
+      merge_gap_s: isFinite(gapRaw) ? (gapRaw === 0 ? -1 : gapRaw) : 2
+    };
+    var wantSession = sessionID;
+    $("prRunBtn").disabled = true;
+    showMiniMsg("prStatus", "info", "Scanning narrow-band tone presence…");
+    fetch("/api/presence", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (sessionID !== wantSession) return;
+        if (!res.ok) { showMiniMsg("prStatus", "err", res.body.error || "Tone presence scan failed."); return; }
+        presenceResult = res.body;
+        renderPresenceResults();
+        var nIv = (presenceResult.intervals && presenceResult.intervals.length) || 0;
+        if (nIv === 0) {
+          showMiniMsg("prStatus", "warn", "No tone intervals above +" + payload.threshold_db + " dB.");
+        } else {
+          showMiniMsg("prStatus", "ok", "Found " + nIv + " tone interval" + (nIv === 1 ? "" : "s") + " (highlighted in green on timeline).");
+        }
+      })
+      .catch(function (err) { showMiniMsg("prStatus", "err", "Tone scan failed: " + err.message); })
+      .finally(function () { $("prRunBtn").disabled = false; });
+  };
+
+  /* ---- R7.6: Clock sync, heading & orientation ---- */
+  function updateCompass3D() {
+    if (headingDeg === null || !isFinite(headingDeg)) {
+      compassGroup.visible = false;
+      markDirty();
+      return;
+    }
+    var radius = 1.24;
+    compassSprites.forEach(function (cs) {
+      var effAzRad = (headingDeg - cs.deg) * Math.PI / 180;
+      cs.sprite.position.set(Math.cos(effAzRad) * radius, Math.sin(effAzRad) * radius, 0);
+    });
+    compassGroup.visible = true;
+    markDirty();
+  }
+
+  function updateOriNote() {
+    var el = $("oriNote");
+    if (!el) return;
+    var parts = [];
+    if (headingDeg !== null) {
+      parts.push("Heading: " + headingDeg.toFixed(1) + "° CW from N (" + R7.cardinal16(headingDeg) + ").");
+    } else {
+      parts.push("Heading: unset (bearings relative to mic front).");
+    }
+    parts.push(flip < 0 ? "Front/back swapped (180° Z rotation)." : "Normal mic orientation.");
+    el.textContent = parts.join(" ");
+  }
+
+  function populateSyncSelect(sel, preferredID) {
+    sel.innerHTML = "";
+    var empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = markersList.length === 0 ? "(drop markers first)" : "— choose marker —";
+    sel.appendChild(empty);
+    markersList.forEach(function (mk) {
+      var o = document.createElement("option");
+      o.value = mk.id;
+      o.textContent = mk.label + " (" + mk.time_s.toFixed(1) + " s)";
+      sel.appendChild(o);
+    });
+    if (preferredID && markersList.some(function (m) { return m.id === preferredID; })) {
+      sel.value = preferredID;
+    }
+  }
+
+  function updateSyncUI() {
+    var hint = $("syncHint");
+    if (hint) {
+      if (recorderClockStr) {
+        hint.textContent = "Recorder header time: " + recorderClockStr + " (untrusted — recorder clocks drift; verify against two independent events before trusting).";
+      } else {
+        hint.textContent = "No recorder clock metadata in WAV header. Use two independent events to verify clock sync.";
+      }
+    }
+    $("clockStartInput").value = clockStartStr || "";
+    $("headingInput").value = headingDeg !== null ? String(headingDeg) : "";
+    $("swapSyncChk").checked = flip < 0;
+
+    var selA = $("syncMkA"), selB = $("syncMkB");
+    var prevA = selA.value, prevB = selB.value;
+    populateSyncSelect(selA, prevA || (markersList[0] ? markersList[0].id : ""));
+    populateSyncSelect(selB, prevB || (markersList[1] ? markersList[1].id : ""));
+    updateSyncPreview();
+  }
+
+  var pendingSyncStart = "";
+  function updateSyncPreview() {
+    var box = $("syncPreview");
+    var applyBtn = $("syncApplyBtn");
+    pendingSyncStart = "";
+    applyBtn.disabled = true;
+
+    var idA = $("syncMkA").value;
+    var idB = $("syncMkB").value;
+    var mkA = markersList.find(function (m) { return m.id === idA; });
+    var mkB = markersList.find(function (m) { return m.id === idB; });
+    var tA = $("syncTimeA").value.trim();
+    var tB = $("syncTimeB").value.trim();
+
+    if (!mkA || !tA) {
+      box.style.display = "none";
+      box.textContent = "";
+      return;
+    }
+    if (!mkB || mkA.id === mkB.id) {
+      box.style.display = "block";
+      box.textContent = "Select two distinct markers (Marker A and Marker B) so you can cross-check the sync.";
+      return;
+    }
+    var res = R7.computeTwoMarkerSync(mkA.time_s, tA, mkB.time_s, tB);
+    box.style.display = "block";
+    if (!res.ok) {
+      box.textContent = res.error;
+      return;
+    }
+    pendingSyncStart = res.clockStart;
+    var msg = "Derived start: " + res.clockStart + "\n" +
+      "Marker B (" + mkB.label + " @ " + mkB.time_s.toFixed(1) + " s) predicts: " + res.markerBPredicted;
+    if (res.markerBDiffS !== null) {
+      var absD = Math.abs(res.markerBDiffS);
+      msg += " (Δ " + (res.markerBDiffS >= 0 ? "+" : "") + res.markerBDiffS.toFixed(1) + " s vs " + tB + ")";
+      if (absD > 2) msg += " — check mismatch!";
+    }
+    box.textContent = msg;
+    applyBtn.disabled = !$("syncConfirmChk").checked;
+  }
+
+  ["syncMkA", "syncMkB", "syncTimeA", "syncTimeB", "syncConfirmChk"].forEach(function (id) {
+    $(id).addEventListener("input", updateSyncPreview);
+    $(id).addEventListener("change", updateSyncPreview);
+  });
+
+  function setClockStart(str) {
+    var trimmed = (str || "").trim();
+    if (!trimmed) {
+      clockStartStr = "";
+      clockStartS = null;
+      markersDoc.settings.clock_start = "";
+      $("clockStartInput").value = "";
+      updateNoteText();
+      renderMarkersUI();
+      sync();
+      saveMarkers("sync");
+      return;
+    }
+    var parsed = R7.parseHMS(trimmed);
+    if (parsed === null) {
+      showMiniMsg("syncStatus", "err", "Clock start must be HH:MM:SS (24-hour, e.g. 06:24:34).");
+      return;
+    }
+    var norm = R7.formatHMS(parsed, false);
+    clockStartStr = norm;
+    clockStartS = R7.parseHMS(norm);
+    markersDoc.settings.clock_start = norm;
+    $("clockStartInput").value = norm;
+    updateNoteText();
+    renderMarkersUI();
+    sync();
+    saveMarkers("sync");
+  }
+
+  $("clockSaveBtn").onclick = function () { setClockStart($("clockStartInput").value); };
+  $("clockClearBtn").onclick = function () { setClockStart(""); };
+  $("syncApplyBtn").onclick = function () {
+    if (!pendingSyncStart || !$("syncConfirmChk").checked) return;
+    setClockStart(pendingSyncStart);
+  };
+
+  $("headingSaveBtn").onclick = function () {
+    var raw = $("headingInput").value.trim();
+    if (!raw) {
+      headingDeg = null;
+      markersDoc.settings.heading_deg = null;
+    } else {
+      var v = parseFloat(raw);
+      if (!isFinite(v) || v < -360 || v > 360) {
+        showMiniMsg("syncStatus", "err", "Heading must be between -360 and 360 degrees.");
+        return;
+      }
+      var norm = ((v % 360) + 360) % 360;
+      headingDeg = Math.round(norm * 10) / 10;
+      markersDoc.settings.heading_deg = headingDeg;
+      $("headingInput").value = String(headingDeg);
+    }
+    updateCompass3D();
+    updateOriNote();
+    updateListenUI();
+    renderMarkersUI();
+    drawTrackPlots();
+    sync();
+    saveMarkers("sync");
+  };
+  $("headingClearBtn").onclick = function () {
+    headingDeg = null;
+    markersDoc.settings.heading_deg = null;
+    $("headingInput").value = "";
+    updateCompass3D();
+    updateOriNote();
+    updateListenUI();
+    renderMarkersUI();
+    drawTrackPlots();
+    sync();
+    saveMarkers("sync");
+  };
+  $("swapSyncChk").addEventListener("change", function () {
+    setSwapFrontBack(this.checked, true);
+  });
+
+  /* ---- R7.7: Safe export ---- */
+  var lastAutoExpPath = "";
+  function suggestExportPath(kind) {
+    if (!filePath) return "";
+    var sep = filePath.lastIndexOf("/") >= 0 ? "/" : "\\";
+    var idx = filePath.lastIndexOf(sep);
+    var dir = idx >= 0 ? filePath.slice(0, idx) : ".";
+    var base = idx >= 0 ? filePath.slice(idx + 1) : filePath;
+    var dot = base.lastIndexOf(".");
+    var stem = dot > 0 ? base.slice(0, dot) : base;
+    var suffix = ".ambix-export.json";
+    if (kind === "markers_json") suffix = ".markers.json";
+    else if (kind === "markers_md") suffix = ".markers.md";
+    else if (kind === "track_csv") suffix = ".track.csv";
+    else if (kind === "beam_wav") suffix = ".beam.wav";
+    return dir + sep + stem + suffix;
+  }
+
+  function updateDefaultExportPath(forceReplace) {
+    var kind = $("expKind").value;
+    $("expBeamOpts").style.display = kind === "beam_wav" ? "grid" : "none";
+    var cur = $("expPath").value.trim();
+    if (forceReplace || !cur || cur === lastAutoExpPath) {
+      var next = suggestExportPath(kind);
+      lastAutoExpPath = next;
+      $("expPath").value = next;
+    }
+  }
+  $("expKind").addEventListener("change", function () { updateDefaultExportPath(false); });
+
+  $("expRunBtn").onclick = function () {
+    var kind = $("expKind").value;
+    var outPath = $("expPath").value.trim();
+    var force = Boolean($("expForce").checked);
+    if (!outPath) {
+      showMiniMsg("expStatus", "err", "Enter an output file path.");
+      return;
+    }
+    var payload = {
+      session_id: sessionID,
+      kind: kind,
+      path: outPath,
+      force: force
+    };
+    if (kind === "track_csv") {
+      var built = buildTrackPayload();
+      if (!built.ok) { showMiniMsg("expStatus", "err", built.error); return; }
+      payload.track = built.payload;
+    } else if (kind === "beam_wav") {
+      var t0 = parseFloat($("expBeamT0").value);
+      var t1 = parseFloat($("expBeamT1").value);
+      if (!isFinite(t0) || !isFinite(t1) || t1 <= t0) {
+        showMiniMsg("expStatus", "err", "Beam WAV range must have From < To.");
+        return;
+      }
+      var beamReq = {
+        t0: t0,
+        t1: t1,
+        mode: audioMode,
+        az: beamAz,
+        el: beamEl,
+        pattern: beamPattern,
+        hp: audioHp >= 20 ? audioHp : 0
+      };
+      if (audioMatchPitch) {
+        var lo = +$("flo").value, hi = +$("fhi").value;
+        if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
+        beamReq.bp_lo = lo;
+        beamReq.bp_hi = hi;
+      }
+      if (!audioAutoGain) {
+        beamReq.gain_db = audioManualGainDB;
+      }
+      payload.beam = beamReq;
+    }
+
+    var wantSession = sessionID;
+    $("expRunBtn").disabled = true;
+    showMiniMsg("expStatus", "info", "Exporting " + kind + "…");
+    fetch("/api/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    })
+      .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+      .then(function (res) {
+        if (sessionID !== wantSession) return;
+        if (!res.ok) {
+          showMiniMsg("expStatus", "err", res.body.error || "Export failed.");
+          return;
+        }
+        var b = res.body;
+        var extra = b.frames ? (" (" + b.frames.toLocaleString() + " frames)") : (b.rows != null ? (" (" + b.rows + " rows)") : "");
+        showMiniMsg("expStatus", "ok", "Wrote " + b.path + " · " + b.bytes.toLocaleString() + " bytes" + extra);
+      })
+      .catch(function (err) { showMiniMsg("expStatus", "err", "Export failed: " + err.message); })
+      .finally(function () { $("expRunBtn").disabled = false; });
+  };
+
   /* ---- render loop ---- */
   function size() {
     var w = host.clientWidth, h = host.clientHeight;
@@ -1286,6 +2603,9 @@
     U.uPix.value = renderer.getPixelRatio() * Math.max(0.7, h / 800);
     markDirty();
     drawStrip();
+    drawSpecStrip();
+    drawTrackPlots();
+    drawPresencePlot();
   }
   window.addEventListener("resize", size);
 
@@ -1348,6 +2668,17 @@
       beamEl: beamEl,
       beamVisible: beamGroup.visible,
       appliedGainDB: audioAppliedGainDB,
+      markersCount: markersList.length,
+      clockStart: clockStartStr,
+      headingDeg: headingDeg,
+      swapFrontBack: flip < 0,
+      compassVisible: compassGroup.visible,
+      specMode: specMode,
+      specTilesReady: Array.from(specTileCache.values()).filter(function (t) { return t.status === "ready"; }).length,
+      trackCount: trackRows.length,
+      trackVisible: trackGroup.visible,
+      presenceIntervals: (presenceResult && presenceResult.intervals) ? presenceResult.intervals.length : 0,
+      activeToolTab: activeToolTab,
       stats: {
         chunksScheduled: player.stats.chunksScheduled,
         lateChunks: player.stats.lateChunks,

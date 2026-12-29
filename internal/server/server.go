@@ -39,6 +39,8 @@ type Server struct {
 	opts      Options
 	nonce     string
 	renderSem chan struct{}
+	specSem   chan struct{}
+	scanSem   chan struct{}
 
 	openMu  sync.Mutex
 	mu      sync.RWMutex
@@ -68,6 +70,8 @@ func New(opts Options) *Server {
 		opts:      opts,
 		nonce:     makeServerNonce(),
 		renderSem: make(chan struct{}, slots),
+		specSem:   make(chan struct{}, 2),
+		scanSem:   make(chan struct{}, 2),
 	}
 }
 
@@ -243,6 +247,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/analysis/events", s.handleAnalysisEvents)
 	mux.HandleFunc("GET /api/points", s.handlePoints)
 	mux.HandleFunc("GET /api/audio", s.handleAudio)
+	mux.HandleFunc("GET /api/spec/{zoom}/{tile}", s.handleSpecTile)
+	mux.HandleFunc("POST /api/track", s.handleTrack)
+	mux.HandleFunc("POST /api/presence", s.handlePresence)
+	mux.HandleFunc("POST /api/export", s.handleExport)
 	mux.HandleFunc("GET /api/markers", s.handleMarkersGet)
 	mux.HandleFunc("PUT /api/markers", s.handleMarkersPut)
 
