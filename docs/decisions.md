@@ -835,6 +835,78 @@ auditioning remains explicitly open for Matt and R8.2).
     measurement against acoustic output, Bluetooth / 44.1 kHz hardware devices, Firefox/Safari, and Windows runtime
     testing (R8.2).
 
+## R7.1–R7.9 · Find and Mark architecture, bearing/clock conventions, and Fable's R7.9 review
+
+- **Decided (29–30 December 2026, R7.1–R7.9):**
+  - **Spectrogram tile geometry & cache invalidation (`internal/ambi/spec.go`, `internal/server/spec.go`):** W-channel
+    0–12 kHz log-magnitude PNG tiles (512×256 px, zoom 0 = 60 s, zoom 1 = 15 s, zoom 2 = 4 s) rendered on demand by Go
+    and cached in `<cache>/spec/` alongside `range.json`. `range.json` carries a fingerprint of spec version, layout
+    ID/format/tracks, tile geometry, and recording fingerprint; any mismatch clears stale `z*.png` tiles before
+    recomputing the dB range (Fable S9). `specRenderTimeout` is 60 s (> 45 s `specRangeTimeout`, Fable S7).
+  - **Honest mic-relative vs compass bearings and front/back swap (`internal/web/r7_logic.js`, `internal/server/export.go`):**
+    Stored bearings (markers, tracker rows, presence rows) are always mic-relative (`az_mic_deg`). Front/back swap is a
+    pure 180° Z rotation (`applySwapAz`, wrapped into `(-180, 180]` identically in Go and JS, Fable C3) that preserves
+    anticlockwise handedness (`+90°` left -> `-90°` right). Compass heading converts mic-relative CCW azimuth to CW
+    compass degrees (`(heading - effAz) mod 360`) only when a heading is set. Markdown and CSV exports print both
+    `Mic Az (°)` / `az_mic_deg` and `Eff Az (°)` / `az_eff_deg` explicitly (Fable S4).
+  - **Clock sync and untrusted recorder header (`GOTCHAS.md` 7):** `clock_start` is never silently seeded from the
+    recording's `bext` `time` header; instead the UI shows the header time as an explicit "untrusted — click Use header
+    or sync from two markers" hint, and two-marker sync requires checking an explicit confirmation box (which resets on
+    any edit, apply, or file switch, Fable S6). `fmtClock` uses `R7.formatHMS` with day-rollover support (`+1d` after
+    24:00:00, Fable S3).
+  - **Safe exports (`internal/server/export.go`):** `POST /api/export` supports `markers_json`, `markers_md`,
+    `track_csv`, and `beam_wav`. It always refuses the source recording (including symlinks/hard links) and the active
+    `.ambix` cache folder (`403`, even with `force: true`, Fable C5). When `force` is false, both text/JSON exports and
+    streaming `beam_wav` exports (`ambi.RenderToWAVTemp`) place the completed temp file via atomic `os.Link` (falling
+    back to `Lstat` + `Rename` only when hard links are unsupported, Fable S2).
+  - **Narrow-band tone presence (`internal/ambi/presence.go`, `internal/server/track.go`):** 1-second Hann-windowed W
+    FFT (~1 Hz bin spacing) compares target-band peak power against sideband median power; rows with `on: false` omit
+    `az_deg`/`el_deg`/`direct` (pointer fields with `omitempty`, Fable S11), and explicit `0` values for `guard_hz` and
+    `merge_gap_s` are preserved via pointer request fields.
+- **Fable R7.9 Hickey × Armstrong After pass (`r6..e5466ce`) — dispositions:**
+  - **Fixed with automated tests (`go test -race`, `scripts/test_r7_logic.mjs`, `scripts/verify_r7_browser.mjs`):**
+    - **M1 (cross-recording marker clobber):** `PUT /api/markers` now requires `session_id` (`400` if missing, `409` on
+      mismatch) and preserves existing `settings`/`markers` on partial PUTs; `app.js` sends `session_id` on every save.
+    - **S1 (`KeyM` repeat & note-input focus loss):** `KeyM` ignores `e.repeat`; `saveMarkers` no longer rebuilds
+      `#mkList` (preserving focus/caret while typing notes), and marker action buttons resolve by ID.
+    - **S2 (`beam_wav` no-clobber TOCTOU):** added `ambi.RenderToWAVTemp` + shared `placeExportTempFile` using atomic
+      `os.Link` when `!force`.
+    - **S3 (`fmtClock` past 24:00:00):** `fmtClock` now delegates to `R7.formatHMS` (verified across midnight).
+    - **S4 (ambiguous `Az` column under swap):** `markers_md` now writes `Mic Az (°)` + `Eff Az (°)` and `track_csv`
+      writes `az_mic_deg,az_eff_deg`.
+    - **S5 (`track_csv` re-ran tracker / `beam_wav` filter mismatch):** `exportRequest.TrackRows` exports exact
+      on-screen rows without re-running `ambi.Track`, and `beam_wav` uses `effectiveAudioFilters()`.
+    - **S6 (sticky two-marker sync confirmation):** `#syncConfirmChk` resets on any input edit, after apply, and on
+      file switch (verified in browser test).
+    - **S7 (`specRenderTimeout` < `specRangeTimeout` + stuck error tiles):** raised `specRenderTimeout` to 60 s;
+      `app.js` renders visible `"tile err"` indicators, auto-retries up to 3× without unknown query params, and retries
+      errored tiles on zoom/pan/Center.
+    - **S8 (fixed 64-tile cache thrash on ultrawide monitors):** `specTileCache` cap is now
+      `Math.max(64, visibleTiles + 32)`.
+    - **S9 (stale spectrogram cache on layout/geometry change):** `range.json` stores `specCacheFingerprint()` and
+      purges stale `z*.png` tiles on mismatch.
+    - **S10 (track/presence validation & 5xx classification):** `TrackParams.Validate` and `PresenceParams.Validate` run
+      before acquiring `scanSem`; runtime errors return `500`/`503`/`504` via `classifyAudioError`.
+    - **S11 (presence `0` params & fabricated `(0,0,0)` bearings on `on: false`):** pointer fields in `presenceRequest`
+      preserve `0`, and pointer fields in `PresenceRow` omit bearings when `on: false` while still serializing `0°` when
+      `on: true`.
+    - **Actionable consider items fixed:** C3 (identical `(-180, 180]` swap wrapping in Go & JS), C5 (cache-dir export
+      refusal + `#expForce` uncheck after export/open), C6 (`SweepTempFiles()` sweeps orphan `.spec-*.tmp`), C8
+      (`RenderParams.Validate` checks past-EOF -> `400`, `specDragBox` captures pointer + handles `pointercancel`,
+      `#prPlot` scales bars to canvas width, `merge_gap_s` allows `0`).
+  - **Consciously kept / deferred (C1, C2, C4, C7):**
+    - **C1 (in-memory `specRange` single-flight per session):** kept as one `specRangeMu` + disk `range.json` per
+      session; spectrogram range is tiny and deterministic, and concurrent tile requests coalesce cleanly.
+    - **C2 (single-file `app.js` size):** kept as `app.js` + extracted pure modules `player.js` and `r7_logic.js` so
+      zero-build `go:embed` remains simple; revisit splitting further only if a second UI screen is ever added.
+    - **C4 (`presence` single-pass scan without persistent cache):** presence scans take < 1 s on local files and
+      target user-chosen frequency bands; caching per-band results adds invalidation surface without practical gain.
+    - **C7 (`ambix` binary remains single-process per cache dir):** unchanged from R5.1 C2.
+  - **Not verified at R7 close:** R7.8 human-timed 10-minute discovery test (automated Bark Huts verification covers
+    every R7 feature and ground-truth number, while the real human-timed walkthrough on `261206_001.WAV` remains open
+    for Matt).
+
+
 
 
 

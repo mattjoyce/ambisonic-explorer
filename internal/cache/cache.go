@@ -215,23 +215,36 @@ func fallbackSubdirName(absRecordingPath string) string {
 }
 
 // SweepTempFiles removes orphan *.tmp* files left behind inside the cache
-// folder by a previous hard kill (Fable R2.6 deferred A4). It never touches
-// points.bin, meta.json, markers.json, or spec/.
+// folder (and spec/ subfolder) by a previous hard kill (Fable R2.6 deferred A4,
+// R7.9 C6). It never touches points.bin, meta.json, markers.json, or completed
+// spectrogram PNG tiles.
 func (f Folder) SweepTempFiles() {
 	entries, err := os.ReadDir(f.Dir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	if err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasPrefix(name, "points.bin.tmp") ||
+				strings.HasPrefix(name, "meta.json.tmp") ||
+				strings.HasPrefix(name, "markers.json.tmp") ||
+				strings.HasPrefix(name, ".ambix-probe-") {
+				_ = os.Remove(filepath.Join(f.Dir, name))
+			}
 		}
-		name := e.Name()
-		if strings.HasPrefix(name, "points.bin.tmp") ||
-			strings.HasPrefix(name, "meta.json.tmp") ||
-			strings.HasPrefix(name, "markers.json.tmp") ||
-			strings.HasPrefix(name, ".ambix-probe-") {
-			_ = os.Remove(filepath.Join(f.Dir, name))
+	}
+	specDir := f.SpecDir()
+	specEntries, err := os.ReadDir(specDir)
+	if err == nil {
+		for _, e := range specEntries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasPrefix(name, ".spec-") && strings.HasSuffix(name, ".tmp") {
+				_ = os.Remove(filepath.Join(specDir, name))
+			}
 		}
 	}
 }

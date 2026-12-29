@@ -46,16 +46,16 @@ type trackResponse struct {
 }
 
 type presenceRequest struct {
-	SessionID    string  `json:"session_id,omitempty"`
-	CenterHz     float64 `json:"center_hz"`
-	HalfBandHz   float64 `json:"half_band_hz,omitempty"`
-	GuardHz      float64 `json:"guard_hz,omitempty"`
-	SideBandHz   float64 `json:"side_band_hz,omitempty"`
-	ThresholdDB  float64 `json:"threshold_db,omitempty"`
-	FromS        float64 `json:"from_s,omitempty"`
-	ToS          float64 `json:"to_s,omitempty"`
-	MergeGapS    int     `json:"merge_gap_s,omitempty"`
-	MinDurationS int     `json:"min_duration_s,omitempty"`
+	SessionID    string   `json:"session_id,omitempty"`
+	CenterHz     float64  `json:"center_hz"`
+	HalfBandHz   *float64 `json:"half_band_hz,omitempty"`
+	GuardHz      *float64 `json:"guard_hz,omitempty"`
+	SideBandHz   *float64 `json:"side_band_hz,omitempty"`
+	ThresholdDB  *float64 `json:"threshold_db,omitempty"`
+	FromS        float64  `json:"from_s,omitempty"`
+	ToS          float64  `json:"to_s,omitempty"`
+	MergeGapS    *int     `json:"merge_gap_s,omitempty"`
+	MinDurationS *int     `json:"min_duration_s,omitempty"`
 }
 
 type presenceResponse struct {
@@ -140,6 +140,9 @@ func buildTrackParams(info ambi.Info, req trackRequest) (ambi.TrackParams, error
 	if math.IsNaN(p.From) || math.IsInf(p.From, 0) || math.IsNaN(p.To) || math.IsInf(p.To, 0) {
 		return ambi.TrackParams{}, errors.New("t0 and t1 must be finite numbers")
 	}
+	if err := p.Validate(info); err != nil {
+		return ambi.TrackParams{}, err
+	}
 	return p, nil
 }
 
@@ -159,14 +162,41 @@ func (s *Server) runTrackScan(reqCtx context.Context, sess *session, params ambi
 
 	rows, err := ambi.Track(scanCtx, sess.reader, sess.layout, params)
 	if err != nil {
-		if reqCtx.Err() == nil && sess.audioCtx.Err() == nil && scanCtx.Err() == nil {
-			// Validation errors from Track (e.g., range too short or invalid f0 band) are 400.
-			return nil, http.StatusBadRequest, err.Error()
-		}
 		st, msg := classifyAudioError(reqCtx, sess.audioCtx, scanCtx, err, "could not run tone tracker")
 		return nil, st, msg
 	}
 	return rows, http.StatusOK, ""
+}
+
+func buildPresenceParams(info ambi.Info, req presenceRequest) (ambi.PresenceParams, error) {
+	p := ambi.DefaultPresenceParams(req.CenterHz)
+	p.FromS = req.FromS
+	p.ToS = req.ToS
+	if req.HalfBandHz != nil {
+		p.HalfBandHz = *req.HalfBandHz
+	}
+	if req.GuardHz != nil {
+		p.GuardHz = *req.GuardHz
+	}
+	if req.SideBandHz != nil {
+		p.SideBandHz = *req.SideBandHz
+	}
+	if req.ThresholdDB != nil {
+		p.ThresholdDB = *req.ThresholdDB
+	}
+	if req.MergeGapS != nil {
+		p.MergeGapS = *req.MergeGapS
+	}
+	if req.MinDurationS != nil {
+		if *req.MinDurationS < 1 {
+			return ambi.PresenceParams{}, errors.New("min_duration_s must be at least 1")
+		}
+		p.MinDurationS = *req.MinDurationS
+	}
+	if err := p.Validate(info); err != nil {
+		return ambi.PresenceParams{}, err
+	}
+	return p, nil
 }
 
 func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
@@ -187,16 +217,10 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	params := ambi.PresenceParams{
-		CenterHz:     req.CenterHz,
-		HalfBandHz:   req.HalfBandHz,
-		GuardHz:      req.GuardHz,
-		SideBandHz:   req.SideBandHz,
-		ThresholdDB:  req.ThresholdDB,
-		FromS:        req.FromS,
-		ToS:          req.ToS,
-		MergeGapS:    req.MergeGapS,
-		MinDurationS: req.MinDurationS,
+	params, err := buildPresenceParams(sess.info, req)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 
 	res, status, msg := s.runPresenceScan(r.Context(), sess, params)
@@ -230,9 +254,6 @@ func (s *Server) runPresenceScan(reqCtx context.Context, sess *session, params a
 
 	res, err := ambi.Presence(scanCtx, sess.reader, sess.layout, params, 0)
 	if err != nil {
-		if reqCtx.Err() == nil && sess.audioCtx.Err() == nil && scanCtx.Err() == nil {
-			return ambi.PresenceResult{}, http.StatusBadRequest, err.Error()
-		}
 		st, msg := classifyAudioError(reqCtx, sess.audioCtx, scanCtx, err, "could not run tone presence scan")
 		return ambi.PresenceResult{}, st, msg
 	}

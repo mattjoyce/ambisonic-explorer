@@ -16,8 +16,9 @@ import (
 
 const (
 	specRangeTimeout  = 45 * time.Second
-	specRenderTimeout = 30 * time.Second
+	specRenderTimeout = 60 * time.Second
 	specWriteDeadline = 15 * time.Second
+	specCacheVersion  = 1
 )
 
 type cachedSpecRange struct {
@@ -198,12 +199,30 @@ func (s *session) ensureSpecRange(waitCtx context.Context) (ambi.SpecRange, erro
 	}
 }
 
+func (s *session) specCacheFingerprint() string {
+	return fmt.Sprintf("v%d:%s:%s:%s:%dx%d:%.0f:%d:%.0f:%.0f:%d:%s:%s",
+		specCacheVersion,
+		s.layout.ID,
+		s.layout.Format,
+		strings.Join(s.layout.Tracks, ","),
+		s.specLayout.WidthPx,
+		s.specLayout.HeightPx,
+		s.specLayout.MaxHz,
+		s.specLayout.FFTSize,
+		ambi.SpecZoom0Seconds,
+		ambi.SpecZoom1Seconds,
+		s.fp.Size,
+		s.fp.HeadSHA256,
+		s.fp.TailSHA256,
+	)
+}
+
 func (s *session) runSpecRangeWorker(call *specRangeCall) {
 	defer s.release()
 
 	specDir := s.folder.SpecDir()
 	rangePath := filepath.Join(specDir, "range.json")
-	fpKey := fmt.Sprintf("%d:%s:%s", s.fp.Size, s.fp.HeadSHA256, s.fp.TailSHA256)
+	fpKey := s.specCacheFingerprint()
 	if b, err := os.ReadFile(rangePath); err == nil { //nolint:gosec // G304: cache-internal file
 		var saved cachedSpecRange
 		if json.Unmarshal(b, &saved) == nil && saved.Fingerprint == fpKey && saved.Range.MaxDB > saved.Range.MinDB {

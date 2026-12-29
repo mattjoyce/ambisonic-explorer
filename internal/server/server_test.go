@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -260,7 +261,7 @@ func TestAnalysisSSEPointsRangeAndRebuildPreservesMarkers(t *testing.T) {
 	}
 
 	// Save markers via PUT /api/markers, then re-analyse with f_hi_hz=5600 and confirm markers survive.
-	markersBody := `{"version":1,"settings":{"clock_start":"06:24:34"},"markers":[{"id":"m1","time_s":14.2,"label":"Pass"}]}`
+	markersBody := fmt.Sprintf(`{"session_id":%q,"version":1,"settings":{"clock_start":"06:24:34"},"markers":[{"id":"m1","time_s":14.2,"label":"Pass"}]}`, fileResp.SessionID)
 	putReq, err := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers", strings.NewReader(markersBody))
 	if err != nil {
 		t.Fatal(err)
@@ -390,7 +391,8 @@ func TestMarkersRaceValidationAndProtection(t *testing.T) {
 	}
 
 	srv, ts := newTestServer(t)
-	if _, err := srv.Open(rec, ""); err != nil {
+	opened, err := srv.Open(rec, "")
+	if err != nil {
 		t.Fatal(err)
 	}
 	_ = waitReady(t, ts.URL)
@@ -399,11 +401,11 @@ func TestMarkersRaceValidationAndProtection(t *testing.T) {
 	badBodies := []string{
 		`null`,
 		`{}`,
-		`{"version":99,"markers":[]}`,
-		`{"version":1,"settings":{"clock_start":"banana"},"markers":[]}`,
-		`{"version":1,"settings":{"heading_deg":99999},"markers":[]}`,
-		`{"version":1,"markers":[{"id":"a","time_s":1e300,"label":"x"}]}`,
-		`{"version":1,"markers":[{"id":"a","time_s":1,"label":"x"},{"id":"a","time_s":2,"label":"y"}]}`,
+		fmt.Sprintf(`{"session_id":%q,"version":99,"markers":[]}`, opened.SessionID),
+		fmt.Sprintf(`{"session_id":%q,"version":1,"settings":{"clock_start":"banana"},"markers":[]}`, opened.SessionID),
+		fmt.Sprintf(`{"session_id":%q,"version":1,"settings":{"heading_deg":99999},"markers":[]}`, opened.SessionID),
+		fmt.Sprintf(`{"session_id":%q,"version":1,"markers":[{"id":"a","time_s":1e300,"label":"x"}]}`, opened.SessionID),
+		fmt.Sprintf(`{"session_id":%q,"version":1,"markers":[{"id":"a","time_s":1,"label":"x"},{"id":"a","time_s":2,"label":"y"}]}`, opened.SessionID),
 	}
 	for _, body := range badBodies {
 		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers", strings.NewReader(body))
@@ -433,7 +435,7 @@ func TestMarkersRaceValidationAndProtection(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			body := `{"version":1,"settings":{"clock_start":"06:24:34"},"markers":[{"id":"m1","time_s":5.0,"label":"ok"}]}`
+			body := fmt.Sprintf(`{"session_id":%q,"version":1,"settings":{"clock_start":"06:24:34"},"markers":[{"id":"m1","time_s":5.0,"label":"ok"}]}`, opened.SessionID)
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			resp, err := http.DefaultClient.Do(req)
@@ -465,7 +467,8 @@ func TestNewerMarkersVersionProtectedOnOpenAndPut(t *testing.T) {
 
 	srv, ts := newTestServer(t)
 	// S3: opening with explicit layout must NOT rewrite a version 7 markers.json.
-	if _, err := srv.Open(rec, "h3vr-a-upright"); err != nil {
+	opened, err := srv.Open(rec, "h3vr-a-upright")
+	if err != nil {
 		t.Fatal(err)
 	}
 	_ = waitReady(t, ts.URL)
@@ -477,7 +480,7 @@ func TestNewerMarkersVersionProtectedOnOpenAndPut(t *testing.T) {
 
 	// PUT /api/markers must return 409 Conflict instead of overwriting.
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers",
-		strings.NewReader(`{"version":1,"markers":[]}`))
+		strings.NewReader(fmt.Sprintf(`{"session_id":%q,"version":1,"markers":[]}`, opened.SessionID)))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -493,12 +496,13 @@ func TestOriginMustMatchServerPort(t *testing.T) {
 	dir := t.TempDir()
 	rec := copyFixture(t, dir, "orig.wav")
 	srv, ts := newTestServer(t)
-	if _, err := srv.Open(rec, ""); err != nil {
+	opened, err := srv.Open(rec, "")
+	if err != nil {
 		t.Fatal(err)
 	}
 	_ = waitReady(t, ts.URL)
 
-	body := `{"version":1,"markers":[]}`
+	body := fmt.Sprintf(`{"session_id":%q,"version":1,"markers":[]}`, opened.SessionID)
 	// Different loopback port must be rejected (S5).
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut, ts.URL+"/api/markers", strings.NewReader(body))
 	req.Header.Set("Origin", "http://localhost:3000")

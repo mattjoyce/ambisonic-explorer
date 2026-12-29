@@ -57,8 +57,15 @@ func TestPresenceDetectsPulsedToneAndBearing(t *testing.T) {
 		t.Fatalf("rows len = %d / %d, want %d", len(res1.Rows), len(res4.Rows), durS)
 	}
 	for i := range res1.Rows {
-		if res1.Rows[i] != res4.Rows[i] {
-			t.Fatalf("row %d differs across workers: %+v vs %+v", i, res1.Rows[i], res4.Rows[i])
+		r1, r4 := res1.Rows[i], res4.Rows[i]
+		if r1.TimeS != r4.TimeS || r1.ExcessDB != r4.ExcessDB || r1.PeakHz != r4.PeakHz || r1.On != r4.On {
+			t.Fatalf("row %d differs across workers: %+v vs %+v", i, r1, r4)
+		}
+		if (r1.AzDeg == nil) != (r4.AzDeg == nil) || (r1.AzDeg != nil && *r1.AzDeg != *r4.AzDeg) {
+			t.Fatalf("row %d AzDeg differs across workers", i)
+		}
+		if !r1.On && (r1.AzDeg != nil || r1.ElDeg != nil || r1.Direct != nil) {
+			t.Fatalf("off row %d should omit bearing fields, got %+v", i, r1)
 		}
 	}
 	if len(res1.Intervals) != 2 {
@@ -74,8 +81,8 @@ func TestPresenceDetectsPulsedToneAndBearing(t *testing.T) {
 	if math.Abs(iv0.MedianHz-toneHz) > 12.0 {
 		t.Fatalf("median Hz = %.1f, want ~%.1f", iv0.MedianHz, toneHz)
 	}
-	if res1.Rows[3].Direct < 0.9 {
-		t.Fatalf("directness during clean plane wave = %.3f, want >= 0.9", res1.Rows[3].Direct)
+	if res1.Rows[3].Direct == nil || *res1.Rows[3].Direct < 0.9 {
+		t.Fatalf("directness during clean plane wave = %v, want >= 0.9", res1.Rows[3].Direct)
 	}
 }
 

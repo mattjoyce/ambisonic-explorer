@@ -304,9 +304,10 @@ func (s *Server) handleMarkersGet(w http.ResponseWriter, _ *http.Request) {
 }
 
 type markersPutRequest struct {
-	Version  *int                `json:"version"`
-	Settings *cache.FileSettings `json:"settings"`
-	Markers  *[]cache.Marker     `json:"markers"`
+	SessionID string              `json:"session_id"`
+	Version   *int                `json:"version"`
+	Settings  *cache.FileSettings `json:"settings"`
+	Markers   *[]cache.Marker     `json:"markers"`
 }
 
 func (s *Server) handleMarkersPut(w http.ResponseWriter, r *http.Request) {
@@ -326,33 +327,32 @@ func (s *Server) handleMarkersPut(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "markers request body must be a JSON object, not null")
 		return
 	}
-	if req.Version == nil && req.Settings == nil && req.Markers == nil {
-		writeJSONError(w, http.StatusBadRequest, "markers request body is empty: include settings or markers to save")
+	wantSession := strings.TrimSpace(req.SessionID)
+	if wantSession == "" {
+		writeJSONError(w, http.StatusBadRequest, "markers request must include session_id")
 		return
 	}
-	m := cache.MarkersData{
-		Version: cache.MarkersVersion,
-		Markers: []cache.Marker{},
+	if wantSession != sess.id {
+		writeJSONError(w, http.StatusConflict, "recording changed: reload before saving markers")
+		return
 	}
-	if req.Version != nil {
-		m.Version = *req.Version
-		if m.Version == 0 {
-			m.Version = cache.MarkersVersion
-		}
-	}
-	if req.Settings != nil {
-		m.Settings = *req.Settings
-	}
-	if req.Markers != nil && *req.Markers != nil {
-		m.Markers = *req.Markers
-	}
-	if err := cache.ValidateMarkers(m); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+	if req.Version == nil && req.Settings == nil && req.Markers == nil {
+		writeJSONError(w, http.StatusBadRequest, "markers request body is empty: include settings or markers to save")
 		return
 	}
 
 	sess.markersMu.Lock()
 	defer sess.markersMu.Unlock()
+
+	sess.mu.RLock()
+	cur := sess.markers
+	sess.mu.RUnlock()
+
+	m := mergeMarkersPut(cur, req)
+	if err := cache.ValidateMarkers(m); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	if err := sess.folder.SaveMarkers(m); err != nil {
 		if errors.Is(err, cache.ErrNewerMarkersVersion) {
@@ -367,6 +367,37 @@ func (s *Server) handleMarkersPut(w http.ResponseWriter, r *http.Request) {
 	sess.markersErr = nil
 	sess.mu.Unlock()
 	writeJSON(w, http.StatusOK, m)
+}
+
+func mergeMarkersPut(cur cache.MarkersData, req *markersPutRequest) cache.MarkersData {
+	m := cache.MarkersData{
+		Version:  cur.Version,
+		Settings: cur.Settings,
+		Markers:  cur.Markers,
+	}
+	if m.Version == 0 {
+		m.Version = cache.MarkersVersion
+	}
+	if m.Markers == nil {
+		m.Markers = []cache.Marker{}
+	}
+	if req.Version != nil {
+		m.Version = *req.Version
+		if m.Version == 0 {
+			m.Version = cache.MarkersVersion
+		}
+	}
+	if req.Settings != nil {
+		m.Settings = *req.Settings
+	}
+	if req.Markers != nil {
+		if *req.Markers == nil {
+			m.Markers = []cache.Marker{}
+		} else {
+			m.Markers = *req.Markers
+		}
+	}
+	return m
 }
 
 func parseOptionalFloat(raw string, def float64) (float64, error) {

@@ -319,9 +319,13 @@ func planRender(ctx context.Context, r *Reader, l Layout, p RenderParams) (*rend
 }
 
 // Validate checks that p's audio rendering parameters (mode, beam angles,
-// pattern, filter cutoffs, gain, limiter) are valid for info.
+// pattern, filter cutoffs, gain, limiter) and time range are valid for info.
 func (p RenderParams) Validate(info Info) error {
-	return p.check(info)
+	if err := p.check(info); err != nil {
+		return err
+	}
+	_, _, err := renderSampleRange(info, p.From, p.To)
+	return err
 }
 
 // Render mixes, filters, gains and limits [p.From, p.To] into 16-bit PCM in
@@ -396,44 +400,8 @@ func RenderFrames(ctx context.Context, r *Reader, l Layout, p RenderParams, star
 // rendering starts so an unwritable output path fails immediately, and removed
 // if the render fails or is cancelled.
 func RenderToWAV(ctx context.Context, r *Reader, l Layout, p RenderParams, path string) (RenderStats, error) {
-	ch, err := l.capsuleChannels()
+	tmpPath, stats, err := RenderToWAVTemp(ctx, r, l, p, filepath.Dir(path), filepath.Base(path)+".tmp*")
 	if err != nil {
-		return RenderStats{}, err
-	}
-	info := r.Info()
-	if err := p.check(info); err != nil {
-		return RenderStats{}, err
-	}
-	startSample, endSample, err := renderSampleRange(info, p.From, p.To)
-	if err != nil {
-		return RenderStats{}, err
-	}
-	nCh := modeChannels(p.Mode)
-	totalSamples := (endSample - startSample) * int64(nCh)
-	if totalSamples > maxRIFFSamples {
-		return RenderStats{}, errors.New("rendered audio exceeds 4 GB RIFF WAV limit: render a shorter range")
-	}
-	tmp, err := createWAVTemp(path)
-	if err != nil {
-		return RenderStats{}, err
-	}
-	tmpPath := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-	}
-	rp, err := finalizeRenderPlan(ctx, r, l, p, ch, info, startSample, endSample, nCh)
-	if err != nil {
-		cleanup()
-		return RenderStats{}, err
-	}
-	stats, err := writeStreamedWAV(ctx, tmp, r, rp, p, totalSamples)
-	if err != nil {
-		cleanup()
-		return RenderStats{}, err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
 		return RenderStats{}, err
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
@@ -443,8 +411,60 @@ func RenderToWAV(ctx context.Context, r *Reader, l Layout, p RenderParams, path 
 	return stats, nil
 }
 
-func createWAVTemp(path string) (*os.File, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
+// RenderToWAVTemp streams [p.From, p.To] into a synced, closed temporary WAV
+// file in dir matching pattern and returns its path. On error the temporary
+// file is removed. Callers that need atomic no-clobber placement (e.g.,
+// os.Link) can place the returned file and remove it on failure.
+func RenderToWAVTemp(ctx context.Context, r *Reader, l Layout, p RenderParams, dir, pattern string) (string, RenderStats, error) {
+	ch, err := l.capsuleChannels()
+	if err != nil {
+		return "", RenderStats{}, err
+	}
+	info := r.Info()
+	if err := p.check(info); err != nil {
+		return "", RenderStats{}, err
+	}
+	startSample, endSample, err := renderSampleRange(info, p.From, p.To)
+	if err != nil {
+		return "", RenderStats{}, err
+	}
+	nCh := modeChannels(p.Mode)
+	totalSamples := (endSample - startSample) * int64(nCh)
+	if totalSamples > maxRIFFSamples {
+		return "", RenderStats{}, errors.New("rendered audio exceeds 4 GB RIFF WAV limit: render a shorter range")
+	}
+	tmp, err := createWAVTempIn(dir, pattern)
+	if err != nil {
+		return "", RenderStats{}, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	rp, err := finalizeRenderPlan(ctx, r, l, p, ch, info, startSample, endSample, nCh)
+	if err != nil {
+		cleanup()
+		return "", RenderStats{}, err
+	}
+	stats, err := writeStreamedWAV(ctx, tmp, r, rp, p, totalSamples)
+	if err != nil {
+		cleanup()
+		return "", RenderStats{}, err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return "", RenderStats{}, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", RenderStats{}, err
+	}
+	return tmpPath, stats, nil
+}
+
+func createWAVTempIn(dir, pattern string) (*os.File, error) {
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return nil, fmt.Errorf("create WAV temp file: %w", err)
 	}

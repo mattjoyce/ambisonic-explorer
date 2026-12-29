@@ -368,6 +368,49 @@ recorded in `docs/decisions.md`.
 **Not checked.** Human ear listening audition in a headed browser, hardware `outputLatency` vs physical speaker output,
 Bluetooth / 44.1 kHz hardware devices, Firefox/Safari, and Windows runtime (R8.2).
 
+## 30 December 2026: R7 closed (find and mark — Milestone M3)
+
+**Built.**
+- R7.1–R7.2: On-demand W-channel spectrogram PNG tiles (`internal/ambi/spec.go`, `internal/server/spec.go`, cached in
+  `<cache>/spec/` with fingerprinted `range.json`, zoom 0/1/2 = 60 s / 15 s / 4 s) and interactive spectrogram strip in
+  `internal/web/app.js` with wheel zoom, pan, click-to-seek, 2D drag box setting both time range and pitch filter, and
+  visible error/retry handling.
+- R7.3: Markers (`M` shortcut, click/edit notes, jump buttons, activity-strip ticks, `markers.json` persistence guarded
+  by `session_id` + partial-PUT merge).
+- R7.4: Harmonic tone tracker panel (`POST /api/track`) drawing the 3D bearing path on the sphere and synchronised
+  azimuth + `f0` plots with exclude bands and click-to-seek.
+- R7.5: Narrow-band tone presence detector (`internal/ambi/presence.go`, `POST /api/presence`) scanning 1-second windows
+  for steady narrow-band peaks (such as Bark Huts's 1.88 kHz tone), reporting merged on-intervals, excess dB, and mean
+  bearing while omitting bearings on `on: false` seconds.
+- R7.6: Clock start time (explicitly warning that the recorder's `bext` clock is untrusted, with a two-marker sync
+  calculator + confirmation guard), compass heading offset (mic-relative CCW -> CW compass degrees), and front/back
+  180° Z-rotation swap (`internal/web/r7_logic.js`).
+- R7.7: Safe atomic exports (`POST /api/export`: `markers_json`, `markers_md`, `track_csv`, `beam_wav`) refusing the
+  source recording and `.ambix` cache folder (`403`), refusing overwrites without `force` via atomic `os.Link`
+  (`409`), writing both `Mic Az` and `Eff Az`, and streaming `beam_wav` through `ambi.RenderToWAVTemp`.
+
+**Review.** Hickey × Armstrong, After pass on `r6..e5466ce`, by Claude Fable 5.2 (ran gate, HTTP/race probes, and
+browser inspection). One must-fix (M1: cross-recording marker clobber without `session_id`), eleven should-fix
+(S1–S11), and eight consider items (C1–C8). M1, S1–S11, and C3/C5/C6/C8 were fixed with regression tests in
+`internal/server/r7_test.go`, `internal/ambi/presence_test.go`, `scripts/test_r7_logic.mjs`, and
+`scripts/verify_r7_browser.mjs`; C1/C2/C4/C7 are recorded in `docs/decisions.md`.
+
+**Measured at Milestone M3 close.**
+- Full gate (`~/go-quality/check.sh .`: goimports, go vet, golangci-lint 0 issues, govulncheck clean, all 7 packages
+  `go test -race -shuffle`): **PASS**.
+- `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...`: **PASS**.
+- Pure JS logic suites: `scripts/test_player_logic.mjs` (**7/7 PASS**) and `scripts/test_r7_logic.mjs` (**5/5 PASS**,
+  including two-marker Bark Huts clock-sync parity with `NOTES.md` §3 and `applySwapAz` / `compassBearing` geometry).
+- End-to-end headless Chrome verification (`scripts/verify_r7_browser.mjs`): spectrogram tile render + 2D drag box,
+  untrusted recorder clock hint, `M` markers + S1 note-focus preservation, two-marker sync (`06:24:34`) + S6 confirm
+  reset + heading + swap, 3D tone tracker path, narrow-band 1880 Hz tone presence detection, all 4 export kinds +
+  no-clobber + source refusal, and restart persistence — **ALL PASS** (0 console errors, 0 external requests, 0
+  leftover Chrome/ambix processes).
+
+**Not checked.** R7.8 real human-timed 10-minute walkthrough on `261206_001.WAV` (requires Matt or a human user who has
+not seen the recording before); Windows runtime testing (R8.2).
+
+
 
 
 

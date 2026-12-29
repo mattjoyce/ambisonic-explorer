@@ -41,6 +41,7 @@ type exportRequest struct {
 	Path      string             `json:"path"`
 	Force     bool               `json:"force,omitempty"`
 	Track     *trackRequest      `json:"track,omitempty"`
+	TrackRows []trackRowJSON     `json:"track_rows,omitempty"`
 	Beam      *beamExportRequest `json:"beam,omitempty"`
 }
 
@@ -71,7 +72,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dstPath, status, errMsg := validateExportPath(sess.path, req.Path, req.Force)
+	dstPath, status, errMsg := validateExportPath(sess.path, sess.folder.Dir, req.Path, req.Force)
 	if status != http.StatusOK {
 		writeJSONError(w, status, errMsg)
 		return
@@ -92,10 +93,10 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 }
 
 // validateExportPath resolves dst, enforces parent existence, refuses
-// directories, ALWAYS refuses the source recording (even with force=true,
-// including symlinks and hardlinks), and fails closed on existing files unless
-// force is true (card R7.7).
-func validateExportPath(srcPath, rawDst string, force bool) (string, int, string) {
+// directories, ALWAYS refuses the source recording and the session's cache
+// directory (even with force=true, including symlinks and hardlinks), and
+// fails closed on existing files unless force is true (card R7.7).
+func validateExportPath(srcPath, cacheDir, rawDst string, force bool) (string, int, string) {
 	trimmed := strings.TrimSpace(rawDst)
 	if trimmed == "" {
 		return "", http.StatusBadRequest, "export path must not be empty"
@@ -119,13 +120,16 @@ func validateExportPath(srcPath, rawDst string, force bool) (string, int, string
 	if sameAsSourceRecording(srcPath, dstPath) {
 		return "", http.StatusForbidden, "refusing to overwrite the source recording: choose a different export path"
 	}
+	if cacheDir != "" && pathInsideDir(cacheDir, dstPath) {
+		return "", http.StatusForbidden, "refusing to export into the ambix cache directory: choose a different export path"
+	}
 
 	fi, statErr := os.Lstat(dstPath)
 	if statErr == nil {
 		if fi.IsDir() {
 			return "", http.StatusBadRequest, fmt.Sprintf("export path %s is a directory: include a filename", dstPath)
 		}
-		// Check resolved symlink target against source recording too.
+		// Reject symlinks whose target is a directory.
 		if targetInfo, err := os.Stat(dstPath); err == nil && targetInfo.IsDir() {
 			return "", http.StatusBadRequest, fmt.Sprintf("export path %s points to a directory: include a filename", dstPath)
 		}
@@ -136,6 +140,27 @@ func validateExportPath(srcPath, rawDst string, force bool) (string, int, string
 		return "", http.StatusBadRequest, fmt.Sprintf("cannot inspect export path %s: %v", dstPath, statErr)
 	}
 	return dstPath, http.StatusOK, ""
+}
+
+func pathInsideDir(dir, target string) bool {
+	dirAbs, err1 := filepath.Abs(dir)
+	tgtAbs, err2 := filepath.Abs(target)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	if dirReal, err := filepath.EvalSymlinks(dirAbs); err == nil {
+		dirAbs = dirReal
+	}
+	if tgtReal, err := filepath.EvalSymlinks(tgtAbs); err == nil {
+		tgtAbs = tgtReal
+	} else if parentReal, err := filepath.EvalSymlinks(filepath.Dir(tgtAbs)); err == nil {
+		tgtAbs = filepath.Join(parentReal, filepath.Base(tgtAbs))
+	}
+	rel, err := filepath.Rel(dirAbs, tgtAbs)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func sameAsSourceRecording(srcPath, dstPath string) bool {
@@ -189,7 +214,7 @@ func (s *Server) exportMarkersJSON(w http.ResponseWriter, sess *session, dstPath
 		return
 	}
 	b = append(b, '\n')
-	if err := writeExportFileAtomic(sess.path, dstPath, b, force); err != nil {
+	if err := writeExportFileAtomic(sess.path, sess.folder.Dir, dstPath, b, force); err != nil {
 		writeExportWriteError(w, err)
 		return
 	}
@@ -217,17 +242,22 @@ func (s *Server) exportMarkersMD(w http.ResponseWriter, sess *session, dstPath s
 		fmt.Fprintf(&buf, "- Mic heading: `%.1f°` clockwise from North\n", *mk.Settings.HeadingDeg)
 	}
 	if mk.Settings.SwapFrontBack {
-		buf.WriteString("- Orientation: front/back swapped (180° Z rotation)\n")
+		buf.WriteString("- Orientation: front/back swapped (180° Z rotation; `Eff Az` reflects the swap, `Mic Az` is raw mic frame)\n")
+	} else {
+		buf.WriteString("- Orientation: normal (`Eff Az` equals `Mic Az`, raw mic frame)\n")
 	}
-	buf.WriteString("\n| Time (s) | Clock | Label | Az (°) | El (°) | Compass (°) | Band (Hz) | Note |\n")
-	buf.WriteString("|---:|---|---|---:|---:|---:|---|---|\n")
+	buf.WriteString("\n| Time (s) | Clock | Label | Mic Az (°) | Eff Az (°) | El (°) | Compass (°) | Band (Hz) | Note |\n")
+	buf.WriteString("|---:|---|---|---:|---:|---:|---:|---|---|\n")
 	for _, m := range mk.Markers {
 		clk := formatClockAt(mk.Settings.ClockStart, m.TimeS)
-		azStr := "—"
+		micAzStr := "—"
+		effAzStr := "—"
 		compStr := "—"
 		if m.AzDeg != nil {
+			micAz := applySwapAz(*m.AzDeg, false)
 			effAz := applySwapAz(*m.AzDeg, mk.Settings.SwapFrontBack)
-			azStr = fmt.Sprintf("%+.1f", effAz)
+			micAzStr = fmt.Sprintf("%+.1f", micAz)
+			effAzStr = fmt.Sprintf("%+.1f", effAz)
 			if mk.Settings.HeadingDeg != nil {
 				compStr = fmt.Sprintf("%.1f", compassDeg(*mk.Settings.HeadingDeg, effAz))
 			}
@@ -240,12 +270,12 @@ func (s *Server) exportMarkersMD(w http.ResponseWriter, sess *session, dstPath s
 		if m.FLoHz != nil && m.FHiHz != nil {
 			bandStr = fmt.Sprintf("%.0f–%.0f", *m.FLoHz, *m.FHiHz)
 		}
-		fmt.Fprintf(&buf, "| %.2f | %s | %s | %s | %s | %s | %s | %s |\n",
-			m.TimeS, clk, escapeMDCell(m.Label), azStr, elStr, compStr, bandStr, escapeMDCell(m.Note))
+		fmt.Fprintf(&buf, "| %.2f | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			m.TimeS, clk, escapeMDCell(m.Label), micAzStr, effAzStr, elStr, compStr, bandStr, escapeMDCell(m.Note))
 	}
 
 	b := buf.Bytes()
-	if err := writeExportFileAtomic(sess.path, dstPath, b, force); err != nil {
+	if err := writeExportFileAtomic(sess.path, sess.folder.Dir, dstPath, b, force); err != nil {
 		writeExportWriteError(w, err)
 		return
 	}
@@ -259,16 +289,7 @@ func (s *Server) exportMarkersMD(w http.ResponseWriter, sess *session, dstPath s
 }
 
 func (s *Server) exportTrackCSV(w http.ResponseWriter, r *http.Request, sess *session, dstPath string, req exportRequest) {
-	tr := trackRequest{}
-	if req.Track != nil {
-		tr = *req.Track
-	}
-	params, err := buildTrackParams(sess.info, tr)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	rows, status, msg := s.runTrackScan(r.Context(), sess, params)
+	rows, status, msg := s.resolveExportTrackRows(r.Context(), sess, req)
 	if status != http.StatusOK {
 		if status != 0 {
 			writeJSONError(w, status, msg)
@@ -280,33 +301,12 @@ func (s *Server) exportTrackCSV(w http.ResponseWriter, r *http.Request, sess *se
 	settings := sess.markers.Settings
 	sess.mu.RUnlock()
 
-	var buf bytes.Buffer
-	cw := csv.NewWriter(&buf)
-	_ = cw.Write([]string{"t_s", "f0_hz", "az_deg", "el_deg", "score", "direct", "clock", "compass_deg"})
-	for _, row := range rows {
-		effAz := applySwapAz(row.Az, settings.SwapFrontBack)
-		compStr := ""
-		if settings.HeadingDeg != nil {
-			compStr = fmt.Sprintf("%.2f", compassDeg(*settings.HeadingDeg, effAz))
-		}
-		_ = cw.Write([]string{
-			fmt.Sprintf("%.3f", row.T),
-			fmt.Sprintf("%.2f", row.F0),
-			fmt.Sprintf("%.2f", effAz),
-			fmt.Sprintf("%.2f", row.El),
-			fmt.Sprintf("%.3f", row.Score),
-			fmt.Sprintf("%.3f", row.Direct),
-			formatClockAt(settings.ClockStart, row.T),
-			compStr,
-		})
-	}
-	cw.Flush()
-	if err := cw.Error(); err != nil {
+	b, err := encodeTrackCSV(rows, settings)
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("encoding CSV: %v", err))
 		return
 	}
-	b := buf.Bytes()
-	if err := writeExportFileAtomic(sess.path, dstPath, b, req.Force); err != nil {
+	if err := writeExportFileAtomic(sess.path, sess.folder.Dir, dstPath, b, req.Force); err != nil {
 		writeExportWriteError(w, err)
 		return
 	}
@@ -317,6 +317,61 @@ func (s *Server) exportTrackCSV(w http.ResponseWriter, r *http.Request, sess *se
 		Bytes:     int64(len(b)),
 		Rows:      len(rows),
 	})
+}
+
+func (s *Server) resolveExportTrackRows(ctx context.Context, sess *session, req exportRequest) ([]ambi.TrackRow, int, string) {
+	if len(req.TrackRows) > 0 {
+		rows := make([]ambi.TrackRow, len(req.TrackRows))
+		for i, tr := range req.TrackRows {
+			if !isFiniteFloat(tr.T) || !isFiniteFloat(tr.F0) || !isFiniteFloat(tr.Az) ||
+				!isFiniteFloat(tr.El) || !isFiniteFloat(tr.Score) || !isFiniteFloat(tr.Direct) {
+				return nil, http.StatusBadRequest, fmt.Sprintf("track_rows[%d] contains non-finite numbers", i)
+			}
+			rows[i] = ambi.TrackRow{
+				T: tr.T, F0: tr.F0, Az: tr.Az, El: tr.El, Score: tr.Score, Direct: tr.Direct,
+			}
+		}
+		return rows, http.StatusOK, ""
+	}
+	tr := trackRequest{}
+	if req.Track != nil {
+		tr = *req.Track
+	}
+	params, err := buildTrackParams(sess.info, tr)
+	if err != nil {
+		return nil, http.StatusBadRequest, err.Error()
+	}
+	return s.runTrackScan(ctx, sess, params)
+}
+
+func encodeTrackCSV(rows []ambi.TrackRow, settings cache.FileSettings) ([]byte, error) {
+	var buf bytes.Buffer
+	cw := csv.NewWriter(&buf)
+	_ = cw.Write([]string{"t_s", "f0_hz", "az_mic_deg", "az_eff_deg", "el_deg", "score", "direct", "clock", "compass_deg"})
+	for _, row := range rows {
+		micAz := applySwapAz(row.Az, false)
+		effAz := applySwapAz(row.Az, settings.SwapFrontBack)
+		compStr := ""
+		if settings.HeadingDeg != nil {
+			compStr = fmt.Sprintf("%.2f", compassDeg(*settings.HeadingDeg, effAz))
+		}
+		_ = cw.Write([]string{
+			fmt.Sprintf("%.3f", row.T),
+			fmt.Sprintf("%.2f", row.F0),
+			fmt.Sprintf("%.2f", micAz),
+			fmt.Sprintf("%.2f", effAz),
+			fmt.Sprintf("%.2f", row.El),
+			fmt.Sprintf("%.3f", row.Score),
+			fmt.Sprintf("%.3f", row.Direct),
+			formatClockAt(settings.ClockStart, row.T),
+			compStr,
+		})
+	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func (s *Server) exportBeamWAV(w http.ResponseWriter, r *http.Request, sess *session, dstPath string, req exportRequest) {
@@ -376,13 +431,21 @@ func (s *Server) runBeamWAVExport(
 		return ambi.RenderStats{}, 0, st, msg
 	}
 
-	if _, status, errMsg := validateExportPath(sess.path, dstPath, force); status != http.StatusOK {
+	if _, status, errMsg := validateExportPath(sess.path, sess.folder.Dir, dstPath, force); status != http.StatusOK {
 		return ambi.RenderStats{}, 0, status, errMsg
 	}
-	stats, err := ambi.RenderToWAV(expCtx, sess.reader, sess.layout, params, dstPath)
+	tmpPath, stats, err := ambi.RenderToWAVTemp(expCtx, sess.reader, sess.layout, params, filepath.Dir(dstPath), ".ambix-export-*.tmp")
 	if err != nil {
 		st, msg := classifyAudioError(reqCtx, sess.audioCtx, expCtx, err, "could not export audio WAV")
 		return ambi.RenderStats{}, 0, st, msg
+	}
+	if err := placeExportTempFile(tmpPath, dstPath, force); err != nil {
+		_ = os.Remove(tmpPath)
+		var se exportStatusError
+		if errors.As(err, &se) {
+			return ambi.RenderStats{}, 0, se.code, se.msg
+		}
+		return ambi.RenderStats{}, 0, http.StatusInternalServerError, err.Error()
 	}
 	var nBytes int64
 	if fi, serr := os.Stat(dstPath); serr == nil {
@@ -451,8 +514,8 @@ type exportStatusError struct {
 
 func (e exportStatusError) Error() string { return e.msg }
 
-func writeExportFileAtomic(srcPath, dstPath string, data []byte, force bool) error {
-	if _, status, msg := validateExportPath(srcPath, dstPath, force); status != http.StatusOK {
+func writeExportFileAtomic(srcPath, cacheDir, dstPath string, data []byte, force bool) error {
+	if _, status, msg := validateExportPath(srcPath, cacheDir, dstPath, force); status != http.StatusOK {
 		return exportStatusError{code: status, msg: msg}
 	}
 	dir := filepath.Dir(dstPath)
@@ -482,9 +545,19 @@ func writeExportFileAtomic(srcPath, dstPath string, data []byte, force bool) err
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("closing export file: %w", err)
 	}
+	if err := placeExportTempFile(tmpPath, dstPath, force); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+// placeExportTempFile moves a completed temp file into dstPath. When force is
+// false it uses atomic os.Link so a racing file creation cannot be silently
+// clobbered; on filesystems without hardlink support it falls back to lstat +
+// rename.
+func placeExportTempFile(tmpPath, dstPath string, force bool) error {
 	if !force {
-		// Atomic no-overwrite link when force is false so a racing file
-		// creation cannot be silently clobbered.
 		if err := os.Link(tmpPath, dstPath); err != nil {
 			if errors.Is(err, os.ErrExist) {
 				return exportStatusError{
@@ -502,17 +575,14 @@ func writeExportFileAtomic(srcPath, dstPath string, data []byte, force bool) err
 			if rerr := os.Rename(tmpPath, dstPath); rerr != nil {
 				return fmt.Errorf("placing export file: %w", rerr)
 			}
-			ok = true
 			return nil
 		}
 		_ = os.Remove(tmpPath)
-		ok = true
 		return nil
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		return fmt.Errorf("placing export file: %w", err)
 	}
-	ok = true
 	return nil
 }
 
@@ -525,15 +595,27 @@ func writeExportWriteError(w http.ResponseWriter, err error) {
 	writeJSONError(w, http.StatusInternalServerError, err.Error())
 }
 
+// applySwapAz wraps az (and rotates by 180° when swapped) into (-180, 180],
+// matching JS R7.applySwapAz / wrapAz180 identically at the ±180° boundary.
 func applySwapAz(az float64, swapped bool) float64 {
-	if !swapped {
-		return az
+	v := az
+	if swapped {
+		v += 180.0
 	}
-	v := math.Mod(az+180.0+180.0, 360.0)
-	if v < 0 {
+	v = math.Mod(v, 360.0)
+	if v <= -180.0 {
 		v += 360.0
 	}
-	return v - 180.0
+	if v > 180.0 {
+		v -= 360.0
+	}
+	if v == -180.0 || v == 0.0 {
+		if v == -180.0 {
+			return 180.0
+		}
+		return 0.0 // avoid -0
+	}
+	return v
 }
 
 // compassDeg converts mic-relative azimuth (positive anticlockwise / left) and

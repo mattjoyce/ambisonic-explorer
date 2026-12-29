@@ -29,19 +29,21 @@ type PresenceParams struct {
 	ThresholdDB  float64 `json:"threshold_db"`
 	FromS        float64 `json:"from_s"`
 	ToS          float64 `json:"to_s"`
-	MergeGapS    int     `json:"merge_gap_s,omitempty"`    // max off-gap (s) bridged into one interval (default 2; <0 disables)
-	MinDurationS int     `json:"min_duration_s,omitempty"` // min interval length (s) kept in Intervals (default 2; <0 keeps 1 s)
+	MergeGapS    int     `json:"merge_gap_s"`    // max off-gap (s) bridged into one interval (0 disables bridging)
+	MinDurationS int     `json:"min_duration_s"` // min interval length (s) kept in Intervals (>= 1)
 }
 
-// PresenceRow is one 1-second measurement from Presence.
+// PresenceRow is one 1-second measurement from Presence. AzDeg, ElDeg, and
+// Direct are only populated when On is true so off-seconds never emit a
+// fabricated (0°, 0°) bearing.
 type PresenceRow struct {
-	TimeS    float64 `json:"t_s"`
-	ExcessDB float64 `json:"excess_db"`
-	PeakHz   float64 `json:"peak_hz"`
-	On       bool    `json:"on"`
-	AzDeg    float64 `json:"az_deg"`
-	ElDeg    float64 `json:"el_deg"`
-	Direct   float64 `json:"direct"`
+	TimeS    float64  `json:"t_s"`
+	ExcessDB float64  `json:"excess_db"`
+	PeakHz   float64  `json:"peak_hz"`
+	On       bool     `json:"on"`
+	AzDeg    *float64 `json:"az_deg,omitempty"`
+	ElDeg    *float64 `json:"el_deg,omitempty"`
+	Direct   *float64 `json:"direct,omitempty"`
 }
 
 // PresenceInterval summarizes one contiguous "on" segment.
@@ -75,6 +77,23 @@ func DefaultPresenceParams(centerHz float64) PresenceParams {
 	}
 }
 
+// Validate checks that p is valid for info without running a scan.
+func (p PresenceParams) Validate(info Info) error {
+	_, _, err := p.normalizeAndCheck(info)
+	if err != nil {
+		return err
+	}
+	fftN := nextPow2AtLeast(info.SampleRate)
+	bins := presenceBins(p, fftN, float64(info.SampleRate))
+	if bins.targetLo > bins.targetHi {
+		return errors.New("target band contains no FFT bins: widen half_band_hz")
+	}
+	if len(bins.side) == 0 {
+		return errors.New("sidebands contain no FFT bins: adjust center_hz or side_band_hz")
+	}
+	return nil
+}
+
 func (p *PresenceParams) normalizeAndCheck(info Info) (int, int, error) {
 	if info.SampleRate <= 0 || info.Frames <= 0 {
 		return 0, 0, errors.New("recording has no audio frames")
@@ -83,17 +102,11 @@ func (p *PresenceParams) normalizeAndCheck(info Info) (int, int, error) {
 	if p.HalfBandHz == 0 {
 		p.HalfBandHz = defaultPresenceHalfBandHz
 	}
-	if p.GuardHz == 0 {
-		p.GuardHz = defaultPresenceGuardHz
-	}
 	if p.SideBandHz == 0 {
 		p.SideBandHz = defaultPresenceSideBandHz
 	}
 	if p.ThresholdDB == 0 {
 		p.ThresholdDB = defaultPresenceThresholdDB
-	}
-	if p.MergeGapS == 0 {
-		p.MergeGapS = defaultPresenceMergeGapS
 	}
 	if p.MinDurationS == 0 {
 		p.MinDurationS = defaultPresenceMinDurationS
@@ -141,6 +154,12 @@ func checkFinitePresenceParams(p PresenceParams, nyq float64) error {
 	}
 	if !isFinite(p.ThresholdDB) || p.ThresholdDB < 1 || p.ThresholdDB > 60 {
 		return errors.New("threshold_db must be between 1 and 60 dB")
+	}
+	if p.MergeGapS < 0 {
+		return errors.New("merge_gap_s must be 0 or greater")
+	}
+	if p.MinDurationS < 1 {
+		return errors.New("min_duration_s must be at least 1")
 	}
 	if p.CenterHz-p.HalfBandHz <= 0 || p.CenterHz+p.HalfBandHz >= nyq {
 		return fmt.Errorf("target band [%.1f, %.1f] Hz must stay inside (0, %.0f) Hz",
@@ -190,7 +209,7 @@ func Presence(ctx context.Context, r *Reader, layout Layout, params PresencePara
 	if err != nil {
 		return PresenceResult{}, err
 	}
-	intervals := buildPresenceIntervals(rows, max(0, params.MergeGapS), max(1, params.MinDurationS))
+	intervals := buildPresenceIntervals(rows, params.MergeGapS, params.MinDurationS)
 	return PresenceResult{
 		Params:    params,
 		Rows:      rows,
@@ -332,18 +351,19 @@ func evalPresenceSecond(secRaw []float32, ch, sr int, perm [4]int, params Presen
 
 	excessDB := 10.0 * math.Log10((peakP+presenceFloorEps)/(medSide+presenceFloorEps))
 	on := excessDB >= params.ThresholdDB
-	var az, el, dir float64
+	var azPtr, elPtr, dirPtr *float64
 	if on {
-		az, el, dir = presenceBinDOA(secRaw, ch, perm, nSamp, hann, ws.w[peakK], peakK, fftN)
+		az, el, dir := presenceBinDOA(secRaw, ch, perm, nSamp, hann, ws.w[peakK], peakK, fftN)
+		azPtr, elPtr, dirPtr = &az, &el, &dir
 	}
 	return PresenceRow{
 		TimeS:    timeS,
 		ExcessDB: excessDB,
 		PeakHz:   float64(peakK) * float64(sr) / float64(fftN),
 		On:       on,
-		AzDeg:    az,
-		ElDeg:    el,
-		Direct:   dir,
+		AzDeg:    azPtr,
+		ElDeg:    elPtr,
+		Direct:   dirPtr,
 	}, nil
 }
 
@@ -437,12 +457,18 @@ func summarizePresenceInterval(seg []PresenceRow) PresenceInterval {
 		if r.ExcessDB > peakDB {
 			peakDB = r.ExcessDB
 		}
-		azR := r.AzDeg * math.Pi / 180.0
-		elR := r.ElDeg * math.Pi / 180.0
-		w := max(0.05, r.Direct)
-		sx += w * math.Cos(elR) * math.Cos(azR)
-		sy += w * math.Cos(elR) * math.Sin(azR)
-		sz += w * math.Sin(elR)
+		if r.AzDeg != nil && r.ElDeg != nil {
+			azR := *r.AzDeg * math.Pi / 180.0
+			elR := *r.ElDeg * math.Pi / 180.0
+			dir := 0.0
+			if r.Direct != nil {
+				dir = *r.Direct
+			}
+			w := max(0.05, dir)
+			sx += w * math.Cos(elR) * math.Cos(azR)
+			sy += w * math.Cos(elR) * math.Sin(azR)
+			sz += w * math.Sin(elR)
+		}
 	}
 	medHz := 0.0
 	if len(freqs) > 0 {

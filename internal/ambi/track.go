@@ -131,6 +131,19 @@ func newTrackPlan(r *Reader, l Layout, p TrackParams, workers int) (*trackPlan, 
 	}, nil
 }
 
+// Validate checks that p is valid for a recording with format info without
+// reading audio or holding a worker slot (Fable R7.9 S10).
+func (p TrackParams) Validate(info Info) error {
+	if err := p.check(info.SampleRate); err != nil {
+		return err
+	}
+	if _, _, err := trackFrameRange(info, p); err != nil {
+		return err
+	}
+	_, _, _, err := trackCandidates(info.SampleRate, p)
+	return err
+}
+
 func (p TrackParams) check(sr int) error {
 	switch {
 	case p.N < 256 || p.N&(p.N-1) != 0:

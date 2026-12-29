@@ -348,23 +348,54 @@ async function main() {
     assert.ok(dragRes.fhi > dragRes.flo && dragRes.trTo > dragRes.trFrom, "2D spec drag should set band & time span");
     console.log("PASS: R7.1 spectrogram 2D drag box verified:", dragRes);
 
-    // R7.3: Drop two markers via M shortcut at t=2.0 s and t=8.0 s.
+    // R7.3: Drop marker 1 via M shortcut, then verify S1 (editing label & immediately
+    // focusing note field keeps focus through async saveMarkers echo, so typing 'm' and ' '
+    // neither drops extra markers nor toggles Play).
     await cdp.evalJS(`(() => {
       const t = document.getElementById("t");
       t.value = "2"; t.dispatchEvent(new Event("input")); t.dispatchEvent(new Event("change"));
       window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyM", key: "m", bubbles: true }));
     })()`);
     await waitFor(async () => (await cdp.evalJS("window.__AMBIX_STATE().markersCount")) === 1, 5000);
+    await waitFor(async () => (await cdp.evalJS("document.getElementById('mkStatus').textContent.includes('Saved')")), 5000);
+    await cdp.evalJS(`(() => {
+      const item = document.querySelector("#mkList .mkItem");
+      const lbl = item.querySelector("input[aria-label='Marker label']");
+      const note = item.querySelector("input[aria-label='Marker note']");
+      lbl.value = "Takeoff";
+      lbl.dispatchEvent(new Event("change"));
+      note.focus();
+    })()`);
+    await waitFor(async () => (await cdp.evalJS("document.getElementById('mkStatus').textContent.includes('Saved')")), 5000);
+    const focusRes = await cdp.evalJS(`(() => {
+      const active = document.activeElement;
+      const isNote = Boolean(active && active.getAttribute("aria-label") === "Marker note");
+      if (isNote) {
+        active.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyM", key: "m", bubbles: true }));
+        active.dispatchEvent(new KeyboardEvent("keydown", { code: "Space", key: " ", bubbles: true }));
+        active.value = "dam noise from mum";
+        active.dispatchEvent(new Event("change"));
+      }
+      return {
+        isNote,
+        markersCount: window.__AMBIX_STATE().markersCount,
+        playing: window.__AMBIX_STATE().playing
+      };
+    })()`);
+    assert.equal(focusRes.isNote, true, "S1: note input must retain focus after label save echo");
+    assert.equal(focusRes.markersCount, 1, "S1: typing m inside note must not drop extra marker");
+    assert.equal(focusRes.playing, false, "S1: typing space inside note must not toggle play");
     await cdp.evalJS(`(() => {
       const t = document.getElementById("t");
       t.value = "8"; t.dispatchEvent(new Event("input")); t.dispatchEvent(new Event("change"));
+      t.focus();
       window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyM", key: "m", bubbles: true }));
     })()`);
     await waitFor(async () => (await cdp.evalJS("window.__AMBIX_STATE().markersCount")) === 2, 5000);
-    console.log("PASS: R7.3 two markers dropped via M shortcut");
+    console.log("PASS: R7.3 two markers dropped via M shortcut & S1 note focus preserved");
 
-    // R7.6: Two-marker sync verifier + heading + front/back swap.
-    await cdp.evalJS(`(() => {
+    // R7.6: Two-marker sync verifier (including S6 non-sticky confirmation) + heading + front/back swap.
+    const syncS6 = await cdp.evalJS(`(() => {
       document.getElementById("btnTabSync").click();
       document.getElementById("syncTimeA").value = "06:24:36";
       document.getElementById("syncTimeA").dispatchEvent(new Event("input"));
@@ -372,16 +403,30 @@ async function main() {
       document.getElementById("syncTimeB").dispatchEvent(new Event("input"));
       document.getElementById("syncConfirmChk").checked = true;
       document.getElementById("syncConfirmChk").dispatchEvent(new Event("change"));
+      const armedBeforeEdit = !document.getElementById("syncApplyBtn").disabled;
+      // Editing Marker B time must automatically uncheck confirm & disable Apply (S6).
+      document.getElementById("syncTimeB").value = "06:24:43";
+      document.getElementById("syncTimeB").dispatchEvent(new Event("input"));
+      const disarmedAfterEdit = !document.getElementById("syncConfirmChk").checked && document.getElementById("syncApplyBtn").disabled;
+      document.getElementById("syncTimeB").value = "06:24:42";
+      document.getElementById("syncTimeB").dispatchEvent(new Event("input"));
+      document.getElementById("syncConfirmChk").checked = true;
+      document.getElementById("syncConfirmChk").dispatchEvent(new Event("change"));
       document.getElementById("syncApplyBtn").click();
+      const disarmedAfterApply = !document.getElementById("syncConfirmChk").checked && document.getElementById("syncApplyBtn").disabled;
       document.getElementById("headingInput").value = "45";
       document.getElementById("headingSaveBtn").click();
       document.getElementById("flip").click();
+      return { armedBeforeEdit, disarmedAfterEdit, disarmedAfterApply };
     })()`);
+    assert.equal(syncS6.armedBeforeEdit, true, "syncApplyBtn should enable when confirmed");
+    assert.equal(syncS6.disarmedAfterEdit, true, "S6: editing sync inputs must uncheck confirm");
+    assert.equal(syncS6.disarmedAfterApply, true, "S6: applying sync must uncheck confirm");
     await waitFor(async () => {
       const st = await cdp.evalJS("window.__AMBIX_STATE()");
       return st.clockStart === "06:24:34" && st.headingDeg === 45 && st.compassVisible === true && st.swapFrontBack === true;
     }, 5000);
-    console.log("PASS: R7.6 two-marker sync (06:24:34), compass heading (45°), and front/back swap verified");
+    console.log("PASS: R7.6 two-marker sync (06:24:34), S6 confirmation reset, compass heading (45°), and front/back swap verified");
 
     // R7.4 + R7.5: Track circling harmonic source + detect 1880 Hz narrow-band tone presence.
     await cdp.evalJS(`(() => {
