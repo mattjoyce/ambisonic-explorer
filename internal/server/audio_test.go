@@ -57,13 +57,16 @@ func TestAudioEndpointModesAndExactJoin(t *testing.T) {
 		t.Fatal("expected /api/file audio.auto_gain_db to be populated after auto-gain call")
 	}
 
-	// 2. Integer-frame bit-exact join in beam mode with explicit gain.
-	whole := mustGetAudio(t, ts.URL+"/api/audio?start_frame=10000&frames=96000&mode=beam&az=-60&el=3&pattern=0.5&hp=150&gain="+gainStr+"&session_id="+fileResp.SessionID)
-	partA := mustGetAudio(t, ts.URL+"/api/audio?start_frame=10000&frames=37000&mode=beam&az=-60&el=3&pattern=0.5&hp=150&gain="+gainStr+"&session_id="+fileResp.SessionID)
-	partB := mustGetAudio(t, ts.URL+"/api/audio?start_frame=47000&frames=59000&mode=beam&az=-60&el=3&pattern=0.5&hp=150&gain="+gainStr+"&session_id="+fileResp.SessionID)
+	// 2. Integer-frame bit-exact join in beam mode with gain=auto (H2: exact cached float64).
+	whole := mustGetAudio(t, ts.URL+"/api/audio?start_frame=10000&frames=96000&mode=beam&az=-60&el=3&pattern=0.5&hp=150&gain=auto&session_id="+fileResp.SessionID)
+	partA := mustGetAudio(t, ts.URL+"/api/audio?start_frame=10000&frames=37000&mode=beam&az=-60&el=3&pattern=0.5&hp=150&gain=auto&session_id="+fileResp.SessionID)
+	partB := mustGetAudio(t, ts.URL+"/api/audio?start_frame=47000&frames=59000&mode=beam&az=-60&el=3&pattern=0.5&hp=150&gain=auto&session_id="+fileResp.SessionID)
 	joinedPCM := append(append([]byte(nil), partA.Body[44:]...), partB.Body[44:]...)
 	if !bytes.Equal(joinedPCM, whole.Body[44:]) {
-		t.Fatal("adjacent integer-frame /api/audio beam chunks did not join bit-for-bit")
+		t.Fatal("adjacent integer-frame /api/audio beam chunks with gain=auto did not join bit-for-bit")
+	}
+	if whole.Header.Get("Cross-Origin-Resource-Policy") != "same-origin" {
+		t.Fatalf("expected CORP same-origin header, got %q", whole.Header.Get("Cross-Origin-Resource-Policy"))
 	}
 
 	// 3. Stereo modes return 2-channel WAV and seconds mode works too.
@@ -115,6 +118,7 @@ func TestAudioValidationAndSessionConflict(t *testing.T) {
 		"start=0&dur=0",
 		"start=0&dur=11",
 		"start=999&dur=1",
+		"start=1e308&dur=1",
 		"start_frame=0&frames=4800&mode=quad",
 		"start_frame=0&frames=4800&mode=beam&az=1e9",
 		"start_frame=0&frames=4800&mode=beam&az=NaN",
@@ -124,6 +128,7 @@ func TestAudioValidationAndSessionConflict(t *testing.T) {
 		"start_frame=0&frames=4800&gain=NaN",
 		"start_frame=0&frames=4800&hp=5",
 		"start_frame=0&frames=4800&bp_lo=2000&bp_hi=1000",
+		"start_frame=0&frames=4800&bogus=1",
 	}
 	for _, q := range badQueries {
 		r, err := http.Get(ts.URL + "/api/audio?" + q)
@@ -134,6 +139,9 @@ func TestAudioValidationAndSessionConflict(t *testing.T) {
 		_ = r.Body.Close()
 		if r.StatusCode != http.StatusBadRequest {
 			t.Fatalf("query %q: status = %d, want 400 (body=%s)", q, r.StatusCode, body)
+		}
+		if len(body) > 256 {
+			t.Fatalf("query %q: error body unexpectedly long (%d bytes): %s", q, len(body), body)
 		}
 		var errObj map[string]string
 		if json.Unmarshal(body, &errObj) != nil || errObj["error"] == "" {
@@ -155,6 +163,38 @@ func TestAudioValidationAndSessionConflict(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestSessionIDUniqueAcrossServersAndStopStreams503(t *testing.T) {
+	t.Parallel()
+	wav1 := copyFixture(t, t.TempDir(), "rec.wav")
+	wav2 := copyFixture(t, t.TempDir(), "rec.wav")
+	srv1, ts1 := newTestServer(t)
+	srv2, _ := newTestServer(t)
+
+	f1, err := srv1.Open(wav1, "")
+	if err != nil {
+		t.Fatalf("srv1.Open: %v", err)
+	}
+	f2, err := srv2.Open(wav2, "")
+	if err != nil {
+		t.Fatalf("srv2.Open: %v", err)
+	}
+	if f1.SessionID == f2.SessionID {
+		t.Fatalf("expected unique session_id across server instances, both got %q", f1.SessionID)
+	}
+
+	// After StopStreams cancels the session's audioCtx, /api/audio returns 503 (not 500) (A5).
+	srv1.StopStreams()
+	resp, err := http.Get(ts1.URL + "/api/audio?start_frame=0&frames=4800&gain=auto&session_id=" + f1.SessionID)
+	if err != nil {
+		t.Fatalf("GET after StopStreams: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status after StopStreams = %d, want 503 (body=%s)", resp.StatusCode, body)
+	}
 }
 
 type audioResp struct {

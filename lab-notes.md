@@ -326,6 +326,49 @@ regression tests; S8, S9, and C2–C6 are recorded in `docs/decisions.md`:
 **Not checked.** Headed browser visual audition on Windows, multi-process simultaneous cache access (C2), non-drone
 recordings.
 
+## 29 December 2026: R6 closed (listen and steer — Milestone M2)
+
+**Built.**
+- R6.1: `GET /api/audio` (`internal/server/audio.go`) serving sample-accurate 16-bit PCM WAV chunks by integer
+  `start_frame`+`frames` (or `start`+`dur`), `ambi.RenderParams.Validate` + `ambi.RenderFrames`, session-owned
+  single-flight `EstimateAutoGain` (`auto_gain_db` cached per session), bounded 4-slot render concurrency, `409` on
+  `session_id` mismatch, `503`/`504` on shutdown/timeout, and `Cross-Origin-Resource-Policy: same-origin`.
+- R6.2–R6.4: `AmbixPlayer` (`internal/web/player.js`) + Listen panel and 3D beam aim reticle in `internal/web/app.js`:
+  - `AudioContext` pinned to the recording's sample rate (`ctx.sampleRate === file.sampleRate`), single-clock
+    `AudioContext.currentTime - outputLatency` playhead sync, `0.5×`/`1×`/`2×` sound + `4×`/`16×`/`60×` silent scrub.
+  - Omni, stereo wide (±90°), stereo narrow (±45°), and click-the-sphere steered beam with live pattern slider
+    (`0.25..1.0`), high-pass, match-pitch band-pass, and Auto/Manual gain + limiting indicator.
+  - `CUT_AHEAD_S = 115 ms` with 25 ms crossfade preserving old sources through `fadeEnd`, single-flight latest-wins
+    steer queue, explicit `idle|buffering|playing|stalled|ended|failed` state machine, and idle WebGL render gating.
+- R6.6 verification suite committed: `scripts/test_player_logic.mjs` (pure Node virtual-clock tests for H1/H2/H5/A1/A3/
+  A4/409/400) and `scripts/verify_r6_browser.mjs` (self-contained headless Chrome `OfflineAudioContext` bit-exact join +
+  M1/M2/H3/steer/pause checks with guaranteed child-process cleanup).
+
+**Review.** Hickey × Armstrong, After pass on `r5..bdd6632`, by Claude Fable 5.2 (ran gate, server HTTP/concurrency
+probes, and headless Chrome UI/fault tests). Three must-fix (M1–M3), seven Hickey should-fix (H1–H7), and five Armstrong
+should-fix (A1–A5). Every code finding (M1–M3, H1–H5, A1–A5) and actionable consider item was fixed with regression
+tests; H6 (`CUT_AHEAD_S = 115 ms` rationale) and H7 (what the headless 10-min sync figure proves vs does not prove) are
+recorded in `docs/decisions.md`.
+
+**Measured at Milestone M2 close.**
+- **10-minute Bark Huts sync & steer run (`261206_001.WAV`, 1.28 GB SMB, `t = 600..1202 s`, `176,791` points @ `60.0 fps`
+  WebGL, headless Chrome `--disable-audio-output`, 48 kHz context):**
+  - `602.21 s` wall / `602.229 s` audio (`36,135` rAF frames, `401` chunks), `0` underruns, `0` late chunks, `0` decode
+    length mismatches, `0` stray sources on pause, `0` console errors, `0` external requests.
+  - Shader `uNow` vs `AudioContext.currentTime`: worst **`16.000 ms`** (`p95: 16.0 ms`, `maxInterFrameHoldLag:
+    21.333 ms`, app post-sync diff `5.333 ms`). (Earlier 8-min live CoreAudio speaker run held `maxSync = 32.0 ms`, `0`
+    underruns.)
+  - 32 live beam steers + mode switches: median **`14.3 ms`**, p95 **`66.7 ms`**, max **`77.2 ms`** (32/32 on time
+    inside the `115 ms` cut-ahead budget).
+- **Post-fix automated checks:** `scripts/test_player_logic.mjs` (7/7 PASS), `scripts/verify_r6_browser.mjs` (bit-exact
+  `OfflineAudioContext` join `maxDiff = 0`, M1 `#t` slider tracking, M2 Space/Arrow shortcuts with `#t` focused, H3
+  narrow-band bypass with 0 HTTP 400s, steer + teardown: all PASS, 0 leftover Chrome/ambix processes).
+- Gate (`~/go-quality/check.sh .`) and `GOOS=windows GOARCH=amd64 go build ./...`: PASS.
+
+**Not checked.** Human ear listening audition in a headed browser, hardware `outputLatency` vs physical speaker output,
+Bluetooth / 44.1 kHz hardware devices, Firefox/Safari, and Windows runtime (R8.2).
+
+
 
 
 

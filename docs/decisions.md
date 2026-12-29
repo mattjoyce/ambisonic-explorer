@@ -167,6 +167,9 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
 - **Kept `median_window_s: 60` (27 December 2026, R2.4):** measured at 10, 30, 60 and 120 s on the full recording;
   60 s keeps Pack 2 circling (1,141 points against 1,087 in file mode) while suppressing the 170 s steady 1.88 kHz
   tone by 89% (1,129 -> 120). The two audio defaults still wait for R6.
+- **Kept `auto_gain_percentile: 99.9` and `limit_dbfs: -1` (29 December 2026, R6 close):** measured on Bark Huts
+  (`+22.92 dB` auto-gain, 0.33% samples limited) and the 25 s fixture (`+24.27 dB`), applied with exact float64
+  consistency across chunks (`gain=auto`, Fable H2); human listening audition remains open for Matt in a headed browser.
 
 ## R1.2 · The analysis band default stays 600 to 5600 Hz for now
 
@@ -766,6 +769,72 @@ recording mid-run, stalled-client and SSE SIGINT tests, and a `-race` test). Thr
   - **C5 (`AnalysisStatus.Params` / `meta.json` Go field names):** kept stable so existing caches are not invalidated;
     R7's settings drawer can map cleanly without breaking `meta.json` equality.
   - **C6 (`refs`/`closed` + `wg` in `session`):** kept as-is; small internal cleanup if `session` is refactored in R6/R7.
+
+## R6.1–R6.6 · Production chunked player, `CUT_AHEAD_S`, sync measurement scope, and Fable's R6.6 review
+
+Circled back on **R3.3** (grid-aligned FIR + auto-gain) and **R4.3** (browser playback kept, pinned to file sample rate;
+requirements 1–9 satisfied in production code + automated tests; requirement 10's headed/Windows/Bluetooth/human-ear
+auditioning remains explicitly open for Matt and R8.2).
+
+- **Decided (29 December 2026, R6.5–R6.6):**
+  - **`CUT_AHEAD_S = 115 ms` (Fable H6):** instead of lowering cut-ahead to R4.3's exploratory 50–80 ms suggestion,
+    `AmbixPlayer` uses `115 ms` (`115 ms` cut-ahead + `25 ms` crossfade = `140 ms` scheduled transition, under the
+    `150 ms` feel budget). **Why:** during the 10-minute Bark Huts run with live 60 fps WebGL (`176,791` points) and
+    concurrent SMB I/O, 32 beam steers had median ready time **14.3 ms**, p95 **66.7 ms**, and max **77.2 ms** — much
+    higher tail latency than R4.2's isolated spike (13.6 ms max without WebGL). A 50–80 ms cut-ahead would have turned
+    the 66.7–77.2 ms tail into late chunks or clicks; 115 ms gave 32/32 on-time steers with ~38 ms headroom.
+  - **What the R6.5 10-minute `16.0 ms` sync figure proves vs does not prove (Fable H7):** the 10-minute run
+    (`t = 600..1202 s`, `602.21 s` wall / `602.229 s` audio, `36,135` rAF frames, `401` chunks, `176,791` points @
+    `60.0 fps`, `0` underruns) ran headless Chrome with `--disable-audio-output` (silent 48 kHz software audio clock,
+    `outputLatency = 0`). It proves zero long-term clock drift, sample-exact 48 kHz chunk scheduling (`0` underruns, `0`
+    late chunks, `0` length mismatches), and single-frame rAF quantization (`max |uNow - ctx.currentTime| = 16.000 ms`,
+    p95 `16.0 ms`, `maxInterFrameHoldLag = 21.333 ms`, app post-sync diff `5.333 ms`). An earlier 8-minute live CoreAudio
+    speaker run also held `maxSync = 32.0 ms` with `0` underruns. Neither headless run verifies browser-reported
+    `outputLatency` accuracy against physical speaker acoustics, human ear auditioning, Bluetooth/44.1 kHz hardware, or
+    Windows runtime (carried to Matt's headed listening check and R8.2).
+  - **Render concurrency policy:** server uses a bounded 4-slot FIFO semaphore (`renderSem`) paired with client-side
+    `AbortController` cancellation on seek/teardown and single-flight latest-wins steering (`A1`), plus session-owned
+    single-flight `EstimateAutoGain` running *before* acquiring `renderSem` (`A2`).
+- **Fable R6.6 Hickey × Armstrong After pass (`r5..bdd6632`) — dispositions:**
+  - **Fixed with automated tests (`go test -race`, `scripts/test_player_logic.mjs`, `scripts/verify_r6_browser.mjs`):**
+    - **M1 (`#t` slider stuck after click-seek):** `syncPlayhead` now guards on `!sliderDragging` instead of
+      `document.activeElement !== $("t")`, and `#t` blurs on `change`.
+    - **M2 (keyboard shortcuts broken when `#t` focused):** `keydown` explicitly handles `Space` (play/pause) and
+      `ArrowLeft`/`ArrowRight` (±5 s with `preventDefault()`) even when `$("t")` has focus.
+    - **M3 (missing R4.3 item 9 test scripts):** committed `scripts/test_player_logic.mjs` (pure Node virtual-clock
+      suite covering H1/H2/H5/A1/A3/A4/409/400) and `scripts/verify_r6_browser.mjs` (self-contained headless Chrome
+      `OfflineAudioContext` bit-exact join + M1/M2/H3/steer/teardown verification with strict child-process cleanup).
+    - **H1 (picture/sound diverge in `stalled`/`failed`):** `currentTimeS()` and `frame()` continue advancing from
+      `AudioContext.currentTime` clamped to `_queuedEndFrame()` while lookahead audio drains in `stalled`, and freeze
+      `holdFrame` at actual audio stop on drain or terminal failure.
+    - **H2 (2-decimal auto-gain rounding drift between chunk 0 and chunk 1):** `AmbixPlayer` now always sends
+      `gain=auto` when auto-gain is enabled so the server applies its exact cached `float64` across every chunk
+      (verified bit-exact in `TestAudioEndpointModesAndExactJoin` and `OfflineAudioContext`).
+    - **H3 (invalid match-pitch + high-pass / narrow band / Nyquist -> HTTP 400):** `effectiveAudioFilters()` folds
+      high-pass into `bp_lo` (`hp=0, bp_lo=max(20, lo, hp), bp_hi=min(nyq-10, hi)`), bypasses band-pass cleanly with an
+      explicit non-error info banner when `< 50 Hz`, and clamps `#flo`/`#fhi`/`#audHp` maxima to Nyquist on file load.
+    - **H4 (`session_id` collision across server restarts):** `Server` generates a random 8-hex per-process nonce so
+      `session_id` is `s<seq>-<nonce>` (tested across distinct `Server` instances).
+    - **H5 (unreported `lengthMismatches` / delayed `rateMismatchWarning`):** both warnings notify UI immediately via
+      `_notifyState()`.
+    - **A1 (steer starvation under 60 Hz slider drag):** single-flight latest-wins steer queue (`steerInFlight` /
+      `steerQueued`) lets the active steer finish and fires one follow-up with the latest params instead of aborting
+      every 16 ms.
+    - **A2 (`ensureAutoGain` tied to caller context & holding `renderSem`):** moved to a session-owned single-flight
+      goroutine tied to `session.audioCtx` (60 s timeout, ref-counted) called before acquiring `renderSem`.
+    - **A3 (suspended `AudioContext` claimed `playing`):** `ctx.onstatechange` transitions to `stalled` (`"Audio paused
+      by browser — click Play to resume"`) and auto-resumes when the context returns to `"running"`.
+    - **A4 (slow server drains queue into silent `"playing"`):** `_pumpRefill` detects drain (`activeSources === 0` with
+      frames remaining), transitions to `stalled` (`"Buffering audio (slow disk/network)…"`), and re-anchors cleanly
+      when the delayed chunk arrives instead of dropping it as late.
+    - **A5 (shutdown/timeout mapped to HTTP 500):** `classifyAudioError` returns `503 Service Unavailable` on session
+      stop/close and `504 Gateway Timeout` on render/auto-gain timeout.
+    - **Consider cleanups:** `Cross-Origin-Resource-Policy: same-origin` header, monotonic `inFlightFetchID` in
+      `player.js`, rejected unknown query params + `%g` formatting in `audio.go`, removed duplicate branch in `seekTo`.
+  - **Deferred / Not Verified at R6 close:** human ear auditioning in a headed browser, hardware `outputLatency`
+    measurement against acoustic output, Bluetooth / 44.1 kHz hardware devices, Firefox/Safari, and Windows runtime
+    testing (R8.2).
+
 
 
 

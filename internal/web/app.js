@@ -462,7 +462,7 @@
       lastClockStr = clkStr;
       $("clock").textContent = clkStr;
     }
-    if (document.activeElement !== $("t")) $("t").value = now;
+    if (!sliderDragging) $("t").value = now;
 
     var w = U.uWin.value;
     var a = lower(now - w), b = lower(now + 0.05);
@@ -610,6 +610,11 @@
     updateNoteText();
   }
 
+  var audioFilterNote = "";
+  var lastPlayerState = "idle";
+  var lastPlayerErr = "";
+  var lastPlayerWarn = "";
+
   function showAudioState(kind, text) {
     var el = $("audState");
     if (!text) {
@@ -621,50 +626,79 @@
     el.textContent = text;
   }
 
-  function currentBandPass() {
-    if (!audioMatchPitch) return { bpLo: 0, bpHi: 0 };
+  function renderAudioBanner() {
+    if (lastPlayerState === "buffering") {
+      showAudioState("info", "Buffering audio…");
+    } else if (lastPlayerState === "stalled") {
+      showAudioState("warn", lastPlayerErr || "Audio stalled; retrying…");
+    } else if (lastPlayerState === "failed") {
+      showAudioState("err", lastPlayerErr || "Audio playback failed.");
+    } else if (lastPlayerWarn) {
+      showAudioState("warn", lastPlayerWarn);
+    } else if (audioFilterNote) {
+      showAudioState("info", audioFilterNote);
+    } else {
+      showAudioState("", "");
+    }
+  }
+
+  function effectiveAudioFilters() {
+    var nyq = (fileSampleRate || 48000) / 2;
+    var maxHz = Math.max(100, Math.floor(nyq - 10));
+    var hp = audioHp >= 20 ? Math.min(audioHp, maxHz) : 0;
+    if (!audioMatchPitch) {
+      return { hp: hp, bpLo: 0, bpHi: 0, note: "" };
+    }
     var lo = +$("flo").value, hi = +$("fhi").value;
     if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
-    if (hi - lo < 50) return { bpLo: 0, bpHi: 0 };
-    return { bpLo: lo, bpHi: hi };
+    var effLo = Math.max(20, lo, hp);
+    var effHi = Math.min(maxHz, hi);
+    if (effHi - effLo < 50) {
+      return {
+        hp: hp,
+        bpLo: 0,
+        bpHi: 0,
+        note: "Pitch band too narrow for audio filter (<50 Hz above high-pass); playing full band."
+      };
+    }
+    // Fold high-pass into bp_lo with hp=0 so server never sees hp >= bp_hi (H3).
+    return { hp: 0, bpLo: effLo, bpHi: effHi, note: "" };
   }
 
   function pushAudioParams(shouldSteer) {
-    var bp = currentBandPass();
+    var filt = effectiveAudioFilters();
+    audioFilterNote = filt.note;
+    renderAudioBanner();
     player.setParams({
       mode: audioMode,
       az: beamAz,
       el: beamEl,
       pattern: beamPattern,
-      hp: audioHp >= 20 ? audioHp : 0,
-      bpLo: bp.bpLo,
-      bpHi: bp.bpHi,
+      hp: filt.hp,
+      bpLo: filt.bpLo,
+      bpHi: filt.bpHi,
       autoGain: audioAutoGain,
       gainDB: audioManualGainDB
     }, shouldSteer);
   }
 
   var player = new window.AmbixPlayer({
-    onState: function (st, errMsg, rateWarn) {
-      if (st === "buffering") {
-        showAudioState("info", "Buffering audio…");
-      } else if (st === "stalled") {
-        showAudioState("warn", errMsg || "Audio stalled; retrying…");
-      } else if (st === "failed") {
+    onState: function (st, errMsg, warnText) {
+      lastPlayerState = st;
+      lastPlayerErr = errMsg || "";
+      lastPlayerWarn = warnText || "";
+      if (st === "failed") {
+        now = player.currentTimeS();
         playing = false;
         $("play").textContent = "Play";
-        showAudioState("err", errMsg || "Audio playback failed.");
+        sync();
       } else if (st === "ended") {
         now = DUR;
         playing = false;
         $("play").textContent = "Play";
-        showAudioState("", "");
         sync();
-      } else if (rateWarn) {
-        showAudioState("warn", rateWarn);
-      } else {
-        showAudioState("", "");
       }
+      renderAudioBanner();
     },
     onGain: function (gainDB, isAuto, limited) {
       audioAppliedGainDB = gainDB;
@@ -827,11 +861,7 @@
   function seekTo(targetS) {
     now = Math.max(0, Math.min(DUR, targetS));
     sync();
-    if (playing && isSoundSpeed(audioSpeed)) {
-      player.seek(now);
-    } else {
-      player.seek(now);
-    }
+    player.seek(now);
   }
 
   $("t").addEventListener("pointerdown", function () { sliderDragging = true; });
@@ -842,6 +872,7 @@
   $("t").addEventListener("change", function () {
     sliderDragging = false;
     seekTo(+this.value);
+    this.blur();
   });
   window.addEventListener("pointerup", function () { sliderDragging = false; });
   window.addEventListener("pointercancel", function () { sliderDragging = false; drag = false; });
@@ -863,15 +894,15 @@
     markDirty();
   };
   $("pDefault").onclick = function () {
-    $("flo").value = 600; $("fhi").value = 6000; rebuildActivityBins(); sync();
+    $("flo").value = 600; $("fhi").value = Math.min(6000, +$("fhi").max || 6000); rebuildActivityBins(); sync();
     if (audioMatchPitch) pushAudioParams(true);
   };
   $("pBand").onclick = function () {
-    $("flo").value = 900; $("fhi").value = 2200; rebuildActivityBins(); sync();
+    $("flo").value = 900; $("fhi").value = Math.min(2200, +$("fhi").max || 2200); rebuildActivityBins(); sync();
     if (audioMatchPitch) pushAudioParams(true);
   };
   $("pAll").onclick = function () {
-    $("flo").value = 600; $("fhi").value = 12000; rebuildActivityBins(); sync();
+    $("flo").value = 600; $("fhi").value = Math.min(12000, +$("fhi").max || 12000); rebuildActivityBins(); sync();
     if (audioMatchPitch) pushAudioParams(true);
   };
 
@@ -887,7 +918,7 @@
         player.stop(now);
       }
     } else {
-      if (playing && isSoundSpeed(audioSpeed) && player.state === "playing") {
+      if (playing && isSoundSpeed(audioSpeed) && (player.state === "playing" || player.state === "stalled")) {
         now = player.currentTimeS();
       }
       playing = false;
@@ -921,11 +952,15 @@
   });
 
   window.addEventListener("keydown", function (e) {
-    var tag = (e.target.tagName || "").toLowerCase();
-    if (e.code === "Space" && tag !== "button" && tag !== "select" && tag !== "input") {
+    var target = e.target;
+    var tag = (target && target.tagName ? target.tagName : "").toLowerCase();
+    var isTimeSlider = target === $("t");
+    var isOtherInput = (tag === "input" && !isTimeSlider) || tag === "select" || tag === "textarea";
+    if (e.code === "Space" && tag !== "button" && !isOtherInput) {
       e.preventDefault();
       $("play").click();
-    } else if (tag !== "input" && tag !== "select" && (e.code === "ArrowRight" || e.code === "ArrowLeft")) {
+    } else if (!isOtherInput && (e.code === "ArrowRight" || e.code === "ArrowLeft")) {
+      e.preventDefault();
       seekTo(now + (e.code === "ArrowRight" ? 5 : -5));
     }
   });
@@ -991,6 +1026,11 @@
     fileTotalFrames = f.format.frames || Math.round((f.format.duration_s || 1) * fileSampleRate);
     DUR = Math.max(0.1, f.format.duration_s || (fileTotalFrames / fileSampleRate));
     $("t").max = DUR.toFixed(1);
+    var nyqMax = Math.max(200, Math.min(12000, Math.floor(fileSampleRate / 2) - 10));
+    $("flo").max = String(nyqMax);
+    $("fhi").max = String(nyqMax);
+    if (+$("flo").value > nyqMax) $("flo").value = nyqMax;
+    if (+$("fhi").value > nyqMax) $("fhi").value = nyqMax;
     $("openPath").value = f.path || "";
     document.title = f.name + " — ambix";
     var cacheNote = f.cache.fallback ? "fallback cache" : ".ambix cache";
@@ -1005,8 +1045,11 @@
     }
 
     var aud = f.audio || {};
+    var hpMax = Math.min(500, Math.max(20, Math.floor(fileSampleRate / 2) - 100));
+    $("audHp").max = String(hpMax);
     audioHp = typeof aud.highpass_hz === "number" ? Math.round(aud.highpass_hz) : 150;
-    $("audHp").value = Math.max(0, Math.min(500, audioHp));
+    audioHp = Math.min(audioHp, hpMax);
+    $("audHp").value = Math.max(0, audioHp);
     audioAppliedGainDB = typeof aud.auto_gain_db === "number" ? aud.auto_gain_db : null;
     audioLimited = 0;
 
@@ -1252,14 +1295,18 @@
     last = ts;
     if (playing && !sliderDragging && !drag) {
       if (isSoundSpeed(audioSpeed)) {
-        if (player.state === "playing") {
+        if (player.state === "playing" || player.state === "stalled") {
           var audioT = player.currentTimeS();
-          now = audioT;
-          syncPlayhead(ts, false);
-          // Measure visual uniform against live AudioContext time right after sync.
-          var afterAudioT = player.currentTimeS();
-          lastSyncDiffMs = Math.abs(U.uNow.value - afterAudioT) * 1000;
-          if (lastSyncDiffMs > maxSyncDiffMs) maxSyncDiffMs = lastSyncDiffMs;
+          if (player.state === "playing" || Math.abs(audioT - now) > 1e-6) {
+            now = audioT;
+            syncPlayhead(ts, false);
+          }
+          if (player.state === "playing") {
+            // Measure visual uniform against live AudioContext time right after sync.
+            var afterAudioT = player.currentTimeS();
+            lastSyncDiffMs = Math.abs(U.uNow.value - afterAudioT) * 1000;
+            if (lastSyncDiffMs > maxSyncDiffMs) maxSyncDiffMs = lastSyncDiffMs;
+          }
         }
       } else {
         now += dt * audioSpeed;
@@ -1277,7 +1324,7 @@
 
   window.__AMBIX_AIM = aimBeamMic;
   window.__AMBIX_STATE = function () {
-    var audioT = player.state === "playing" ? player.currentTimeS() : null;
+    var audioT = (player.state === "playing" || player.state === "stalled") ? player.currentTimeS() : null;
     return {
       sessionID: sessionID,
       state: analysisState,

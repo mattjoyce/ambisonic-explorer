@@ -6,11 +6,20 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/mattjoyce/ambisonic-explorer/internal/ambi"
 	"github.com/mattjoyce/ambisonic-explorer/internal/cache"
 	"github.com/mattjoyce/ambisonic-explorer/internal/config"
 )
+
+const autoGainTimeout = 60 * time.Second
+
+type autoGainCall struct {
+	done   chan struct{}
+	gainDB float64
+	err    error
+}
 
 // ChunkInfo describes one completed pass-2 analysis chunk.
 type ChunkInfo struct {
@@ -126,9 +135,11 @@ type session struct {
 	audioCtx    context.Context
 	audioCancel context.CancelFunc
 
-	// autoGainMu serialises and caches per-file EstimateAutoGain so chunked
-	// audio playback computes auto-gain at most once per recording.
+	// autoGainMu serialises starting/joining the session-owned single-flight
+	// EstimateAutoGain call so chunked audio computes auto-gain at most once
+	// per recording and request aborts never waste or block the scan (A2).
 	autoGainMu    sync.Mutex
+	autoGainCall  *autoGainCall
 	autoGainReady bool
 	autoGainDB    float64
 
@@ -270,7 +281,7 @@ func (s *session) close() {
 	}
 }
 
-func (s *session) ensureAutoGain(ctx context.Context) (float64, error) {
+func (s *session) ensureAutoGain(waitCtx context.Context) (float64, error) {
 	s.mu.RLock()
 	if s.autoGainReady {
 		g := s.autoGainDB
@@ -280,30 +291,63 @@ func (s *session) ensureAutoGain(ctx context.Context) (float64, error) {
 	s.mu.RUnlock()
 
 	s.autoGainMu.Lock()
-	defer s.autoGainMu.Unlock()
-
 	s.mu.RLock()
 	if s.autoGainReady {
 		g := s.autoGainDB
 		s.mu.RUnlock()
+		s.autoGainMu.Unlock()
 		return g, nil
 	}
 	s.mu.RUnlock()
 
+	call := s.autoGainCall
+	if call == nil {
+		if !s.acquire() {
+			s.autoGainMu.Unlock()
+			return 0, context.Canceled
+		}
+		call = &autoGainCall{done: make(chan struct{})}
+		s.autoGainCall = call
+		go s.runAutoGainWorker(call)
+	}
+	s.autoGainMu.Unlock()
+
+	select {
+	case <-call.done:
+		return call.gainDB, call.err
+	case <-waitCtx.Done():
+		return 0, waitCtx.Err()
+	}
+}
+
+func (s *session) runAutoGainWorker(call *autoGainCall) {
+	defer s.release()
+
+	estCtx, cancel := context.WithTimeout(s.audioCtx, autoGainTimeout)
+	defer cancel()
+
 	audioCfg := s.loaded.Config.Audio
-	g, err := ambi.EstimateAutoGain(ctx, s.reader, s.layout, ambi.AutoGainParams{
+	g, err := ambi.EstimateAutoGain(estCtx, s.reader, s.layout, ambi.AutoGainParams{
 		HighpassHz: audioCfg.HighpassHz,
 		Percentile: audioCfg.AutoGainPercentile,
 		LimitDBFS:  audioCfg.LimitDBFS,
 	})
+
+	s.autoGainMu.Lock()
 	if err != nil {
-		return 0, err
+		call.err = err
+		if s.autoGainCall == call {
+			s.autoGainCall = nil
+		}
+	} else {
+		call.gainDB = g
+		s.mu.Lock()
+		s.autoGainDB = g
+		s.autoGainReady = true
+		s.mu.Unlock()
 	}
-	s.mu.Lock()
-	s.autoGainDB = g
-	s.autoGainReady = true
-	s.mu.Unlock()
-	return g, nil
+	s.autoGainMu.Unlock()
+	close(call.done)
 }
 
 func (s *session) cancelCurrentRun() {

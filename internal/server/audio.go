@@ -64,6 +64,17 @@ func (s *Server) renderAudioChunk(reqCtx context.Context, sess *session, req aud
 	defer stopAudio()
 	defer cancel()
 
+	// Run session-owned single-flight auto-gain estimation before acquiring a
+	// render slot so a cold scan never starves other audio renders (A2).
+	if req.useAutoGain {
+		gainDB, gerr := sess.ensureAutoGain(renderCtx)
+		if gerr != nil {
+			st, msg := classifyAudioError(reqCtx, sess.audioCtx, renderCtx, gerr, "could not estimate auto-gain")
+			return ambi.RenderedAudio{}, nil, st, msg
+		}
+		req.params.GainDB = gainDB
+	}
+
 	select {
 	case s.renderSem <- struct{}{}:
 		defer func() { <-s.renderSem }()
@@ -71,32 +82,41 @@ func (s *Server) renderAudioChunk(reqCtx context.Context, sess *session, req aud
 		if reqCtx.Err() != nil {
 			return ambi.RenderedAudio{}, nil, 0, ""
 		}
-		return ambi.RenderedAudio{}, nil, http.StatusServiceUnavailable, "audio renderer is busy or shutting down: retry shortly"
-	}
-
-	if req.useAutoGain {
-		gainDB, gerr := sess.ensureAutoGain(renderCtx)
-		if gerr != nil {
-			if reqCtx.Err() != nil {
-				return ambi.RenderedAudio{}, nil, 0, ""
-			}
-			return ambi.RenderedAudio{}, nil, http.StatusInternalServerError, fmt.Sprintf("could not estimate auto-gain: %v", gerr)
+		if sess.audioCtx.Err() != nil {
+			return ambi.RenderedAudio{}, nil, http.StatusServiceUnavailable, "recording closed or server shutting down"
 		}
-		req.params.GainDB = gainDB
+		if errors.Is(renderCtx.Err(), context.DeadlineExceeded) {
+			return ambi.RenderedAudio{}, nil, http.StatusGatewayTimeout, "audio renderer timed out waiting for a worker slot: retry shortly"
+		}
+		return ambi.RenderedAudio{}, nil, http.StatusServiceUnavailable, "audio renderer is busy or shutting down: retry shortly"
 	}
 
 	rendered, err := ambi.RenderFrames(renderCtx, sess.reader, sess.layout, req.params, req.startFrame, req.frames)
 	if err != nil {
-		if reqCtx.Err() != nil {
-			return ambi.RenderedAudio{}, nil, 0, ""
-		}
-		return ambi.RenderedAudio{}, nil, http.StatusInternalServerError, fmt.Sprintf("could not render audio chunk: %v", err)
+		st, msg := classifyAudioError(reqCtx, sess.audioCtx, renderCtx, err, "could not render audio chunk")
+		return ambi.RenderedAudio{}, nil, st, msg
 	}
 	wav, err := rendered.WAV()
 	if err != nil {
 		return ambi.RenderedAudio{}, nil, http.StatusInternalServerError, fmt.Sprintf("could not encode WAV chunk: %v", err)
 	}
 	return rendered, wav, http.StatusOK, ""
+}
+
+func classifyAudioError(reqCtx, audioCtx, renderCtx context.Context, err error, prefix string) (int, string) {
+	if reqCtx.Err() != nil {
+		return 0, ""
+	}
+	if audioCtx.Err() != nil {
+		return http.StatusServiceUnavailable, "recording closed or server shutting down"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(renderCtx.Err(), context.DeadlineExceeded) {
+		return http.StatusGatewayTimeout, prefix + " (timed out): retry shortly"
+	}
+	if errors.Is(err, context.Canceled) {
+		return http.StatusServiceUnavailable, "recording closed or server shutting down"
+	}
+	return http.StatusInternalServerError, fmt.Sprintf("%s: %v", prefix, err)
 }
 
 func writeAudioWAV(w http.ResponseWriter, sessionID string, req audioRequest, rendered ambi.RenderedAudio, wav []byte) {
@@ -122,8 +142,29 @@ func writeAudioWAV(w http.ResponseWriter, sessionID string, req audioRequest, re
 	_, _ = w.Write(wav) //nolint:gosec // G705: binary audio/wav payload with nosniff, not HTML
 }
 
+var allowedAudioQueryKeys = map[string]struct{}{
+	"start_frame": {},
+	"frames":      {},
+	"start":       {},
+	"dur":         {},
+	"mode":        {},
+	"az":          {},
+	"el":          {},
+	"pattern":     {},
+	"hp":          {},
+	"bp_lo":       {},
+	"bp_hi":       {},
+	"gain":        {},
+	"session_id":  {},
+}
+
 func parseAudioRequest(r *http.Request, info ambi.Info, audioCfg config.Audio) (audioRequest, error) {
 	q := r.URL.Query()
+	for k := range q {
+		if _, ok := allowedAudioQueryKeys[k]; !ok {
+			return audioRequest{}, fmt.Errorf("unknown query parameter %q", k)
+		}
+	}
 	startFrame, frames, err := parseAudioRange(q, info)
 	if err != nil {
 		return audioRequest{}, err
@@ -257,7 +298,7 @@ func parseAudioRange(q interface{ Get(string) string }, info ambi.Info) (int64, 
 	}
 	durTotal := float64(info.Frames) / float64(info.SampleRate)
 	if startS >= durTotal {
-		return 0, 0, fmt.Errorf("start %.3f s is at or past the end of the recording (%.3f s)", startS, durTotal)
+		return 0, 0, fmt.Errorf("start %g s is at or past the end of the recording (%.3f s)", startS, durTotal)
 	}
 	startFrame := int64(math.Round(startS * float64(info.SampleRate)))
 	if startFrame >= info.Frames {

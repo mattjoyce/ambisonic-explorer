@@ -4,6 +4,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mattjoyce/ambisonic-explorer/internal/ambi"
 	"github.com/mattjoyce/ambisonic-explorer/internal/cache"
@@ -34,12 +37,21 @@ type Options struct {
 // running analysis on the previous session cleanly.
 type Server struct {
 	opts      Options
+	nonce     string
 	renderSem chan struct{}
 
 	openMu  sync.Mutex
 	mu      sync.RWMutex
 	active  *session
 	nextSeq uint64
+}
+
+func makeServerNonce() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano()&0xffffffff)
 }
 
 // New creates a Server with no recording opened yet. Call Open before serving
@@ -54,6 +66,7 @@ func New(opts Options) *Server {
 	slots := max(2, min(4, runtime.NumCPU()))
 	return &Server{
 		opts:      opts,
+		nonce:     makeServerNonce(),
 		renderSem: make(chan struct{}, slots),
 	}
 }
@@ -96,7 +109,7 @@ func (s *Server) Open(recordingPath, layoutID string) (FileResponse, error) {
 
 	s.mu.Lock()
 	s.nextSeq++
-	sess.id = fmt.Sprintf("s%d", s.nextSeq)
+	sess.id = fmt.Sprintf("s%d-%s", s.nextSeq, s.nonce)
 	prev := s.active
 	s.active = sess
 	s.mu.Unlock()
@@ -271,6 +284,7 @@ func (s *Server) Handler() http.Handler {
 func hostGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		if !isLoopbackHost(r.Host) {
 			writeJSONError(w, http.StatusForbidden, "request Host header is not loopback: open ambix directly via its local URL")
 			return
