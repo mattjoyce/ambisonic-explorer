@@ -222,7 +222,7 @@ func (a *analysis) readPowerBuckets(ctx context.Context, s *spectra, dst []uint1
 			}
 			o := (f - base) * a.nb
 			for b := range a.nb {
-				_, _, _, pw, _ := bformat(&c, a.k0+b)
+				_, _, _, pw, _ := a.bmap.intensityBin(&c, a.k0+b)
 				dst[o+b] = histBucket(pw)
 			}
 		}

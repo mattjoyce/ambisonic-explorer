@@ -207,14 +207,17 @@ func checkGainParams(pct, limitDBFS float64) error {
 // to LimitDBFS (clamped to [-12, +36] dB). Computing this once per file keeps
 // chunked streaming renders level-consistent and sample-exact across joins.
 func EstimateAutoGain(ctx context.Context, r *Reader, l Layout, p AutoGainParams) (float64, error) {
-	ch, err := l.capsuleChannels()
+	info := r.Info()
+	if info.Channels != 4 {
+		return 0, fmt.Errorf("the file has %d channels: audio rendering needs 4 channels", info.Channels)
+	}
+	bmap, err := l.bFormat()
 	if err != nil {
 		return 0, err
 	}
 	if err := checkGainParams(p.Percentile, p.LimitDBFS); err != nil {
 		return 0, err
 	}
-	info := r.Info()
 	if info.Frames <= 0 {
 		return 0, errors.New("recording has no audio frames")
 	}
@@ -239,7 +242,7 @@ func EstimateAutoGain(ctx context.Context, r *Reader, l Layout, p AutoGainParams
 		if nWin > 1 {
 			start = int64(w) * (info.Frames - winFrames) / int64(nWin-1)
 		}
-		err := streamFloatBlocks(ctx, r, ch, omniParams, filt, start, start+winFrames, true, func(blk []float64, _ int) error {
+		err := streamFloatBlocks(ctx, r, bmap, omniParams, filt, start, start+winFrames, true, func(blk []float64, _ int) error {
 			for _, v := range blk {
 				hist.add(math.Abs(v))
 			}
@@ -260,7 +263,7 @@ func EstimateAutoGain(ctx context.Context, r *Reader, l Layout, p AutoGainParams
 
 // renderPlan holds the validated range, filter, and resolved gain for one render.
 type renderPlan struct {
-	ch          [4]int
+	bmap        bFormatMap
 	sr          int
 	nCh         int
 	startSample int64
@@ -272,11 +275,14 @@ type renderPlan struct {
 }
 
 func planRender(ctx context.Context, r *Reader, l Layout, p RenderParams) (*renderPlan, error) {
-	ch, err := l.capsuleChannels()
+	info := r.Info()
+	if info.Channels != 4 {
+		return nil, fmt.Errorf("the file has %d channels: audio rendering needs 4 channels", info.Channels)
+	}
+	bmap, err := l.bFormat()
 	if err != nil {
 		return nil, err
 	}
-	info := r.Info()
 	if err := p.check(info); err != nil {
 		return nil, err
 	}
@@ -306,7 +312,7 @@ func planRender(ctx context.Context, r *Reader, l Layout, p RenderParams) (*rend
 		}
 	}
 	return &renderPlan{
-		ch:          ch,
+		bmap:        bmap,
 		sr:          info.SampleRate,
 		nCh:         nCh,
 		startSample: startSample,
@@ -354,11 +360,14 @@ func Render(ctx context.Context, r *Reader, l Layout, p RenderParams) (RenderedA
 // lesson #2). Adjacent integer-frame renders with the same GainDB join
 // bit-for-bit identically at every sample rate.
 func RenderFrames(ctx context.Context, r *Reader, l Layout, p RenderParams, startFrame int64, frames int) (RenderedAudio, error) {
-	ch, err := l.capsuleChannels()
+	info := r.Info()
+	if info.Channels != 4 {
+		return RenderedAudio{}, fmt.Errorf("the file has %d channels: audio rendering needs 4 channels", info.Channels)
+	}
+	bmap, err := l.bFormat()
 	if err != nil {
 		return RenderedAudio{}, err
 	}
-	info := r.Info()
 	if info.Frames <= 0 {
 		return RenderedAudio{}, errors.New("recording has no audio frames")
 	}
@@ -379,7 +388,7 @@ func RenderFrames(ctx context.Context, r *Reader, l Layout, p RenderParams, star
 	if totalSamples > maxRIFFSamples {
 		return RenderedAudio{}, errors.New("rendered audio exceeds 4 GB RIFF WAV limit: render a shorter range")
 	}
-	rp, err := finalizeRenderPlan(ctx, r, l, p, ch, info, startFrame, endSample, nCh)
+	rp, err := finalizeRenderPlan(ctx, r, l, p, bmap, info, startFrame, endSample, nCh)
 	if err != nil {
 		return RenderedAudio{}, err
 	}
@@ -416,11 +425,14 @@ func RenderToWAV(ctx context.Context, r *Reader, l Layout, p RenderParams, path 
 // file is removed. Callers that need atomic no-clobber placement (e.g.,
 // os.Link) can place the returned file and remove it on failure.
 func RenderToWAVTemp(ctx context.Context, r *Reader, l Layout, p RenderParams, dir, pattern string) (string, RenderStats, error) {
-	ch, err := l.capsuleChannels()
+	info := r.Info()
+	if info.Channels != 4 {
+		return "", RenderStats{}, fmt.Errorf("the file has %d channels: audio rendering needs 4 channels", info.Channels)
+	}
+	bmap, err := l.bFormat()
 	if err != nil {
 		return "", RenderStats{}, err
 	}
-	info := r.Info()
 	if err := p.check(info); err != nil {
 		return "", RenderStats{}, err
 	}
@@ -442,7 +454,7 @@ func RenderToWAVTemp(ctx context.Context, r *Reader, l Layout, p RenderParams, d
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
 	}
-	rp, err := finalizeRenderPlan(ctx, r, l, p, ch, info, startSample, endSample, nCh)
+	rp, err := finalizeRenderPlan(ctx, r, l, p, bmap, info, startSample, endSample, nCh)
 	if err != nil {
 		cleanup()
 		return "", RenderStats{}, err
@@ -478,7 +490,7 @@ func createWAVTempIn(dir, pattern string) (*os.File, error) {
 }
 
 func finalizeRenderPlan(ctx context.Context, r *Reader, l Layout, p RenderParams,
-	ch [4]int, info Info, startSample, endSample int64, nCh int,
+	bmap bFormatMap, info Info, startSample, endSample int64, nCh int,
 ) (*renderPlan, error) {
 	fLo := max(p.HighpassHz, p.BandLoHz)
 	filt, err := newFIRFilter(info.SampleRate, fLo, p.BandHiHz)
@@ -497,7 +509,7 @@ func finalizeRenderPlan(ctx context.Context, r *Reader, l Layout, p RenderParams
 		}
 	}
 	return &renderPlan{
-		ch: ch, sr: info.SampleRate, nCh: nCh,
+		bmap: bmap, sr: info.SampleRate, nCh: nCh,
 		startSample: startSample, endSample: endSample, nFrames: int(endSample - startSample),
 		filt: filt, gainDB: gainDB, limitDBFS: p.LimitDBFS,
 	}, nil
@@ -528,7 +540,7 @@ func (rp *renderPlan) streamPCM16(ctx context.Context, r *Reader, p RenderParams
 	var peak float64
 	var limited, nonFinite int
 	var pcmBuf []int16
-	err := streamFloatBlocks(ctx, r, rp.ch, p, rp.filt, rp.startSample, rp.endSample, false, func(blk []float64, nf int) error {
+	err := streamFloatBlocks(ctx, r, rp.bmap, p, rp.filt, rp.startSample, rp.endSample, false, func(blk []float64, nf int) error {
 		nonFinite += nf
 		if cap(pcmBuf) < len(blk) {
 			pcmBuf = make([]int16, len(blk))
@@ -704,11 +716,11 @@ func blackman(n, total int) float64 {
 // overlap-save blocks, reading multi-block chunks from r so network shares pay
 // few round trips while keeping memory fixed (~3 MB). Each block is passed to
 // emit along with the count of non-finite source samples zeroed inside it.
-func streamFloatBlocks(ctx context.Context, r *Reader, ch [4]int, p RenderParams, filt *firFilter,
+func streamFloatBlocks(ctx context.Context, r *Reader, bmap bFormatMap, p RenderParams, filt *firFilter,
 	startSample, endSample int64, clampOutliers bool, emit func(blk []float64, nonFinite int) error,
 ) error {
 	nCh := modeChannels(p.Mode)
-	mixer := newBlockMixer(ch, p, clampOutliers)
+	mixer := newBlockMixer(bmap, p, clampOutliers)
 	if filt == nil {
 		return streamUnfilteredBlocks(ctx, r, &mixer, nCh, startSample, endSample, emit)
 	}
@@ -817,7 +829,7 @@ func readPaddedFrames(r *Reader, totalFrames, start int64, count int, dst []floa
 // running sin/cos on every sample (Fable R3.5 review, H6) and sanitises
 // non-finite float samples before the FIR filter (A6).
 type blockMixer struct {
-	ch            [4]int
+	bmap          bFormatMap
 	mode          RenderMode
 	pattern       float64
 	ux, uy, uz    float64
@@ -825,8 +837,8 @@ type blockMixer struct {
 	clampOutliers bool
 }
 
-func newBlockMixer(ch [4]int, p RenderParams, clampOutliers bool) blockMixer {
-	m := blockMixer{ch: ch, mode: p.Mode, pattern: p.Pattern, clampOutliers: clampOutliers}
+func newBlockMixer(bmap bFormatMap, p RenderParams, clampOutliers bool) blockMixer {
+	m := blockMixer{bmap: bmap, mode: p.Mode, pattern: p.Pattern, clampOutliers: clampOutliers}
 	switch p.Mode {
 	case RenderBeam:
 		m.ux, m.uy, m.uz = Unit(p.Az, p.El)
@@ -858,15 +870,16 @@ func (m blockMixer) mix(pcm []float32, dst []float64) int {
 	var nf int
 	pat := m.pattern
 	vpat := 1 - pat
+	ch := m.bmap.ch
 	for i := range n {
-		c0, b0 := m.clean(pcm[i*4+m.ch[0]])
-		c1, b1 := m.clean(pcm[i*4+m.ch[1]])
-		c2, b2 := m.clean(pcm[i*4+m.ch[2]])
-		c3, b3 := m.clean(pcm[i*4+m.ch[3]])
+		c0, b0 := m.clean(pcm[i*4+ch[0]])
+		c1, b1 := m.clean(pcm[i*4+ch[1]])
+		c2, b2 := m.clean(pcm[i*4+ch[2]])
+		c3, b3 := m.clean(pcm[i*4+ch[3]])
 		if b0 || b1 || b2 || b3 {
 			nf++
 		}
-		w, x, y, z := AToB(c0, c1, c2, c3)
+		w, x, y, z := m.bmap.toB32(c0, c1, c2, c3)
 		omni := float64(w) / 2
 		switch m.mode {
 		case RenderOmni:

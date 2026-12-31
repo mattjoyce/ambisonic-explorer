@@ -1,7 +1,7 @@
 # Ambisonic Explorer: working agreements
 
 A local app for exploring a first-order ambisonic field recording: where each sound came from, when, and what it
-sounds like listening toward it. Read `README.md`, then `SPEC.md`, `NOTES.md`, `GOTCHAS.md` and `ADVICE.md`. What
+sounds like listening toward it. Read `README.md`, then `docs/SPEC.md`, `docs/NOTES.md`, `docs/GOTCHAS.md` and `docs/ADVICE.md`. What
 happened and why is in `lab-notes.md`; decisions to circle back to are in `docs/decisions.md`.
 
 ## Done means the gate passes

@@ -1131,7 +1131,7 @@
     document.title = f.name + " — ambix";
     var cacheNote = f.cache.fallback ? "fallback cache" : ".ambix cache";
     $("fileMeta").textContent = f.name + " · " + mmss(DUR) + " · " + fileSampleRate + " Hz " +
-      f.format.bits_per_sample + "-bit · " + f.layout.id + " (" + cacheNote + ")";
+      f.format.bits_per_sample + "-bit · " + (f.layout.id || f.layout.format) + " (" + cacheNote + ")";
 
     if (f.problems && f.problems.length > 0) {
       $("problems").style.display = "block";
@@ -2579,18 +2579,10 @@
   var lastAutoExpPath = "";
   function suggestExportPath(kind) {
     if (!filePath) return "";
-    var sep = filePath.lastIndexOf("/") >= 0 ? "/" : "\\";
-    var idx = filePath.lastIndexOf(sep);
-    var dir = idx >= 0 ? filePath.slice(0, idx) : ".";
-    var base = idx >= 0 ? filePath.slice(idx + 1) : filePath;
-    var dot = base.lastIndexOf(".");
-    var stem = dot > 0 ? base.slice(0, dot) : base;
-    var suffix = ".ambix-export.json";
-    if (kind === "markers_json") suffix = ".markers.json";
-    else if (kind === "markers_md") suffix = ".markers.md";
-    else if (kind === "track_csv") suffix = ".track.csv";
-    else if (kind === "beam_wav") suffix = ".beam.wav";
-    return dir + sep + stem + suffix;
+    if (R7 && typeof R7.suggestExportPath === "function") {
+      return R7.suggestExportPath(filePath, kind);
+    }
+    return "";
   }
 
   function updateDefaultExportPath(forceReplace) {

@@ -129,6 +129,31 @@ func TestInfoLayoutStatedByHand(t *testing.T) {
 	}
 }
 
+func TestInfoBFormatLayoutsStatedByHand(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		id     string
+		prefix string
+	}{
+		{"ambix", "ambix: AmbiX, W Y Z X, mic none (stated by hand)"},
+		{"fuma", "fuma: FuMa, W X Y Z, mic none (stated by hand)"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			t.Parallel()
+			code, out, errOut := runInfo(t, "--layout", tc.id, plainWAV(t))
+			if code != exitOK {
+				t.Fatalf("exit %d: %s", code, errOut)
+			}
+			if got := field(out, "layout"); got != tc.prefix {
+				t.Errorf("layout = %q, want %q", got, tc.prefix)
+			}
+			if got := field(out, "A-format"); got != "false" {
+				t.Errorf("A-format = %q, want false", got)
+			}
+		})
+	}
+}
+
 func TestInfoRefusesWhatItCannotUse(t *testing.T) {
 	t.Parallel()
 	cases := []struct {

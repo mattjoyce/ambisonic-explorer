@@ -101,11 +101,14 @@ func EstimateSpecRange(ctx context.Context, r *Reader, layout Layout) (SpecRange
 	if r == nil {
 		return SpecRange{}, errors.New("spectrogram reader is nil")
 	}
-	caps, err := layout.capsuleChannels()
+	info := r.Info()
+	if info.Channels != 4 {
+		return SpecRange{}, fmt.Errorf("the file has %d channels: spectrogram rendering needs 4 channels", info.Channels)
+	}
+	bmap, err := layout.bFormat()
 	if err != nil {
 		return SpecRange{}, err
 	}
-	info := r.Info()
 	if info.Frames <= 0 || info.SampleRate <= 0 {
 		return SpecRange{MinDB: -95, MaxDB: -35}, nil
 	}
@@ -136,7 +139,7 @@ func EstimateSpecRange(ctx context.Context, r *Reader, layout Layout) (SpecRange
 		if err := r.ReadFrames(start, buf[:got*info.Channels]); err != nil {
 			return SpecRange{}, err
 		}
-		fillSpecWindow(fftBuf, buf[:got*info.Channels], info.Channels, caps, got, hann)
+		fillSpecWindow(fftBuf, buf[:got*info.Channels], info.Channels, bmap, got, hann)
 		if err := FFT(fftBuf); err != nil {
 			return SpecRange{}, err
 		}
@@ -189,11 +192,14 @@ func RenderSpecTile(ctx context.Context, r *Reader, layout Layout, zoom, index i
 	if r == nil {
 		return nil, errors.New("spectrogram reader is nil")
 	}
-	caps, err := layout.capsuleChannels()
+	info := r.Info()
+	if info.Channels != 4 {
+		return nil, fmt.Errorf("the file has %d channels: spectrogram rendering needs 4 channels", info.Channels)
+	}
+	bmap, err := layout.bFormat()
 	if err != nil {
 		return nil, err
 	}
-	info := r.Info()
 	sp := PlanSpec(info)
 	zi, err := sp.ZoomInfo(zoom)
 	if err != nil {
@@ -207,7 +213,7 @@ func RenderSpecTile(ctx context.Context, r *Reader, layout Layout, zoom, index i
 	}
 
 	img := image.NewPaletted(image.Rect(0, 0, sp.WidthPx, sp.HeightPx), specPalette)
-	if err := fillSpecTileImage(ctx, r, info, caps, sp, zi, index, dbRange, img); err != nil {
+	if err := fillSpecTileImage(ctx, r, info, bmap, sp, zi, index, dbRange, img); err != nil {
 		return nil, err
 	}
 	var out bytes.Buffer
@@ -258,7 +264,7 @@ func SpecTileFilename(zoom, index int) string {
 	return "z" + strconv.Itoa(zoom) + "_" + strconv.Itoa(index) + ".png"
 }
 
-func fillSpecTileImage(ctx context.Context, r *Reader, info Info, caps [4]int, sp SpecLayout, zi SpecZoomInfo, index int, dbRange SpecRange, img *image.Paletted) error {
+func fillSpecTileImage(ctx context.Context, r *Reader, info Info, bmap bFormatMap, sp SpecLayout, zi SpecZoomInfo, index int, dbRange SpecRange, img *image.Paletted) error {
 	sr := float64(info.SampleRate)
 	n := sp.FFTSize
 	halfN := n / 2
@@ -302,7 +308,7 @@ func fillSpecTileImage(ctx context.Context, r *Reader, info Info, caps [4]int, s
 				return err
 			}
 		}
-		fillSpecWindowOffset(fftBuf, raw, info.Channels, caps, bufStart, bufCount, winStart, hann)
+		fillSpecWindowOffset(fftBuf, raw, info.Channels, bmap, bufStart, bufCount, winStart, hann)
 		if err := FFT(fftBuf); err != nil {
 			return err
 		}
@@ -366,23 +372,21 @@ func specPaletteIndex(u float64) uint8 {
 	return uint8(v)
 }
 
-// fillSpecWindow fills fftBuf from a contiguous block starting at sample 0 of raw.
-// W = 0.5 * (FLU + FRD + BLD + BRU) is invariant to capsule permutation.
-func fillSpecWindow(fftBuf []complex128, raw []float32, ch int, caps [4]int, got int, hann []float64) {
+// fillSpecWindow fills fftBuf from a contiguous block starting at sample 0 of raw
+// with pressure-scaled omni W/2 = p for A-format, AmbiX, or FuMa.
+func fillSpecWindow(fftBuf []complex128, raw []float32, ch int, bmap bFormatMap, got int, hann []float64) {
 	n := len(fftBuf)
 	for i := range n {
 		if i >= got {
 			fftBuf[i] = 0
 			continue
 		}
-		base := i * ch
-		w := 0.5 * (cleanSample32(raw[base+caps[0]]) + cleanSample32(raw[base+caps[1]]) +
-			cleanSample32(raw[base+caps[2]]) + cleanSample32(raw[base+caps[3]]))
+		w := bmap.wSpec(raw, i*ch)
 		fftBuf[i] = complex(w*hann[i], 0)
 	}
 }
 
-func fillSpecWindowOffset(fftBuf []complex128, raw []float32, ch int, caps [4]int, bufStart int64, bufCount int, winStart int64, hann []float64) {
+func fillSpecWindowOffset(fftBuf []complex128, raw []float32, ch int, bmap bFormatMap, bufStart int64, bufCount int, winStart int64, hann []float64) {
 	n := len(fftBuf)
 	for i := range n {
 		sIdx := winStart + int64(i) - bufStart
@@ -390,9 +394,7 @@ func fillSpecWindowOffset(fftBuf []complex128, raw []float32, ch int, caps [4]in
 			fftBuf[i] = 0
 			continue
 		}
-		base := int(sIdx) * ch
-		w := 0.5 * (cleanSample32(raw[base+caps[0]]) + cleanSample32(raw[base+caps[1]]) +
-			cleanSample32(raw[base+caps[2]]) + cleanSample32(raw[base+caps[3]]))
+		w := bmap.wSpec(raw, int(sIdx)*ch)
 		fftBuf[i] = complex(w*hann[i], 0)
 	}
 }

@@ -115,4 +115,35 @@ test("parseExcludeBands handles valid lists and rejects malformed input", () => 
   assert.equal(R7.parseExcludeBands("abc").ok, false);
 });
 
+test("suggestExportPath handles Windows drives, spaces, UNC, mixed slashes, and POSIX paths", () => {
+  assert.equal(
+    R7.suggestExportPath("/Volumes/Projects/fpv/261206_001.WAV", "markers_json"),
+    "/Volumes/Projects/fpv/261206_001.markers.json"
+  );
+  assert.equal(
+    R7.suggestExportPath("P:\\fpv\\flights\\2026-12-06 bark huts\\261206_001.WAV", "markers_json"),
+    "P:\\fpv\\flights\\2026-12-06 bark huts\\261206_001.markers.json"
+  );
+  assert.equal(
+    R7.suggestExportPath("P:\\261206_001.WAV", "beam_wav"),
+    "P:\\261206_001.beam.wav"
+  );
+  assert.equal(
+    R7.suggestExportPath("P:/fpv\\261206_001.WAV", "track_csv"),
+    "P:/fpv\\261206_001.track.csv"
+  );
+  assert.equal(
+    R7.suggestExportPath("\\\\nas\\Projects\\bark huts\\rec.wav", "markers_md"),
+    "\\\\nas\\Projects\\bark huts\\rec.markers.md"
+  );
+  assert.equal(
+    R7.suggestExportPath("/rec.wav", "markers_json"),
+    "/rec.markers.json"
+  );
+  assert.equal(
+    R7.suggestExportPath("rec.wav", "markers_json"),
+    "./rec.markers.json"
+  );
+});
+
 console.log(`ALL ${passed} R7 LOGIC TESTS PASSED`);

@@ -77,7 +77,7 @@ func Track(ctx context.Context, r *Reader, l Layout, p TrackParams) ([]TrackRow,
 // one Track call.
 type trackPlan struct {
 	r          *Reader
-	ch         [4]int
+	bmap       bFormatMap
 	sr         int
 	n, hop     int
 	pad        int
@@ -92,11 +92,14 @@ type trackPlan struct {
 }
 
 func newTrackPlan(r *Reader, l Layout, p TrackParams, workers int) (*trackPlan, error) {
-	ch, err := l.capsuleChannels()
+	info := r.Info()
+	if info.Channels != 4 {
+		return nil, fmt.Errorf("the file has %d channels: tone tracking needs 4 channels (A-format capsules or first-order B-format)", info.Channels)
+	}
+	bmap, err := l.bFormat()
 	if err != nil {
 		return nil, err
 	}
-	info := r.Info()
 	sr := info.SampleRate
 	if err := p.check(sr); err != nil {
 		return nil, err
@@ -115,7 +118,7 @@ func newTrackPlan(r *Reader, l Layout, p TrackParams, workers int) (*trackPlan, 
 	pad := max(1, 17*p.N/2048)
 	return &trackPlan{
 		r:          r,
-		ch:         ch,
+		bmap:       bmap,
 		sr:         sr,
 		n:          p.N,
 		hop:        p.Hop,
@@ -311,7 +314,7 @@ func (tw *trackWorker) runBlock(lo, hi int, dst []TrackRow) error {
 func (tw *trackWorker) scoreFrame(frameIdx int, pcm []float32) (TrackRow, error) {
 	tp := tw.tp
 	for c := range 4 {
-		ch := tp.ch[c]
+		ch := tp.bmap.ch[c]
 		b := tw.buf[c]
 		for k := range tp.n {
 			b[k] = complex(float64(pcm[k*4+ch])*tp.hann[k], 0)
@@ -323,12 +326,11 @@ func (tw *trackWorker) scoreFrame(frameIdx int, pcm []float32) (TrackRow, error)
 	const floor = 1e-9
 	floorLog := math.Log(floor)
 	for k := range tp.nBins {
-		flu, frd, bld, bru := tw.buf[0][k], tw.buf[1][k], tw.buf[2][k], tw.buf[3][k]
-		w := flu + frd + bld + bru
+		w, x, y, z := tp.bmap.toBComplex(tw.buf[0][k], tw.buf[1][k], tw.buf[2][k], tw.buf[3][k])
 		tw.w[k] = w
-		tw.x[k] = (flu + frd - bld - bru) * sqrt3
-		tw.y[k] = (flu - frd + bld - bru) * sqrt3
-		tw.z[k] = (flu - frd - bld + bru) * sqrt3
+		tw.x[k] = x
+		tw.y[k] = y
+		tw.z[k] = z
 		mag := cmplx.Abs(w)
 		if isFinite(mag) {
 			tw.logMag[k] = math.Log(mag + floor)

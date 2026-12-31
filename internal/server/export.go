@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -142,6 +143,14 @@ func validateExportPath(srcPath, cacheDir, rawDst string, force bool) (string, i
 	return dstPath, http.StatusOK, ""
 }
 
+func pathsEqual(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
 func pathInsideDir(dir, target string) bool {
 	dirAbs, err1 := filepath.Abs(dir)
 	tgtAbs, err2 := filepath.Abs(target)
@@ -156,6 +165,10 @@ func pathInsideDir(dir, target string) bool {
 	} else if parentReal, err := filepath.EvalSymlinks(filepath.Dir(tgtAbs)); err == nil {
 		tgtAbs = filepath.Join(parentReal, filepath.Base(tgtAbs))
 	}
+	if runtime.GOOS == "windows" {
+		dirAbs = strings.ToLower(dirAbs)
+		tgtAbs = strings.ToLower(tgtAbs)
+	}
 	rel, err := filepath.Rel(dirAbs, tgtAbs)
 	if err != nil {
 		return false
@@ -164,21 +177,21 @@ func pathInsideDir(dir, target string) bool {
 }
 
 func sameAsSourceRecording(srcPath, dstPath string) bool {
-	if filepath.Clean(srcPath) == filepath.Clean(dstPath) {
+	if pathsEqual(srcPath, dstPath) {
 		return true
 	}
 	srcReal, srcErr := filepath.EvalSymlinks(srcPath)
-	if dstReal, dstErr := filepath.EvalSymlinks(dstPath); srcErr == nil && dstErr == nil && srcReal == dstReal {
+	if dstReal, dstErr := filepath.EvalSymlinks(dstPath); srcErr == nil && dstErr == nil && pathsEqual(srcReal, dstReal) {
 		return true
 	}
 	// Resolve parent symlink + basename so a symlinked directory pointing at
 	// the source folder is caught even before dstPath exists.
 	if parentReal, err := filepath.EvalSymlinks(filepath.Dir(dstPath)); err == nil {
 		candidate := filepath.Join(parentReal, filepath.Base(dstPath))
-		if srcErr == nil && candidate == srcReal {
+		if srcErr == nil && pathsEqual(candidate, srcReal) {
 			return true
 		}
-		if candidate == filepath.Clean(srcPath) {
+		if pathsEqual(candidate, srcPath) {
 			return true
 		}
 	}

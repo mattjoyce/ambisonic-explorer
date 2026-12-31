@@ -3,6 +3,7 @@ package ambi
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 )
@@ -10,10 +11,10 @@ import (
 // Layout says what each channel of a recording holds and how the mic stood.
 // It is data: a new microphone is a new entry in knownLayouts, not new code.
 type Layout struct {
-	ID     string   // "h3vr-a-upright", for stating a layout by hand
+	ID     string   // "h3vr-a-upright", "ambix", or "fuma", for stating a layout by hand
 	Format string   // FormatA (capsules), FormatAmbiX or FormatFuMa (B-format)
-	Tracks []string // what each channel holds, in channel order: FLU FRD BLD BRU
-	Mic    string   // mic position: "Upright"
+	Tracks []string // what each channel holds, in channel order (e.g. FLU FRD BLD BRU or W Y Z X)
+	Mic    string   // mic position: "Upright" (required for A-format; optional for B-format)
 	From   string   // where it came from: "bext and iXML", "bext", "stated by hand"
 }
 
@@ -25,11 +26,11 @@ const (
 )
 
 // knownLayouts are the layouts ambix knows, by the name used to state one by
-// hand. Only the H3-VR's A-format, mic upright, has a conversion that has
-// been checked (GOTCHAS.md, "Not verified"). Unexported, so no caller can
-// change it; LayoutByID hands out copies.
+// hand. Unexported, so no caller can change it; LayoutByID hands out copies.
 var knownLayouts = []Layout{
 	{ID: "h3vr-a-upright", Format: FormatA, Tracks: []string{"FLU", "FRD", "BLD", "BRU"}, Mic: "Upright"},
+	{ID: "ambix", Format: FormatAmbiX, Tracks: []string{"W", "Y", "Z", "X"}},
+	{ID: "fuma", Format: FormatFuMa, Tracks: []string{"W", "X", "Y", "Z"}},
 }
 
 // capsules are the A-format capsule names in the order AToB takes them.
@@ -41,7 +42,10 @@ func StateByHand() string {
 	for i, l := range knownLayouts {
 		ids[i] = l.ID
 	}
-	return "state the layout by hand with --layout " + strings.Join(ids, " or ")
+	if len(ids) <= 1 {
+		return "state the layout by hand with --layout " + strings.Join(ids, "")
+	}
+	return "state the layout by hand with --layout " + strings.Join(ids[:len(ids)-1], ", ") + " or " + ids[len(ids)-1]
 }
 
 // LayoutByID returns a known layout, marked as stated by hand.
@@ -86,7 +90,13 @@ func (i Info) Layout() (Layout, error) {
 		return Layout{}, fmt.Errorf("the file is A-format but does not say how the mic stood: %s", StateByHand())
 	}
 	for _, k := range knownLayouts {
-		if k.Format == l.Format && k.Mic == l.Mic && sameSet(k.Tracks, l.Tracks) {
+		if k.Format != l.Format {
+			continue
+		}
+		if k.Mic != "" && k.Mic != l.Mic {
+			continue
+		}
+		if sameTrackSet(l.Format, k.Tracks, l.Tracks) {
 			l.ID = k.ID
 		}
 	}
@@ -113,8 +123,15 @@ func (i Info) declaredTracks() ([]string, string, error) {
 		StateByHand())
 }
 
-func sameSet(a, b []string) bool {
-	a, b = slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b))
+func sameTrackSet(format string, want, got []string) bool {
+	if len(want) != len(got) {
+		return false
+	}
+	if format == FormatAmbiX || format == FormatFuMa {
+		_, err := bFormatChannels(format, got)
+		return err == nil
+	}
+	a, b := slices.Sorted(slices.Values(want)), slices.Sorted(slices.Values(got))
 	return slices.Equal(a, b)
 }
 
@@ -124,28 +141,178 @@ func (i Info) IsAFormat() bool {
 	return err == nil && l.Format == FormatA
 }
 
-// capsuleChannels returns, for FLU, FRD, BLD and BRU in turn, the channel
-// that holds it. It refuses any layout without a checked conversion, so the
-// analysis never runs on a guess.
-func (l Layout) capsuleChannels() ([4]int, error) {
-	var ch [4]int
-	switch {
-	case l.Format == FormatAmbiX || l.Format == FormatFuMa:
-		return ch, fmt.Errorf("the file is %s (B-format): reading B-format is card R8, not built yet", l.Format)
-	case l.Format != FormatA:
-		return ch, fmt.Errorf("layout format %q is not one ambix can analyse", l.Format)
-	case l.Mic != "Upright":
-		return ch, fmt.Errorf("mic position %q: only Upright has a checked conversion (GOTCHAS.md, \"Not verified\")", l.Mic)
-	case len(l.Tracks) != 4:
-		return ch, fmt.Errorf("an A-format layout has 4 capsules, this one names %d tracks", len(l.Tracks))
+type bFormatKind uint8
+
+const (
+	bKindAFormat bFormatKind = iota
+	bKindAmbiX
+	bKindFuMa
+)
+
+// bFormatMap converts raw 4-channel frames from A-format, AmbiX (SN3D), or
+// FuMa into ambix's internal B-format convention (W = 2p, [X, Y, Z] = 2p*u).
+// For A-format, ch holds channel indices for [FLU, FRD, BLD, BRU].
+// For AmbiX/FuMa, ch holds channel indices for [W, X, Y, Z].
+type bFormatMap struct {
+	kind bFormatKind
+	ch   [4]int
+}
+
+func (m bFormatMap) toB32(c0, c1, c2, c3 float32) (w, x, y, z float32) {
+	switch m.kind {
+	case bKindAFormat:
+		return AToB(c0, c1, c2, c3)
+	case bKindAmbiX:
+		return 2 * c0, 2 * c1, 2 * c2, 2 * c3
+	case bKindFuMa:
+		const wGain = float32(2 * math.Sqrt2)
+		return wGain * c0, 2 * c1, 2 * c2, 2 * c3
+	default:
+		return 0, 0, 0, 0
 	}
-	for k, name := range capsules {
-		c := slices.Index(l.Tracks, name)
-		if c < 0 {
-			return ch, fmt.Errorf("the layout names tracks %s, with no %s capsule: %s",
-				strings.Join(l.Tracks, " "), name, StateByHand())
+}
+
+func (m bFormatMap) toBComplex(c0, c1, c2, c3 complex128) (w, x, y, z complex128) {
+	switch m.kind {
+	case bKindAFormat:
+		w = c0 + c1 + c2 + c3
+		x = (c0 + c1 - c2 - c3) * sqrt3
+		y = (c0 - c1 + c2 - c3) * sqrt3
+		z = (c0 - c1 - c2 + c3) * sqrt3
+		return w, x, y, z
+	case bKindAmbiX:
+		return 2 * c0, 2 * c1, 2 * c2, 2 * c3
+	case bKindFuMa:
+		const wGain = 2 * math.Sqrt2
+		return complex(wGain, 0) * c0, 2 * c1, 2 * c2, 2 * c3
+	default:
+		return 0, 0, 0, 0
+	}
+}
+
+// wSpec returns pressure-scaled omni W/2 = p for spectrogram rendering.
+func (m bFormatMap) wSpec(raw []float32, base int) float64 {
+	switch m.kind {
+	case bKindAFormat:
+		return 0.5 * (cleanSample32(raw[base+m.ch[0]]) + cleanSample32(raw[base+m.ch[1]]) +
+			cleanSample32(raw[base+m.ch[2]]) + cleanSample32(raw[base+m.ch[3]]))
+	case bKindAmbiX:
+		return cleanSample32(raw[base+m.ch[0]])
+	case bKindFuMa:
+		return math.Sqrt2 * cleanSample32(raw[base+m.ch[0]])
+	default:
+		return 0
+	}
+}
+
+// wInternal returns internal-scaled omni W = 2p (matching toB32 / toBComplex).
+func (m bFormatMap) wInternal(raw []float32, base int) float64 {
+	switch m.kind {
+	case bKindAFormat:
+		return cleanSample32(raw[base+m.ch[0]]) + cleanSample32(raw[base+m.ch[1]]) +
+			cleanSample32(raw[base+m.ch[2]]) + cleanSample32(raw[base+m.ch[3]])
+	case bKindAmbiX:
+		return 2.0 * cleanSample32(raw[base+m.ch[0]])
+	case bKindFuMa:
+		return (2.0 * math.Sqrt2) * cleanSample32(raw[base+m.ch[0]])
+	default:
+		return 0
+	}
+}
+
+// bFormat resolves a Layout into a validated 4-channel converter. It refuses
+// any layout without a checked conversion so analysis never runs on a guess.
+func (l Layout) bFormat() (bFormatMap, error) {
+	switch l.Format {
+	case FormatA:
+		if l.Mic != "Upright" {
+			return bFormatMap{}, fmt.Errorf("mic position %q: only Upright has a checked conversion (GOTCHAS.md, \"Not verified\")", l.Mic)
 		}
-		ch[k] = c
+		if len(l.Tracks) != 4 {
+			return bFormatMap{}, fmt.Errorf("an A-format layout has 4 capsules, this one names %d tracks", len(l.Tracks))
+		}
+		var ch [4]int
+		for k, name := range capsules {
+			c := slices.Index(l.Tracks, name)
+			if c < 0 {
+				return bFormatMap{}, fmt.Errorf("the layout names tracks %s, with no %s capsule: %s",
+					strings.Join(l.Tracks, " "), name, StateByHand())
+			}
+			ch[k] = c
+		}
+		return bFormatMap{kind: bKindAFormat, ch: ch}, nil
+	case FormatAmbiX:
+		ch, err := bFormatChannels(FormatAmbiX, l.Tracks)
+		if err != nil {
+			return bFormatMap{}, err
+		}
+		return bFormatMap{kind: bKindAmbiX, ch: ch}, nil
+	case FormatFuMa:
+		ch, err := bFormatChannels(FormatFuMa, l.Tracks)
+		if err != nil {
+			return bFormatMap{}, err
+		}
+		return bFormatMap{kind: bKindFuMa, ch: ch}, nil
+	default:
+		return bFormatMap{}, fmt.Errorf("layout format %q is not one ambix can analyse", l.Format)
+	}
+}
+
+// bFormatChannels resolves a 4-track B-format track list into channel indices
+// for [W, X, Y, Z]. AmbiX accepts W/X/Y/Z or ACN0..ACN3; FuMa accepts W/X/Y/Z.
+func bFormatChannels(format string, tracks []string) ([4]int, error) {
+	var ch [4]int
+	if len(tracks) != 4 {
+		return ch, fmt.Errorf("a first-order %s layout has 4 channels, this one names %d tracks: %s",
+			format, len(tracks), StateByHand())
+	}
+	ch = [4]int{-1, -1, -1, -1}
+	names := [4]string{"W", "X", "Y", "Z"}
+	for i, raw := range tracks {
+		comp := normalizeBFormatTrack(format, raw)
+		if comp < 0 {
+			return [4]int{}, fmt.Errorf("the %s layout names tracks %s; track %q is not a recognised B-format channel: %s",
+				format, strings.Join(tracks, " "), raw, StateByHand())
+		}
+		if ch[comp] >= 0 {
+			return [4]int{}, fmt.Errorf("the %s layout names tracks %s, with duplicate %s channel: %s",
+				format, strings.Join(tracks, " "), names[comp], StateByHand())
+		}
+		ch[comp] = i
+	}
+	for comp, idx := range ch {
+		if idx < 0 {
+			return [4]int{}, fmt.Errorf("the %s layout names tracks %s, with no %s channel: %s",
+				format, strings.Join(tracks, " "), names[comp], StateByHand())
+		}
 	}
 	return ch, nil
+}
+
+// normalizeBFormatTrack maps a declared B-format track name to [0=W, 1=X, 2=Y, 3=Z].
+func normalizeBFormatTrack(format, raw string) int {
+	t := strings.ToUpper(strings.TrimSpace(raw))
+	switch t {
+	case "W":
+		return 0
+	case "X":
+		return 1
+	case "Y":
+		return 2
+	case "Z":
+		return 3
+	}
+	if format == FormatAmbiX {
+		switch t {
+		case "ACN0", "ACN 0":
+			return 0
+		case "ACN1", "ACN 1":
+			return 2 // Y
+		case "ACN2", "ACN 2":
+			return 3 // Z
+		case "ACN3", "ACN 3":
+			return 1 // X
+		}
+	}
+	return -1
 }

@@ -148,7 +148,7 @@ type analysis struct {
 	r       *Reader
 	p       Params
 	plan    Plan
-	caps    [4]int // caps[k] is the channel holding capsule k of FLU, FRD, BLD, BRU
+	bmap    bFormatMap // maps raw 4-channel frames (A-format, AmbiX, or FuMa) to internal B-format
 	sr      float64
 	k0      int       // the band's first FFT bin
 	nb      int       // bins in the band
@@ -173,9 +173,9 @@ func PlanAnalysis(r *Reader, l Layout, p Params) (Plan, error) {
 // workers below 1 means one per CPU.
 func newAnalysis(r *Reader, l Layout, p Params, workers int) (*analysis, error) {
 	if r.plan.channels != 4 {
-		return nil, fmt.Errorf("the file has %d channels: direction finding needs the 4 capsule channels of an A-format recording", r.plan.channels)
+		return nil, fmt.Errorf("the file has %d channels: direction finding needs 4 channels (A-format capsules or first-order B-format)", r.plan.channels)
 	}
-	caps, err := l.capsuleChannels()
+	bmap, err := l.bFormat()
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +201,7 @@ func newAnalysis(r *Reader, l Layout, p Params, workers int) (*analysis, error) 
 	if workers < 1 {
 		workers = runtime.GOMAXPROCS(0)
 	}
-	a := &analysis{r: r, p: p, plan: plan, caps: caps, sr: sr, k0: k0, nb: nb, nfr: nfr, chunk: chunk, workers: workers}
+	a := &analysis{r: r, p: p, plan: plan, bmap: bmap, sr: sr, k0: k0, nb: nb, nfr: nfr, chunk: chunk, workers: workers}
 	if plan.Mode == MedianWindow {
 		a.histPow = newHistPowers()
 	}
@@ -334,7 +334,7 @@ func (a *analysis) medians(ctx context.Context, m medianer) ([]float32, error) {
 				return err
 			}
 			for b := range a.nb {
-				_, _, _, pw[(i-lo)*a.nb+b], _ = bformat(&c, a.k0+b)
+				_, _, _, pw[(i-lo)*a.nb+b], _ = a.bmap.intensityBin(&c, a.k0+b)
 			}
 		}
 		mu.Lock()
@@ -559,19 +559,15 @@ func (s *spectra) frame(f int) ([4][]complex128, error) {
 			return [4][]complex128{}, err
 		}
 	}
-	k := s.a.caps
+	k := s.a.bmap.ch
 	return [4][]complex128{s.c[k[0]], s.c[k[1]], s.c[k[2]], s.c[k[3]]}, nil
 }
 
-// bformat converts bin k of the capsule spectra (FLU, FRD, BLD, BRU) to
-// B-format and returns the intensity terms, the power |W|^2 and the energy.
-// Both passes use it, so pass 1's power is bit-for-bit pass 2's.
-func bformat(c *[4][]complex128, k int) (ix, iy, iz, pw, en float32) {
-	flu, frd, bld, bru := c[0][k], c[1][k], c[2][k], c[3][k]
-	w := flu + frd + bld + bru
-	x := (flu + frd - bld - bru) * sqrt3
-	y := (flu - frd + bld - bru) * sqrt3
-	z := (flu - frd - bld + bru) * sqrt3
+// intensityBin converts bin k of the channel spectra to internal B-format and
+// returns the intensity terms, the power |W|^2 and the energy. Both passes use
+// it, so pass 1's power is bit-for-bit pass 2's.
+func (m bFormatMap) intensityBin(c *[4][]complex128, k int) (ix, iy, iz, pw, en float32) {
+	w, x, y, z := m.toBComplex(c[0][k], c[1][k], c[2][k], c[3][k])
 	cw := complex(real(w), -imag(w))
 	return float32(real(cw * x)), float32(real(cw * y)), float32(real(cw * z)), float32(real(cw * w)),
 		float32(0.5 * (real(cw*w) + sq(x) + sq(y) + sq(z)))
@@ -619,7 +615,7 @@ func (g *grid) fillFrame(s *spectra, f, row, k0 int) error {
 	}
 	o := row * g.nb
 	for b := range g.nb {
-		g.ix[o+b], g.iy[o+b], g.iz[o+b], g.pw[o+b], g.en[o+b] = bformat(&c, k0+b)
+		g.ix[o+b], g.iy[o+b], g.iz[o+b], g.pw[o+b], g.en[o+b] = s.a.bmap.intensityBin(&c, k0+b)
 	}
 	return nil
 }

@@ -1,29 +1,145 @@
-# Ambisonic Explorer: spec folder
+# Ambisonic Explorer (`ambix`)
 
-This folder is a hand-over. It specifies a standalone app for exploring a field recording made with a first-order ambisonic microphone (first target: Zoom H3-VR): see where each sound came from in 3D, scrub through time, and listen in any direction.
+Explore a first-order ambisonic field recording in 3D: see where each sound came from, scrub through time on a spectrogram, follow harmonic tones, mark events, and listen toward any direction with a virtual microphone.
 
-It was written on 6 December 2026 at the end of a working session on one real recording (a small FPV quad flown round the microphone in a park). Everything under "what worked" was run on that recording. The folder is meant to be copied out and become the root of a new project.
+Everything runs locally as a single Go binary serving an embedded browser UI on `127.0.0.1` — no cloud services, no CDN fetches, no cgo, and your source recording is **never** modified.
 
-## Read in this order
+> **Honest limits of first-order ambisonics**
+> - **Direction is measured; distance is not.** Every point sits on a unit sphere around the microphone (radius reflects loudness or confidence, not metres).
+> - **Spatial aliasing above ~6 kHz.** Points above 6 kHz are analysed up to 12 kHz for completeness, marked lower confidence, and filtered out by default.
+> - **A first-order beam listens *toward* a direction (~6 dB directivity); it does not isolate it.**
+> - **Bearings are relative to the microphone's front** until you set a compass heading offset; recorder clocks are treated as untrusted until you set a known clock start.
 
-| File | What it is |
-|---|---|
-| `SPEC.md` | What to build: scope, architecture, API, data formats, acceptance tests, milestones. |
-| `NOTES.md` | What was learned from the real recording, with the numbers. The reason the features are what they are. |
-| `GOTCHAS.md` | Things that are easy to get wrong, each one either hit today or checked today. Also a list of things NOT verified. |
-| `ADVICE.md` | How to go about the build, for the agent doing it. |
-| `examples/` | Working code. Go reference package with tests, the two Python scripts used today, and the three.js viewer that the product's UI grows from. |
-| `fixtures/` | A 25 s cut of the real recording with known events, and the untouched header of the full file. |
+---
 
-## State of the examples
+## 1. Build & Install
 
-- `examples/go`: standard library only. `go vet` clean, `go test ./...` passes (Go 1.24). The fixture test finds the overhead pass in the real audio.
-- `examples/python/track_tone.py`: run on the fixture, output matches the session's findings.
-- `examples/python/ambi_doa_12k_raw.py`: the script that produced the viewer's data. It reads a raw 12 kHz float file made with ffmpeg, not a WAV. Kept as the record of what was run.
-- `examples/web`: the viewer as published. Open `index.html` in a browser with `points.js` beside it. It loads three.js from a CDN; the product must not (see `GOTCHAS.md`).
+Requires **Go 1.27.5+** (matching `go.mod`; pure Go, no C compiler or external audio libraries needed).
 
-## Not in this folder
+### macOS / Linux
 
-The full recording (1.28 GB) stays where it is: `P:\fpv\flights\2026-12-06-bark-huts-reserve\evidence\audio\261206_001.WAV`. `NOTES.md` has a table of known events in it, for testing against the whole file.
+```bash
+git clone https://github.com/mattjoyce/ambisonic-explorer.git
+cd ambisonic-explorer
+go build -o ambix ./cmd/ambix
+```
 
-`_to_delete/` holds one superseded fixture file that could not be removed from here. Delete it.
+### Windows (PowerShell or cross-compile)
+
+On Windows:
+
+```powershell
+go build -o ambix.exe .\cmd\ambix
+```
+
+Cross-compiling `ambix.exe` from macOS or Linux:
+
+```bash
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o ambix.exe ./cmd/ambix
+```
+
+---
+
+## 2. Quickstart (25-second sample included)
+
+Try it immediately on the included 25-second Zoom H3-VR field recording (`fixtures/circles_pack2_797s_25s.wav` — a small FPV quad flying circles overhead):
+
+```bash
+./ambix fixtures/circles_pack2_797s_25s.wav
+```
+
+On Windows:
+
+```powershell
+.\ambix.exe fixtures\circles_pack2_797s_25s.wav
+```
+
+What happens:
+1. `ambix` inspects the WAV header (`bext` / `iXML`) to confirm the channel layout.
+2. It analyses the recording across CPU cores, writing a compact cache in `<recording>.ambix/` beside the WAV (or under your OS user cache directory if the recording's folder is read-only).
+3. It binds a local HTTP server on `127.0.0.1` and opens your browser to the 3D viewer. Press `Ctrl-C` in the terminal to stop.
+
+To serve without auto-opening a browser (or on a fixed port):
+
+```bash
+./ambix --no-browser --port 8765 path/to/recording.wav
+```
+
+---
+
+## 3. Supported Formats & Layouts
+
+`ambix` reads 4-channel WAV and RF64 files (16/24/32-bit PCM or 32-bit IEEE float). It **never guesses** a channel layout when metadata is missing or contradictory — if the header does not declare a known layout, state it explicitly with `--layout`:
+
+| `--layout` ID | Format | Channel order | Notes |
+|---|---|---|---|
+| `h3vr-a-upright` | A-format | `FLU FRD BLD BRU` | Zoom H3-VR upright (auto-detected from `bext`/`iXML`) |
+| `ambix` | B-format (AmbiX / SN3D) | `W Y Z X` (or `ACN0..3`) | Auto-detected when mode & tracks are declared |
+| `fuma` | B-format (FuMa) | `W X Y Z` (`W` at −3 dB) | Auto-detected when mode & tracks are declared |
+
+Example for a headerless or ffmpeg-trimmed AmbiX cut:
+
+```bash
+./ambix --layout ambix "field recordings/park clip.wav"
+```
+
+---
+
+## 4. Exploring a Recording in the Browser
+
+- **3D Sphere**: Drag to orbit, scroll to zoom, click any point or direction to aim the virtual microphone beam. Switch presets (3D, Top-Down, Front, Side), filter by frequency band / SNR / directness / trail window, or colour by pitch or time.
+- **Timeline & Spectrogram**: Scrub or drag-select a time range on the W-channel spectrogram (two zoom levels, 0–12 kHz). Press `Space` to play/pause, `[` / `]` to step.
+- **Audio Playback & Beam Steering**: Switch between `Omni`, `Stereo` (wide ±90° / narrow ±45°), and `Beam` (hypercardioid `0.25` through cardioid `0.5` to omni `1.0`), with auto-gain (shown in dB + peak limiting), optional high-pass, and optional pitch band-pass.
+- **Markers & Sync**: Press `M` to drop a marker with label, note, and current beam direction; set a calibrated **Clock start**, **Heading offset** (compass degrees), or **Front/back swap** (180° horizontal flip). All markers and sync settings are stored in `<cache>/markers.json` and preserved across cache rebuilds.
+- **Tone Tracker & Narrow-band Presence**: Follow a harmonic source's fundamental frequency and bearing over a time window (with frequency exclusion bands), or scan for a steady narrow-band tone with per-second on/off intervals and bearings.
+- **Safe Exports**: Export markers (JSON / Markdown), tone tracks (CSV), or rendered beam audio (WAV) to any existing folder. `ambix` refuses to overwrite the source recording or its cache folder, and refuses to overwrite existing files unless you explicitly confirm.
+
+---
+
+## 5. CLI Reference
+
+All analysis, tracking, and rendering is also scriptable from the command line:
+
+```bash
+# Inspect WAV format, duration, metadata, recorder clock, and layout
+ambix info [--layout ID] <recording.wav>
+
+# Pre-build the .ambix cache (or write points.bin directly with --out)
+ambix analyse [--force] [--out FILE] [--layout ID] <recording.wav>
+
+# Follow a harmonic source over a time window and optionally write CSV
+ambix track <recording.wav> --from 0 --to 25 --f-lo 700 --f-hi 2600 [--exclude 1840-1920] [--csv track.csv]
+
+# Render a virtual microphone beam, omni, or stereo WAV clip
+ambix beam <recording.wav> clip.wav --az -70 --el 15 --pattern 0.5 --from 5 --to 15
+
+# Show effective configuration and where each value came from
+ambix config [--config FILE] [--set section.key=value]...
+```
+
+Run `ambix <command> -h` for every command's full flag list.
+
+---
+
+## 6. Configuration
+
+Settings merge in order (lowest to highest priority):
+1. Built-in defaults
+2. User config file: `os.UserConfigDir()/ambix/config.yaml` (or `--config FILE`)
+3. `AMBIX_*` environment variables (for example `AMBIX_ANALYSIS_SNR_DB=12`)
+4. `--set section.key=value` command-line flags
+
+Run `ambix config` to print every setting alongside its active source. Recording-specific user data (markers, clock start, heading offset, front/back swap) lives in `<cache>/markers.json`, not in `config.yaml`.
+
+---
+
+## 7. Project Documentation
+
+Design documents, field-recording measurements, and engineering logs live under `docs/` and the repo root:
+
+- [`docs/SPEC.md`](docs/SPEC.md) — architecture, DSP math, HTTP API, binary formats, and open questions (including final naming in §12.3; `ambix` is the current CLI name)
+- [`docs/NOTES.md`](docs/NOTES.md) — real-recording findings and known ground-truth events
+- [`docs/GOTCHAS.md`](docs/GOTCHAS.md) — verified coordinate, metadata, and acoustic pitfalls
+- [`docs/ADVICE.md`](docs/ADVICE.md) — build guidance and principles
+- [`docs/decisions.md`](docs/decisions.md) — recorded architectural and UX decisions
+- [`lab-notes.md`](lab-notes.md) — chronological rung-by-rung build and measurement log

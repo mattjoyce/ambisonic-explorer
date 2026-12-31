@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -213,7 +214,8 @@ func checkOutputPath(outPath, outArg string) error {
 }
 
 func samePath(a, b string) bool {
-	if a == b {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb || (runtime.GOOS == "windows" && strings.EqualFold(ca, cb)) {
 		return true
 	}
 	stA, errA := os.Stat(a) //nolint:gosec // G703: user-chosen CLI paths compared to prevent overwriting the recording

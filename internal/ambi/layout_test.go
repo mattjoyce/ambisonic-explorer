@@ -25,10 +25,13 @@ func TestDeclaredLayout(t *testing.T) {
 		}), "h3vr-a-upright A-format bext and iXML", ""},
 		{"AmbiX is recognised", with(func(i *Info) {
 			i.BextTracks, i.IXMLTracks, i.RecMode = []string{"W", "Y", "Z", "X"}, nil, "Ambisonics AmbiX"
-		}), " AmbiX bext", ""},
+		}), "ambix AmbiX bext", ""},
+		{"AmbiX ACN tracks with no mic pos", with(func(i *Info) {
+			i.BextTracks, i.IXMLTracks, i.RecMode, i.MicPosition = []string{"ACN0", "ACN1", "ACN2", "ACN3"}, nil, "Ambisonics AmbiX", ""
+		}), "ambix AmbiX bext", ""},
 		{"FuMa is recognised", with(func(i *Info) {
 			i.BextTracks, i.IXMLTracks, i.RecMode = []string{"W", "X", "Y", "Z"}, nil, "Ambisonics FuMa"
-		}), " FuMa bext", ""},
+		}), "fuma FuMa bext", ""},
 		{"the sources disagree", with(func(i *Info) { i.IXMLTracks = []string{"FRD", "FLU", "BLD", "BRU"} }),
 			"", "contradicts itself"},
 		{"no track names", with(func(i *Info) { i.BextTracks, i.IXMLTracks = nil, nil }), "", "names no tracks"},
@@ -66,7 +69,18 @@ func TestLayoutByID(t *testing.T) {
 	if again, _ := LayoutByID("h3vr-a-upright"); again.Tracks[0] != "FLU" {
 		t.Error("LayoutByID handed out the table's own slice")
 	}
-	if _, err := LayoutByID("h3vr"); err == nil || !strings.Contains(err.Error(), "h3vr-a-upright") {
+	ambix, err := LayoutByID("ambix")
+	if err != nil || ambix.Format != FormatAmbiX || strings.Join(ambix.Tracks, " ") != "W Y Z X" {
+		t.Errorf("ambix layout: %+v, %v", ambix, err)
+	}
+	fuma, err := LayoutByID("fuma")
+	if err != nil || fuma.Format != FormatFuMa || strings.Join(fuma.Tracks, " ") != "W X Y Z" {
+		t.Errorf("fuma layout: %+v, %v", fuma, err)
+	}
+	if _, err := LayoutByID("h3vr"); err == nil ||
+		!strings.Contains(err.Error(), "h3vr-a-upright") ||
+		!strings.Contains(err.Error(), "ambix") ||
+		!strings.Contains(err.Error(), "fuma") {
 		t.Errorf("want the known layouts listed, got %v", err)
 	}
 }

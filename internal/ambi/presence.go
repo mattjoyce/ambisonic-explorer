@@ -175,11 +175,14 @@ func Presence(ctx context.Context, r *Reader, layout Layout, params PresencePara
 	if r == nil {
 		return PresenceResult{}, errors.New("presence reader is nil")
 	}
-	perm, err := layout.capsuleChannels()
+	info := r.Info()
+	if info.Channels != 4 {
+		return PresenceResult{}, fmt.Errorf("the file has %d channels: tone presence needs 4 channels", info.Channels)
+	}
+	bmap, err := layout.bFormat()
 	if err != nil {
 		return PresenceResult{}, err
 	}
-	info := r.Info()
 	secStart, secEnd, err := params.normalizeAndCheck(info)
 	if err != nil {
 		return PresenceResult{}, err
@@ -204,7 +207,7 @@ func Presence(ctx context.Context, r *Reader, layout Layout, params PresencePara
 	err = fanOut(ctx, workers, nBlocks, func(ctx context.Context, _ int, blk int) error {
 		bStart := blk * presenceBlockSeconds
 		bEnd := min(totalSecs, bStart+presenceBlockSeconds)
-		return runPresenceBlock(ctx, r, info, perm, params, fftN, hann, bins, secStart+bStart, bEnd-bStart, rows[bStart:bEnd])
+		return runPresenceBlock(ctx, r, info, bmap, params, fftN, hann, bins, secStart+bStart, bEnd-bStart, rows[bStart:bEnd])
 	})
 	if err != nil {
 		return PresenceResult{}, err
@@ -264,7 +267,7 @@ func presenceBins(p PresenceParams, fftN int, sr float64) presenceBinSet {
 	return presenceBinSet{targetLo: tLo, targetHi: tHi, side: side, minBin: minB, maxBin: maxB}
 }
 
-func runPresenceBlock(ctx context.Context, r *Reader, info Info, perm [4]int, params PresenceParams,
+func runPresenceBlock(ctx context.Context, r *Reader, info Info, bmap bFormatMap, params PresenceParams,
 	fftN int, hann []float64, bins presenceBinSet, firstSec, nSecs int, out []PresenceRow,
 ) error {
 	sr := info.SampleRate
@@ -294,7 +297,7 @@ func runPresenceBlock(ctx context.Context, r *Reader, info Info, perm [4]int, pa
 			continue
 		}
 		row, err := evalPresenceSecond(raw[secOff*info.Channels:(secOff+secLen)*info.Channels],
-			info.Channels, sr, perm, params, fftN, hann, bins, float64(firstSec+i), &ws)
+			info.Channels, sr, bmap, params, fftN, hann, bins, float64(firstSec+i), &ws)
 		if err != nil {
 			return err
 		}
@@ -308,7 +311,7 @@ type presenceScratch struct {
 	sides []float64
 }
 
-func evalPresenceSecond(secRaw []float32, ch, sr int, perm [4]int, params PresenceParams,
+func evalPresenceSecond(secRaw []float32, ch, sr int, bmap bFormatMap, params PresenceParams,
 	fftN int, hann []float64, bins presenceBinSet, timeS float64, ws *presenceScratch,
 ) (PresenceRow, error) {
 	nSamp := min(len(secRaw)/ch, len(hann))
@@ -319,9 +322,7 @@ func evalPresenceSecond(secRaw []float32, ch, sr int, perm [4]int, params Presen
 	// 1-second Hann-windowed W signal zero-padded to fftN (~1 Hz effective
 	// resolution, matching NOTES.md section 4 narrow-band peak vs sidebands).
 	for i := range nSamp {
-		base := i * ch
-		w := cleanSample32(secRaw[base+perm[0]]) + cleanSample32(secRaw[base+perm[1]]) +
-			cleanSample32(secRaw[base+perm[2]]) + cleanSample32(secRaw[base+perm[3]])
+		w := bmap.wInternal(secRaw, i*ch)
 		ws.w[i] = complex(w*hann[i], 0)
 	}
 	clear(ws.w[nSamp:])
@@ -353,7 +354,7 @@ func evalPresenceSecond(secRaw []float32, ch, sr int, perm [4]int, params Presen
 	on := excessDB >= params.ThresholdDB
 	var azPtr, elPtr, dirPtr *float64
 	if on {
-		az, el, dir := presenceBinDOA(secRaw, ch, perm, nSamp, hann, ws.w[peakK], peakK, fftN)
+		az, el, dir := presenceBinDOA(secRaw, ch, bmap, nSamp, hann, ws.w[peakK], peakK, fftN)
 		azPtr, elPtr, dirPtr = &az, &el, &dir
 	}
 	return PresenceRow{
@@ -369,7 +370,7 @@ func evalPresenceSecond(secRaw []float32, ch, sr int, perm [4]int, params Presen
 
 // presenceBinDOA evaluates the exact single-bin DFT of X, Y, Z at bin peakK
 // using a coupled oscillator recurrence so no extra FFTs are required.
-func presenceBinDOA(secRaw []float32, ch int, perm [4]int, nSamp int, hann []float64, wc complex128, peakK, fftN int) (az, el, dir float64) {
+func presenceBinDOA(secRaw []float32, ch int, bmap bFormatMap, nSamp int, hann []float64, wc complex128, peakK, fftN int) (az, el, dir float64) {
 	angle := -2.0 * math.Pi * float64(peakK) / float64(fftN)
 	stepRe, stepIm := math.Cos(angle), math.Sin(angle)
 	cRe, cIm := 1.0, 0.0
@@ -377,11 +378,11 @@ func presenceBinDOA(secRaw []float32, ch int, perm [4]int, nSamp int, hann []flo
 
 	for i := range nSamp {
 		base := i * ch
-		flu := float32(cleanSample32(secRaw[base+perm[0]]))
-		frd := float32(cleanSample32(secRaw[base+perm[1]]))
-		bld := float32(cleanSample32(secRaw[base+perm[2]]))
-		bru := float32(cleanSample32(secRaw[base+perm[3]]))
-		_, bx, by, bz := AToB(flu, frd, bld, bru)
+		s0 := float32(cleanSample32(secRaw[base+bmap.ch[0]]))
+		s1 := float32(cleanSample32(secRaw[base+bmap.ch[1]]))
+		s2 := float32(cleanSample32(secRaw[base+bmap.ch[2]]))
+		s3 := float32(cleanSample32(secRaw[base+bmap.ch[3]]))
+		_, bx, by, bz := bmap.toB32(s0, s1, s2, s3)
 		h := hann[i]
 		hx, hy, hz := float64(bx)*h, float64(by)*h, float64(bz)*h
 		xRe += hx * cRe

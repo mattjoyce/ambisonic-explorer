@@ -106,7 +106,7 @@ func usage(w io.Writer) error {
 	for _, c := range commands {
 		fmt.Fprintf(&b, "  %-34s %s\n", "ambix "+c.name, c.summary)
 	}
-	b.WriteString("\nEach command's full usage: ambix <command> -h (as each is built).\n")
+	b.WriteString("\nEach command's full usage: ambix <command> -h\n")
 	_, err := io.WriteString(w, b.String())
 	return err
 }

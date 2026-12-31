@@ -153,6 +153,27 @@
     return { ok: true, bands: bands };
   }
 
+  // Cross-platform default export path suggestion (POSIX, Windows drive & UNC
+  // paths, drive roots like P:\rec.wav, spaces, and mixed separators).
+  function suggestExportPath(filePath, kind) {
+    if (!filePath) return "";
+    var lastFwd = filePath.lastIndexOf("/");
+    var lastBack = filePath.lastIndexOf("\\");
+    var idx = Math.max(lastFwd, lastBack);
+    var sep = idx < 0 ? "/" : (lastBack > lastFwd ? "\\" : "/");
+    var dir = idx >= 0 ? filePath.slice(0, idx) : ".";
+    var base = idx >= 0 ? filePath.slice(idx + 1) : filePath;
+    var dot = base.lastIndexOf(".");
+    var stem = dot > 0 ? base.slice(0, dot) : base;
+    var suffix = ".ambix-export.json";
+    if (kind === "markers_json") suffix = ".markers.json";
+    else if (kind === "markers_md") suffix = ".markers.md";
+    else if (kind === "track_csv") suffix = ".track.csv";
+    else if (kind === "beam_wav") suffix = ".beam.wav";
+    if (idx === 0 && sep === "/") return "/" + stem + suffix;
+    return dir + sep + stem + suffix;
+  }
+
   return {
     wrapAz180: wrapAz180,
     applySwapAz: applySwapAz,
@@ -163,6 +184,7 @@
     computeTwoMarkerSync: computeTwoMarkerSync,
     specWindowForZoom: specWindowForZoom,
     specCoordsToTimeFreq: specCoordsToTimeFreq,
-    parseExcludeBands: parseExcludeBands
+    parseExcludeBands: parseExcludeBands,
+    suggestExportPath: suggestExportPath
   };
 });

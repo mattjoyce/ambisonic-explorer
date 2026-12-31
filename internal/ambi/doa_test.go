@@ -35,9 +35,10 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 		l             Layout
 		p             Params
 	}{
-		{"two channels", "4 capsule channels", 2, 48000, h3vr, good},
+		{"two channels", "4 channels", 2, 48000, h3vr, good},
 		{"no layout", "not one ambix can analyse", 4, 48000, Layout{}, good},
-		{"B-format", "card R8", 4, 48000, with(func(l *Layout) { l.Format = FormatAmbiX }), good},
+		{"B-format with capsule tracks", "not a recognised B-format channel", 4, 48000, with(func(l *Layout) { l.Format = FormatAmbiX }), good},
+		{"B-format duplicate channel", "duplicate W", 4, 48000, Layout{Format: FormatFuMa, Tracks: []string{"W", "W", "Y", "Z"}}, good},
 		{"mic upside down", "only Upright", 4, 48000, with(func(l *Layout) { l.Mic = "Upside Down" }), good},
 		{"no FRD capsule", "no FRD", 4, 48000, with(func(l *Layout) { l.Tracks = []string{"FLU", "FLU", "BLD", "BRU"} }), good},
 		{"too short", "at least", 4, 4800, h3vr, good},
