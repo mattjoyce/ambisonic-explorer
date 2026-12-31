@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -154,8 +155,9 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(absFixture, link); err != nil {
-		t.Fatal(err)
+	symlinkErr := os.Symlink(absFixture, link)
+	if symlinkErr != nil && runtime.GOOS != "windows" {
+		t.Fatal(symlinkErr)
 	}
 
 	cases := []struct {
@@ -180,11 +182,26 @@ func TestAnalyseRefusesWhatItCannotUse(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
+			if c.name == "out is symlink to recording" && symlinkErr != nil {
+				t.Skipf("symlinks unavailable on Windows without Developer Mode/elevation: %v", symlinkErr)
+			}
 			code, _, errOut := runAnalyseArgs(t, c.args...)
 			if code != c.code || !strings.Contains(errOut, c.mentions) {
 				t.Errorf("exit %d, want %d; stderr %q should mention %q", code, c.code, errOut, c.mentions)
 			}
 		})
+	}
+}
+
+func TestAnalyseWarnsOnConflictingLayout(t *testing.T) {
+	t.Parallel()
+	out := filepath.Join(t.TempDir(), "points.bin")
+	code, _, errOut := runAnalyseArgs(t, "--layout", "ambix", "--out", out, fixtureWAV)
+	if code != exitOK {
+		t.Fatalf("exit %d, stderr: %s", code, errOut)
+	}
+	if !strings.Contains(errOut, "warning:") || !strings.Contains(errOut, "overrides what the file declares") {
+		t.Errorf("expected layout conflict warning on stderr, got %q", errOut)
 	}
 }
 

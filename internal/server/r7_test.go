@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -272,16 +273,20 @@ func TestExportEndpointAllKindsAndSafety(t *testing.T) {
 	}
 	linkPath := filepath.Join(outDir, "link_to_source.wav")
 	if err := os.Symlink(wav, linkPath); err != nil {
-		t.Fatal(err)
-	}
-	resp, _ = postJSON(t, ts.URL+"/api/export", map[string]any{
-		"kind":  "beam_wav",
-		"path":  linkPath,
-		"force": true,
-		"beam":  map[string]any{"t0": 0, "t1": 1},
-	})
-	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("overwrite source symlink status = %d, want 403", resp.StatusCode)
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		t.Logf("skipping symlink source check on Windows (needs Developer Mode/elevation): %v", err)
+	} else {
+		resp, _ = postJSON(t, ts.URL+"/api/export", map[string]any{
+			"kind":  "beam_wav",
+			"path":  linkPath,
+			"force": true,
+			"beam":  map[string]any{"t0": 0, "t1": 1},
+		})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("overwrite source symlink status = %d, want 403", resp.StatusCode)
+		}
 	}
 
 	// 2. Refuses directory path.

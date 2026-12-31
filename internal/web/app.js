@@ -1366,7 +1366,8 @@
 
   $("openBtn").onclick = function () {
     showActionMsg("");
-    var path = $("openPath").value.trim();
+    var path = R7.cleanPastedPath($("openPath").value);
+    $("openPath").value = path;
     fetch("/api/open", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2599,7 +2600,8 @@
 
   $("expRunBtn").onclick = function () {
     var kind = $("expKind").value;
-    var outPath = $("expPath").value.trim();
+    var outPath = R7.cleanPastedPath($("expPath").value);
+    $("expPath").value = outPath;
     var force = Boolean($("expForce").checked);
     if (!outPath) {
       showMiniMsg("expStatus", "err", "Enter an output file path.");

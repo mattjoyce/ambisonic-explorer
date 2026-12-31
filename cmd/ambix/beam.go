@@ -105,6 +105,7 @@ func runBeam(inArg, outArg string, opt *beamOptions, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix beam: no usable layout: %v\n", err)
 		return exitFailed
 	}
+	warnLayoutConflict(e.stderr, "beam", info, layout, opt.layoutID)
 	if err := checkRenderAgainstFile(params, info); err != nil {
 		_ = r.Close()
 		_, _ = fmt.Fprintf(e.stderr, "ambix beam: %v\n", err)

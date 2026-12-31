@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -249,5 +250,192 @@ func TestBFormatAndSpacesEndToEnd(t *testing.T) {
 				t.Errorf("export response did not echo filename: %s", string(expBody))
 			}
 		})
+	}
+}
+
+// writeBurstBFormatWAV creates a 4-second AmbiX WAV with a 1-second tone burst
+// above a quiet noise floor so pass-1/pass-2 DOA emits non-empty points.
+func writeBurstBFormatWAV(t *testing.T, dir, name string, azDeg, elDeg float64) string {
+	t.Helper()
+	const sr, secs = 48000, 4
+	ux, uy, uz := ambi.Unit(azDeg, elDeg)
+	pcm := make([]byte, sr*secs*4*2)
+	for i := range sr * secs {
+		ts := float64(i) / float64(sr)
+		noise := 0.0002 * math.Sin(2*math.Pi*float64(i)*0.1731+float64(i%11)*0.5)
+		sig := 0.0
+		if ts >= 1.5 && ts < 2.5 {
+			sig = 0.25*math.Sin(2*math.Pi*1200*ts) + 0.15*math.Sin(2*math.Pi*2400*ts)
+		}
+		ch := [4]float32{
+			float32(sig + noise),
+			float32(sig*uy - noise*0.4),
+			float32(sig*uz + noise*0.3),
+			float32(sig*ux - noise*0.6),
+		}
+		for c := range 4 {
+			v := max(-32767, min(32767, int(math.Round(float64(ch[c])*32767))))
+			binary.LittleEndian.PutUint16(pcm[(i*4+c)*2:], uint16(int16(v)))
+		}
+	}
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+	buf.WriteString("WAVEfmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(4))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sr))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sr*4*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(4*2))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(16))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(len(pcm)))
+	buf.Write(pcm)
+	raw := buf.Bytes()
+	binary.LittleEndian.PutUint32(raw[4:8], uint32(len(raw)-8))
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// TestSwitchLayoutInvalidatesCacheAndWarnsConflict covers Fable R8.4 C8
+// (switching layout on the same file invalidates the cache and re-analyses)
+// and S1 (stating a layout that contradicts the file's declaration surfaces a
+// layout warning in Problems).
+func TestSwitchLayoutInvalidatesCacheAndWarnsConflict(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	wav := writeBurstBFormatWAV(t, dir, "switch.wav", 60, 20)
+	srv, ts := newTestServer(t)
+
+	// First open as ambix and wait for analysis.
+	f1, err := srv.Open(wav, "ambix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1 := waitReady(t, ts.URL)
+	if st1.State != "ready" {
+		t.Fatalf("first analysis state = %q, want ready", st1.State)
+	}
+	pts1, err := os.ReadFile(filepath.Join(f1.Cache.Dir, "points.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pts1) <= 16 {
+		t.Fatalf("expected non-empty points.bin on ambix run, got %d bytes", len(pts1))
+	}
+
+	// Reopen the exact same file as fuma: cache must miss and rebuild points.bin.
+	f2, err := srv.Open(wav, "fuma")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f2.Cache.Hit {
+		t.Fatalf("reopening with different layout hit cache unexpectedly: %+v", f2.Cache)
+	}
+	st2 := waitReady(t, ts.URL)
+	if st2.State != "ready" {
+		t.Fatalf("second analysis state = %q, want ready", st2.State)
+	}
+	pts2, err := os.ReadFile(filepath.Join(f2.Cache.Dir, "points.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pts2) <= 16 || bytes.Equal(pts1, pts2) {
+		t.Fatalf("switching layout ambix -> fuma did not change points.bin (%d vs %d bytes)", len(pts1), len(pts2))
+	}
+
+	// S1: stating ambix on an A-format fixture that declares h3vr-a-upright warns in Problems.
+	aWav := copyFixture(t, dir, "fixture.wav")
+	fConflict, err := srv.Open(aWav, "ambix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundWarn := false
+	for _, p := range fConflict.Problems {
+		if strings.HasPrefix(p, "layout:") && strings.Contains(p, "overrides what the file declares") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected layout conflict warning in Problems, got %v", fConflict.Problems)
+	}
+}
+
+// TestQuotedPathsAndCacheDirSameFileGuard covers Fable R8.4 S5 (Explorer
+// "Copy as path" surrounding quotes) and S6 (os.SameFile cache-dir guard on
+// symlinked or case-variant paths).
+func TestQuotedPathsAndCacheDirSameFileGuard(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	wav := copyFixture(t, dir, "My Clip.wav")
+	_, ts := newTestServer(t)
+
+	// S5: open with surrounding double quotes.
+	resp, body := postJSON(t, ts.URL+"/api/open", map[string]any{
+		"path": ` "` + wav + `" `,
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("quoted POST /api/open status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var opened struct {
+		SessionID string `json:"session_id"`
+		Cache     struct {
+			Dir string `json:"dir"`
+		} `json:"cache"`
+	}
+	if err := json.Unmarshal(body, &opened); err != nil {
+		t.Fatal(err)
+	}
+
+	// S5: export with surrounding double quotes.
+	quotedOut := filepath.Join(dir, "out markers.json")
+	expResp, expBody := postJSON(t, ts.URL+"/api/export", map[string]any{
+		"session_id": opened.SessionID,
+		"kind":       "markers_json",
+		"path":       `"` + quotedOut + `"`,
+	})
+	if expResp.StatusCode != http.StatusOK {
+		t.Fatalf("quoted POST /api/export status=%d body=%s", expResp.StatusCode, string(expBody))
+	}
+	if _, err := os.Stat(quotedOut); err != nil {
+		t.Fatalf("expected quoted export at %q: %v", quotedOut, err)
+	}
+
+	// S6: symlinked directory pointing at the cache dir must be refused even with force=true.
+	cacheLink := filepath.Join(dir, "alias-cache")
+	if err := os.Symlink(opened.Cache.Dir, cacheLink); err != nil {
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+	} else {
+		badResp, _ := postJSON(t, ts.URL+"/api/export", map[string]any{
+			"session_id": opened.SessionID,
+			"kind":       "markers_json",
+			"path":       filepath.Join(cacheLink, "sneaky.json"),
+			"force":      true,
+		})
+		if badResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("symlink cache export status=%d, want 403", badResp.StatusCode)
+		}
+	}
+
+	// S6: case-variant cache dir on case-insensitive filesystems (macOS/Windows).
+	upperCache := filepath.Join(filepath.Dir(opened.Cache.Dir), strings.ToUpper(filepath.Base(opened.Cache.Dir)))
+	if fi1, err1 := os.Stat(opened.Cache.Dir); err1 == nil {
+		if fi2, err2 := os.Stat(upperCache); err2 == nil && os.SameFile(fi1, fi2) {
+			badResp, _ := postJSON(t, ts.URL+"/api/export", map[string]any{
+				"session_id": opened.SessionID,
+				"kind":       "markers_json",
+				"path":       filepath.Join(upperCache, "case-sneaky.json"),
+				"force":      true,
+			})
+			if badResp.StatusCode != http.StatusForbidden {
+				t.Fatalf("case-variant cache export status=%d, want 403", badResp.StatusCode)
+			}
+		}
 	}
 }

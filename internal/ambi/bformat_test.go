@@ -62,6 +62,118 @@ func TestBFormatDirectionAndScale(t *testing.T) {
 	}
 }
 
+func TestBFormatMapDirectAndZeroPanic(t *testing.T) {
+	t.Parallel()
+	// Exercise bFormatMap directly (toB32, toBComplex, wSpec, wInternal) against A-format.
+	ux, uy, uz := Unit(35, 25)
+	flu, frd, bld, bru := capsuleSignals(35, 25, 0.75)
+	rawA := []float32{flu, frd, bld, bru}
+	rawAmbiX := []float32{0.75, float32(0.75 * uy), float32(0.75 * uz), float32(0.75 * ux)}
+	rawFuMa := []float32{float32(0.75 / math.Sqrt2), float32(0.75 * ux), float32(0.75 * uy), float32(0.75 * uz)}
+
+	aLay, err := LayoutByID("h3vr-a-upright")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aMap, err := aLay.bFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	refW, refX, refY, refZ := aMap.toB32(rawA[aMap.ch[0]], rawA[aMap.ch[1]], rawA[aMap.ch[2]], rawA[aMap.ch[3]])
+	refSpec := aMap.wSpec(rawA, 0)
+	refInt := aMap.wInternal(rawA, 0)
+
+	for _, tc := range []struct {
+		id  string
+		raw []float32
+	}{
+		{"ambix", rawAmbiX},
+		{"fuma", rawFuMa},
+	} {
+		lay, err := LayoutByID(tc.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bm, err := lay.bFormat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, x, y, z := bm.toB32(tc.raw[bm.ch[0]], tc.raw[bm.ch[1]], tc.raw[bm.ch[2]], tc.raw[bm.ch[3]])
+		if math.Abs(float64(w-refW)) > 1e-5 || math.Abs(float64(x-refX)) > 1e-5 ||
+			math.Abs(float64(y-refY)) > 1e-5 || math.Abs(float64(z-refZ)) > 1e-5 {
+			t.Errorf("%s toB32 mismatch: got (%v,%v,%v,%v) want (%v,%v,%v,%v)", tc.id, w, x, y, z, refW, refX, refY, refZ)
+		}
+		cw, cx, cy, cz := bm.toBComplex(
+			complex(float64(tc.raw[bm.ch[0]]), 0),
+			complex(float64(tc.raw[bm.ch[1]]), 0),
+			complex(float64(tc.raw[bm.ch[2]]), 0),
+			complex(float64(tc.raw[bm.ch[3]]), 0),
+		)
+		if math.Abs(real(cw)-float64(refW)) > 1e-5 || math.Abs(real(cx)-float64(refX)) > 1e-5 ||
+			math.Abs(real(cy)-float64(refY)) > 1e-5 || math.Abs(real(cz)-float64(refZ)) > 1e-5 {
+			t.Errorf("%s toBComplex mismatch", tc.id)
+		}
+		if math.Abs(bm.wSpec(tc.raw, 0)-refSpec) > 1e-5 {
+			t.Errorf("%s wSpec = %v, want %v", tc.id, bm.wSpec(tc.raw, 0), refSpec)
+		}
+		if math.Abs(bm.wInternal(tc.raw, 0)-refInt) > 1e-5 {
+			t.Errorf("%s wInternal = %v, want %v", tc.id, bm.wInternal(tc.raw, 0), refInt)
+		}
+	}
+
+	// Zero-value bFormatMap must panic loudly instead of silently returning zeros (S7).
+	var zero bFormatMap
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s on zero bFormatMap did not panic", name)
+			}
+		}()
+		fn()
+	}
+	assertPanics("toB32", func() { _, _, _, _ = zero.toB32(1, 0, 0, 0) })
+	assertPanics("toBComplex", func() { _, _, _, _ = zero.toBComplex(1, 0, 0, 0) })
+	assertPanics("wSpec", func() { _ = zero.wSpec(rawA, 0) })
+	assertPanics("wInternal", func() { _ = zero.wInternal(rawA, 0) })
+}
+
+func TestLayoutConflict(t *testing.T) {
+	t.Parallel()
+	aInfo := Info{
+		Channels:    4,
+		RecMode:     "Ambisonics A",
+		MicPosition: "Upright",
+		BextTracks:  []string{"FLU", "FRD", "BLD", "BRU"},
+	}
+	aLay, _ := LayoutByID("h3vr-a-upright")
+	xLay, _ := LayoutByID("ambix")
+	fLay, _ := LayoutByID("fuma")
+
+	if w := aInfo.LayoutConflict(aLay); w != "" {
+		t.Errorf("agreeing A-format gave unexpected conflict: %q", w)
+	}
+	if w := aInfo.LayoutConflict(xLay); !strings.Contains(w, "overrides") || !strings.Contains(w, "A-format") {
+		t.Errorf("conflicting AmbiX on A-format gave %q, want warning", w)
+	}
+	xInfo := Info{
+		Channels:    4,
+		RecMode:     "Ambisonics B (AmbiX)",
+		MicPosition: "Upright",
+		BextTracks:  []string{"W", "Y", "Z", "X"},
+	}
+	if w := xInfo.LayoutConflict(xLay); w != "" {
+		t.Errorf("agreeing AmbiX (with Mic Upright) gave unexpected conflict: %q", w)
+	}
+	if w := xInfo.LayoutConflict(fLay); !strings.Contains(w, "overrides") {
+		t.Errorf("conflicting FuMa on AmbiX gave %q, want warning", w)
+	}
+	plain := Info{Channels: 4}
+	if w := plain.LayoutConflict(xLay); w != "" {
+		t.Errorf("plain file without declared layout gave unexpected conflict: %q", w)
+	}
+}
+
 // writeSyntheticBFormatWAV creates a 4-channel 16-bit PCM WAV holding a
 // synthetic harmonic/narrow-band plane wave from (azDeg, elDeg) in A-format,
 // AmbiX (SN3D), or FuMa, with matching bext track/mode metadata.

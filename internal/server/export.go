@@ -98,7 +98,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 // directory (even with force=true, including symlinks and hardlinks), and
 // fails closed on existing files unless force is true (card R7.7).
 func validateExportPath(srcPath, cacheDir, rawDst string, force bool) (string, int, string) {
-	trimmed := strings.TrimSpace(rawDst)
+	trimmed := cleanPathInput(rawDst)
 	if trimmed == "" {
 		return "", http.StatusBadRequest, "export path must not be empty"
 	}
@@ -157,6 +157,11 @@ func pathInsideDir(dir, target string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
+	// Compare file identity on target and every ancestor against dir so UNC vs
+	// mapped drives, symlinks, and case-insensitive FS variants are caught (S6).
+	if dirInfo, err := os.Stat(dirAbs); err == nil && pathHasSameFileAncestor(tgtAbs, dirInfo) {
+		return true
+	}
 	if dirReal, err := filepath.EvalSymlinks(dirAbs); err == nil {
 		dirAbs = dirReal
 	}
@@ -174,6 +179,20 @@ func pathInsideDir(dir, target string) bool {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func pathHasSameFileAncestor(target string, dirInfo os.FileInfo) bool {
+	cur := filepath.Clean(target)
+	for {
+		if fi, err := os.Stat(cur); err == nil && os.SameFile(fi, dirInfo) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
 }
 
 func sameAsSourceRecording(srcPath, dstPath string) bool {

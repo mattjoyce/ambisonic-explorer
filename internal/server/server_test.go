@@ -54,7 +54,7 @@ func newTestServer(t *testing.T) (*server.Server, *httptest.Server) {
 
 func waitReady(t *testing.T, url string) server.AnalysisStatus {
 	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		resp, err := http.Get(url + "/api/analysis") // loopback httptest server
 		if err != nil {

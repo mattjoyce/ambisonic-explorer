@@ -97,6 +97,11 @@ func serveCmd(args []string, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix: %v\n", err)
 		return exitFailed
 	}
+	for _, p := range fileResp.Problems {
+		if strings.HasPrefix(p, "layout:") {
+			_, _ = fmt.Fprintf(e.stderr, "ambix: warning: %s\n", p)
+		}
+	}
 
 	ln, err := server.ListenLoopback(e.context(), fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {

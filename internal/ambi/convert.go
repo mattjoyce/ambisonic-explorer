@@ -47,11 +47,17 @@ func AToB(flu, frd, bld, bru float32) (w, x, y, z float32) {
 	return
 }
 
+const (
+	ambixWGain = 2.0
+	fumaWGain  = 2.0 * math.Sqrt2
+	bFormatXYZ = 2.0
+)
+
 // FromAmbiX converts one frame of AmbiX (ACN channel order W, Y, Z, X; SN3D
 // normalisation) into ambix's internal B-format convention (W = 2p,
 // [X, Y, Z] = 2p*u so |X,Y,Z| = |W| for one plane wave and Beam's W/2 = p).
 func FromAmbiX(wIn, yIn, zIn, xIn float32) (w, x, y, z float32) {
-	return 2 * wIn, 2 * xIn, 2 * yIn, 2 * zIn
+	return float32(ambixWGain) * wIn, float32(bFormatXYZ) * xIn, float32(bFormatXYZ) * yIn, float32(bFormatXYZ) * zIn
 }
 
 // FromFuMa converts one frame of FuMa B-format (channel order W, X, Y, Z;
@@ -59,8 +65,7 @@ func FromAmbiX(wIn, yIn, zIn, xIn float32) (w, x, y, z float32) {
 // convention (W = 2p, [X, Y, Z] = 2p*u so |X,Y,Z| = |W| for one plane wave
 // and Beam's W/2 = p).
 func FromFuMa(wIn, xIn, yIn, zIn float32) (w, x, y, z float32) {
-	const wGain = 2 * math.Sqrt2
-	return float32(wGain) * wIn, 2 * xIn, 2 * yIn, 2 * zIn
+	return float32(fumaWGain) * wIn, float32(bFormatXYZ) * xIn, float32(bFormatXYZ) * yIn, float32(bFormatXYZ) * zIn
 }
 
 // ToAmbiX rescales one AToB frame to AmbiX (channel order W,Y,Z,X = ACN,

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -88,11 +89,15 @@ func TestBeamRefusesOverwriteSourceAndBadUsage(t *testing.T) {
 	}
 	link := filepath.Join(dir, "link.wav")
 	if err := os.Symlink(absFix, link); err != nil {
-		t.Fatal(err)
-	}
-	code, _, errOut = runArgs("beam", fixtureWAV, link, "--from", "0", "--to", "1", "--force")
-	if code != exitBadUsage || !strings.Contains(errOut, "never written to") {
-		t.Errorf("symlink to source --force: exit %d, stderr %q", code, errOut)
+		if runtime.GOOS != "windows" {
+			t.Fatal(err)
+		}
+		t.Logf("skipping symlink source check on Windows (needs Developer Mode/elevation): %v", err)
+	} else {
+		code, _, errOut = runArgs("beam", fixtureWAV, link, "--from", "0", "--to", "1", "--force")
+		if code != exitBadUsage || !strings.Contains(errOut, "never written to") {
+			t.Errorf("symlink to source --force: exit %d, stderr %q", code, errOut)
+		}
 	}
 	// Directory as output (even with --force).
 	code, _, errOut = runArgs("beam", fixtureWAV, dir, "--from", "0", "--to", "1", "--force")

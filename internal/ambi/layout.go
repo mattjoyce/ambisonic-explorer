@@ -3,7 +3,6 @@ package ambi
 import (
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 )
@@ -27,6 +26,10 @@ const (
 
 // knownLayouts are the layouts ambix knows, by the name used to state one by
 // hand. Unexported, so no caller can change it; LayoutByID hands out copies.
+// Only h3vr-a-upright has been verified against a real Zoom H3-VR recording;
+// ambix and fuma implement the published SN3D/FuMa specs and are verified on
+// synthetic and converted audio, not yet on a real H3-VR B-format file
+// (docs/GOTCHAS.md, "Not verified").
 var knownLayouts = []Layout{
 	{ID: "h3vr-a-upright", Format: FormatA, Tracks: []string{"FLU", "FRD", "BLD", "BRU"}, Mic: "Upright"},
 	{ID: "ambix", Format: FormatAmbiX, Tracks: []string{"W", "Y", "Z", "X"}},
@@ -141,33 +144,58 @@ func (i Info) IsAFormat() bool {
 	return err == nil && l.Format == FormatA
 }
 
+// LayoutConflict reports a human-readable warning when an explicitly chosen
+// layout contradicts a usable layout declared by the file itself. It returns ""
+// when the file declares no usable layout or agrees with chosen.
+func (i Info) LayoutConflict(chosen Layout) string {
+	declared, err := i.Layout()
+	if err != nil {
+		return ""
+	}
+	if declared.Format == chosen.Format &&
+		slices.Equal(declared.Tracks, chosen.Tracks) &&
+		(chosen.Format != FormatA || declared.Mic == chosen.Mic) {
+		return ""
+	}
+	return fmt.Sprintf("stated layout %s (%s, %s) overrides what the file declares (%s, %s)",
+		chosen.ID, chosen.Format, strings.Join(chosen.Tracks, " "),
+		declared.Format, strings.Join(declared.Tracks, " "))
+}
+
 type bFormatKind uint8
 
 const (
-	bKindAFormat bFormatKind = iota
-	bKindAmbiX
-	bKindFuMa
+	bKindInvalid bFormatKind = iota // zero value is invalid; never silently produces zeros
+	bKindAFormat
+	bKindBFormat
 )
 
-// bFormatMap converts raw 4-channel frames from A-format, AmbiX (SN3D), or
-// FuMa into ambix's internal B-format convention (W = 2p, [X, Y, Z] = 2p*u).
+// bFormatMap converts raw 4-channel frames from A-format or B-format
+// (AmbiX SN3D or FuMa) into ambix's internal B-format convention
+// (W = 2p, [X, Y, Z] = 2p*u).
 // For A-format, ch holds channel indices for [FLU, FRD, BLD, BRU].
-// For AmbiX/FuMa, ch holds channel indices for [W, X, Y, Z].
+// For B-format, ch holds channel indices for [W, X, Y, Z] scaled by wGain and
+// xyzGain; spectrogram pressure W/2 uses 0.5*wGain.
 type bFormatMap struct {
-	kind bFormatKind
-	ch   [4]int
+	kind    bFormatKind
+	ch      [4]int
+	wGain   float64
+	xyzGain float64
+}
+
+func invalidBFormatMap(k bFormatKind) {
+	panic(fmt.Sprintf("ambi: invalid bFormatMap kind %d", k)) //nolint:forbidigo // invariant guard: zero-value bFormatMap is a bug, never emit silent zeros (Fable R8.4 S7)
 }
 
 func (m bFormatMap) toB32(c0, c1, c2, c3 float32) (w, x, y, z float32) {
 	switch m.kind {
 	case bKindAFormat:
 		return AToB(c0, c1, c2, c3)
-	case bKindAmbiX:
-		return 2 * c0, 2 * c1, 2 * c2, 2 * c3
-	case bKindFuMa:
-		const wGain = float32(2 * math.Sqrt2)
-		return wGain * c0, 2 * c1, 2 * c2, 2 * c3
+	case bKindBFormat:
+		wg, xg := float32(m.wGain), float32(m.xyzGain)
+		return wg * c0, xg * c1, xg * c2, xg * c3
 	default:
+		invalidBFormatMap(m.kind)
 		return 0, 0, 0, 0
 	}
 }
@@ -180,12 +208,11 @@ func (m bFormatMap) toBComplex(c0, c1, c2, c3 complex128) (w, x, y, z complex128
 		y = (c0 - c1 + c2 - c3) * sqrt3
 		z = (c0 - c1 - c2 + c3) * sqrt3
 		return w, x, y, z
-	case bKindAmbiX:
-		return 2 * c0, 2 * c1, 2 * c2, 2 * c3
-	case bKindFuMa:
-		const wGain = 2 * math.Sqrt2
-		return complex(wGain, 0) * c0, 2 * c1, 2 * c2, 2 * c3
+	case bKindBFormat:
+		wg, xg := complex(m.wGain, 0), complex(m.xyzGain, 0)
+		return wg * c0, xg * c1, xg * c2, xg * c3
 	default:
+		invalidBFormatMap(m.kind)
 		return 0, 0, 0, 0
 	}
 }
@@ -196,11 +223,10 @@ func (m bFormatMap) wSpec(raw []float32, base int) float64 {
 	case bKindAFormat:
 		return 0.5 * (cleanSample32(raw[base+m.ch[0]]) + cleanSample32(raw[base+m.ch[1]]) +
 			cleanSample32(raw[base+m.ch[2]]) + cleanSample32(raw[base+m.ch[3]]))
-	case bKindAmbiX:
-		return cleanSample32(raw[base+m.ch[0]])
-	case bKindFuMa:
-		return math.Sqrt2 * cleanSample32(raw[base+m.ch[0]])
+	case bKindBFormat:
+		return (0.5 * m.wGain) * cleanSample32(raw[base+m.ch[0]])
 	default:
+		invalidBFormatMap(m.kind)
 		return 0
 	}
 }
@@ -211,11 +237,10 @@ func (m bFormatMap) wInternal(raw []float32, base int) float64 {
 	case bKindAFormat:
 		return cleanSample32(raw[base+m.ch[0]]) + cleanSample32(raw[base+m.ch[1]]) +
 			cleanSample32(raw[base+m.ch[2]]) + cleanSample32(raw[base+m.ch[3]])
-	case bKindAmbiX:
-		return 2.0 * cleanSample32(raw[base+m.ch[0]])
-	case bKindFuMa:
-		return (2.0 * math.Sqrt2) * cleanSample32(raw[base+m.ch[0]])
+	case bKindBFormat:
+		return m.wGain * cleanSample32(raw[base+m.ch[0]])
 	default:
+		invalidBFormatMap(m.kind)
 		return 0
 	}
 }
@@ -246,13 +271,13 @@ func (l Layout) bFormat() (bFormatMap, error) {
 		if err != nil {
 			return bFormatMap{}, err
 		}
-		return bFormatMap{kind: bKindAmbiX, ch: ch}, nil
+		return bFormatMap{kind: bKindBFormat, ch: ch, wGain: ambixWGain, xyzGain: bFormatXYZ}, nil
 	case FormatFuMa:
 		ch, err := bFormatChannels(FormatFuMa, l.Tracks)
 		if err != nil {
 			return bFormatMap{}, err
 		}
-		return bFormatMap{kind: bKindFuMa, ch: ch}, nil
+		return bFormatMap{kind: bKindBFormat, ch: ch, wGain: fumaWGain, xyzGain: bFormatXYZ}, nil
 	default:
 		return bFormatMap{}, fmt.Errorf("layout format %q is not one ambix can analyse", l.Format)
 	}

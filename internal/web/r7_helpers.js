@@ -174,6 +174,16 @@
     return dir + sep + stem + suffix;
   }
 
+  // Strip surrounding whitespace and one matching pair of double quotes (as
+  // produced by Windows Explorer's "Copy as path").
+  function cleanPastedPath(raw) {
+    var s = String(raw == null ? "" : raw).trim();
+    if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') {
+      s = s.slice(1, -1).trim();
+    }
+    return s;
+  }
+
   return {
     wrapAz180: wrapAz180,
     applySwapAz: applySwapAz,
@@ -185,6 +195,7 @@
     specWindowForZoom: specWindowForZoom,
     specCoordsToTimeFreq: specCoordsToTimeFreq,
     parseExcludeBands: parseExcludeBands,
-    suggestExportPath: suggestExportPath
+    suggestExportPath: suggestExportPath,
+    cleanPastedPath: cleanPastedPath
   };
 });

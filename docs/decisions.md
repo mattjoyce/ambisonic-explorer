@@ -12,6 +12,7 @@ outcome under the decision (kept, changed, or deferred to a later rung) with the
 - **Revisit at:** R8.3, when `README.md` becomes the user's README and the spec files move under `docs/`.
 - **Kept (6 December 2026, R0 close):** nothing in R0 argued against it.
 - **Kept (8 December 2026, R1 close):** nothing in R1 argued against it.
+- **Changed (1 January 2027, R8.3 close):** `SPEC.md`, `NOTES.md`, `GOTCHAS.md`, and `ADVICE.md` moved into `docs/` and `README.md` replaced with the user-facing README as planned.
 
 ## R0.1 · Ashlar for configuration, an agreed dependency
 
@@ -232,6 +233,7 @@ order, so a swapped pair would rotate every bearing 180 degrees about X); a fail
   card R8's. How the H3-VR actually writes these modes has not been seen (GOTCHAS.md, "Not verified").
 - **Revisit at:** R8, with a real file recorded in each mode.
 - **Deferred (8 December 2026, R1 close):** to R8.
+- **Changed (1 January 2027, R8 close):** AmbiX (SN3D, `W Y Z X` / `ACN0..3`) and FuMa (`W X Y Z`, W −3 dB) are now supported across all DSP engines (`doa`, `median`, `track`, `render`, `spec`, `presence`) with exact synthetic and externally-converted parity against A-format; real H3-VR B-format header auto-detection and the screen-side clap test remain open for Matt.
 
 ## R1.3 · `ambix info` exits 1 when there is no usable layout, after printing everything
 
@@ -905,6 +907,59 @@ auditioning remains explicitly open for Matt and R8.2).
   - **Not verified at R7 close:** R7.8 human-timed 10-minute discovery test (automated Bark Huts verification covers
     every R7 feature and ground-truth number, while the real human-timed walkthrough on `261206_001.WAV` remains open
     for Matt).
+
+## R8 · B-format input, Windows readiness, user README, and R8 close (`r8`, Milestone M4)
+
+- **Decided (R8.1 — B-format internal convention & zero-value safety):** `bFormatMap` stores per-layout channel indices
+  and gain scalars (`wGain = 2` for AmbiX SN3D, `2*sqrt(2)` for FuMa; `xyzGain = 2`) so AmbiX and FuMa map directly to
+  `AToB`'s exact internal convention (`W = 2p`, `[X, Y, Z] = 2p*u`, `wSpec = W/2 = p`) while keeping A-format
+  arithmetic 100% bit-exact (golden SHA-256 unchanged on both arm64 and amd64). Zero-value `bFormatMap` (`bKindInvalid`)
+  panics loudly rather than silently emitting zeros.
+- **Decided (R8.1 — explicit `--layout` conflicts warn loudly):** when `--layout` contradicts a usable layout the file
+  itself declares, CLI subcommands print a stderr warning and the server attaches a `layout:` problem visible in
+  `/api/file` and the UI rather than silently returning plausible wrong bearings.
+- **Decided (R8.2 — Windows safety without cgo):** all atomic writes close their temp file before `os.Rename`; pasted
+  Windows Explorer `"Copy as path"` quotes are stripped in both UI (`R7.cleanPastedPath`) and server (`cleanPathInput`);
+  `pathInsideDir` walks target ancestors with `os.SameFile` so UNC-vs-mapped-drive, symlinks, and case-insensitive FS
+  variants cannot bypass the `.ambix` cache-dir export guard; symlink-only test assertions skip cleanly on Windows when
+  Developer Mode / elevation is absent.
+- **Decided (R8.3 — docs tidy & CLI name):** moved `SPEC.md`, `NOTES.md`, `GOTCHAS.md`, and `ADVICE.md` into `docs/`
+  and replaced `README.md` with a user-facing guide. The CLI/binary name stays `ambix` for now; `docs/SPEC.md` §12.3
+  remains open for Matt to pick a final name that does not collide with `--layout ambix`.
+- **Fable R8.4 Hickey × Armstrong After pass (`r7..32ac9c6`) — dispositions:**
+  - **Fixed with automated tests (`go test -race`, `scripts/test_r7_logic.mjs`, `scripts/verify_r7_browser.mjs`):**
+    - **M1 (README wrong step shortcut):** replaced nonexistent `[` / `]` with `Left` / `Right` arrow keys (±5 s).
+    - **S1 (silent conflicting `--layout`):** added `Info.LayoutConflict` warning on CLI stderr (`analyse`, `track`,
+      `beam`, `serve`) and in `FileResponse.Problems`.
+    - **S2 (honest B-format verification caveat):** restored explicit note in `knownLayouts` (`layout.go`) and
+      `README.md` that real H3-VR B-format headers are not yet field-verified.
+    - **S4 (symlink tests fail on stock Windows):** guarded the 3 `os.Symlink` checks (`r7_test.go`, `analyse_test.go`,
+      `beam_test.go`) to skip only the symlink sub-check on Windows without symlink privileges.
+    - **S5 (pasted Explorer quotes):** added `cleanPastedPath` (JS) and `cleanPathInput` (Go) for open and export paths.
+    - **S6 (`pathInsideDir` identity guard):** added `pathHasSameFileAncestor` using `os.SameFile` on target and every
+      ancestor.
+    - **S7 & S8 (`bFormatMap` zero-value safety & unified gains):** made `bKindInvalid = 0` panic in `default:`,
+      unified AmbiX/FuMa into data-driven `bKindBFormat` sharing gain constants with `FromAmbiX`/`FromFuMa`, and tested
+      `bFormatMap` directly.
+    - **S9 (README polish):** listed concrete macOS/Windows/Linux config paths and consistent `./ambix` commands.
+    - **C7 & C8:** updated `AGENTS.md` example Go version to `1.27.5` and doc links; added `ambix` → `fuma` layout
+      switch cache-invalidation test in `internal/server/r8_test.go`.
+  - **Checked / consciously kept or deferred (S3, C1–C6, C9–C10):**
+    - **S3 (clone URL):** verified `origin` is configured (`git@github.com:mattjoyce/ambisonic-explorer.git`).
+    - **C1 & C2 (SMB mtime & Windows 15 s benchmark):** live Windows PC checks against `P:\` (`ambix.exe analyse --force`
+      and cross-machine SMB cache hit) are explicitly recorded for Matt on card R8.2/R8.4.
+    - **C3 (fallback cache keyed by path spelling):** extends existing R5.1 revisit note; keep simple unless mixed-case
+      Windows paths hit fallback cache in practice.
+    - **C4 (Windows rename retry):** no in-app handle is held across a rename; external file locks fail cleanly and
+      clean up temp files.
+    - **C5 (`sameTrackSet` / `ACN 0` space):** keep current track-name normalization until a real H3-VR B-format file
+      shows its exact `bext`/`iXML` track spelling.
+    - **C6 (UI `--layout` picker):** deferred past v1; CLI `--layout` persists to `markers.json` for subsequent opens.
+    - **C10 (product name):** kept `ambix` pending Matt's §12.3 naming choice.
+  - **Not verified at R8 close (physical/human checks open for Matt):** real H3-VR AmbiX/FuMa WAV + screen-side clap
+    test (R8.1), live Windows PC run against `P:\` including < 15 s `analyse --force` benchmark and SMB cache hit check
+    (R8.2), stranger README run + final name decision (R8.3), and R7.8 human-timed 10-minute test.
+
 
 
 

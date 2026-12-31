@@ -95,6 +95,7 @@ func runTrack(inArg string, opt *trackOptions, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix track: no usable layout: %v\n", err)
 		return exitFailed
 	}
+	warnLayoutConflict(e.stderr, "track", info, layout, opt.layoutID)
 	params, err := buildTrackParams(loaded.Config.Tracker, info, opt)
 	if err != nil {
 		_ = r.Close()

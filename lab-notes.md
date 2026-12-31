@@ -410,6 +410,54 @@ browser inspection). One must-fix (M1: cross-recording marker clobber without `s
 **Not checked.** R7.8 real human-timed 10-minute walkthrough on `261206_001.WAV` (requires Matt or a human user who has
 not seen the recording before); Windows runtime testing (R8.2).
 
+## 1 January 2027: R8 closed (B-format, Windows readiness, user README — Milestone M4)
+
+**Built.**
+- R8.1 (B-format input): Added first-order `ambix` (SN3D, `W Y Z X` or `ACN0..3`) and `fuma` (`W X Y Z`, W −3 dB)
+  support in `internal/ambi/convert.go` (`FromAmbiX`, `FromFuMa`) and `internal/ambi/layout.go` (`bFormatMap` with
+  data-driven `wGain`/`xyzGain` and panicking zero-value `bKindInvalid`), wired through every DSP engine (`doa.go`,
+  `median.go`, `track.go`, `render.go`, `spec.go`, `presence.go`) while preserving 100% bit-exact A-format output.
+  Added `Info.LayoutConflict` warnings on CLI stderr and in server `Problems` when an explicit `--layout` overrides a
+  file's own declaration.
+- R8.2 (Windows readiness): Audited all `os.Rename` call sites (every temp file closes before rename), hardened
+  `internal/server/export.go` (`pathInsideDir` now checks `os.SameFile` across target ancestors plus lexical fallback,
+  catching UNC-vs-mapped-drive, symlinks, and case-insensitive FS variants) and `cmd/ambix/analyse.go` (`samePath`),
+  added cross-platform export path suggestion (`R7.suggestExportPath`) and Windows Explorer `"Copy as path"` quote
+  stripping (`R7.cleanPastedPath` / `cleanPathInput`), and guarded symlink-only test assertions so `go test` runs
+  cleanly on stock Windows without Developer Mode.
+- R8.3 (README & docs tidy): Moved `SPEC.md`, `NOTES.md`, `GOTCHAS.md`, and `ADVICE.md` into `docs/`, updated
+  `AGENTS.md` links, removed the stale `(as each is built)` note from `ambix -h`, and replaced the hand-over
+  `README.md` with a stranger-ready user README covering build/cross-compile, quickstart on the included 25 s fixture,
+  supported layouts (with honest unverified-H3-VR-B-format caveats), browser controls, CLI reference, and per-OS config
+  paths.
+
+**Review.** Hickey × Armstrong, After pass on `r7..32ac9c6`, by Claude Fable 5.2 (verified A-format SHA-256 identity on
+the fixture against `r7`, independent external A→AmbiX/FuMa conversion parity showing 0 byte differences in `points.bin`
+and identical 226-line track CSVs plus a failing negative control when swapping formats, arm64 & Rosetta amd64 goldens,
+`GOOS=windows go vet ./...`, and README CLI walkthrough). Verdict: ready to tag `r8` after M1. Resolved M1, S1, S2,
+S4–S9, C7, and C8 with regression tests in `internal/ambi/bformat_test.go`, `internal/server/r8_test.go`,
+`cmd/ambix/info_test.go`, `cmd/ambix/analyse_test.go`, and `scripts/test_r7_logic.mjs`; recorded S3 and C1–C6/C10 in
+`docs/decisions.md`.
+
+**Measured at Milestone M4 close.**
+- Full gate (`GOMAXPROCS=4 nice -n 10 ~/go-quality/check.sh .`: goimports, go vet, golangci-lint 0 issues, govulncheck
+  clean, all 7 packages `go test -race -shuffle`): **PASS**.
+- Windows cross-build (`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...` and `go build -o ambix.exe ./cmd/ambix`):
+  **PASS** (13 MB PE32+ x86-64 Windows console executable).
+- Pure JS logic suites: `scripts/test_player_logic.mjs` (**7/7 PASS**) and `scripts/test_r7_logic.mjs` (**7/7 PASS**,
+  including Windows drive/UNC/spaces export paths and Explorer quote stripping).
+- End-to-end headless Chrome verification (`scripts/verify_r7_browser.mjs`): **ALL PASS** (0 errors, 0 external
+  requests, 0 leftover Chrome/ambix processes).
+
+**Not checked (human/physical checks open for Matt).**
+- R8.1: Real Zoom H3-VR AmbiX/FuMa recording header auto-detection and the 10 s screen-side clap test (`docs/SPEC.md`
+  §12.1).
+- R8.2: Live Windows PC run of `ambix.exe` against `P:\` (forced full-file < 15 s benchmark, cross-machine SMB cache
+  hit check, browser open/play/export).
+- R8.3: Stranger end-to-end README run and final product name decision (`docs/SPEC.md` §12.3).
+- R7.8: Human-timed 10-minute discovery walkthrough on `261206_001.WAV`.
+
+
 
 
 

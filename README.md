@@ -73,11 +73,11 @@ To serve without auto-opening a browser (or on a fixed port):
 
 | `--layout` ID | Format | Channel order | Notes |
 |---|---|---|---|
-| `h3vr-a-upright` | A-format | `FLU FRD BLD BRU` | Zoom H3-VR upright (auto-detected from `bext`/`iXML`) |
-| `ambix` | B-format (AmbiX / SN3D) | `W Y Z X` (or `ACN0..3`) | Auto-detected when mode & tracks are declared |
-| `fuma` | B-format (FuMa) | `W X Y Z` (`W` at −3 dB) | Auto-detected when mode & tracks are declared |
+| `h3vr-a-upright` | A-format | `FLU FRD BLD BRU` | Zoom H3-VR upright — verified on real recordings (auto-detected from `bext`/`iXML`) |
+| `ambix` | B-format (AmbiX / SN3D) | `W Y Z X` (or `ACN0..3`) | Standard SN3D; auto-detects declared headers (real H3-VR B-format header not yet field-verified) |
+| `fuma` | B-format (FuMa) | `W X Y Z` (`W` at −3 dB) | Standard FuMa; auto-detects declared headers (real H3-VR B-format header not yet field-verified) |
 
-Example for a headerless or ffmpeg-trimmed AmbiX cut:
+Example for a headerless or ffmpeg-trimmed AmbiX cut (if a recording declares a different layout than `--layout`, `ambix` warns you):
 
 ```bash
 ./ambix --layout ambix "field recordings/park clip.wav"
@@ -88,7 +88,7 @@ Example for a headerless or ffmpeg-trimmed AmbiX cut:
 ## 4. Exploring a Recording in the Browser
 
 - **3D Sphere**: Drag to orbit, scroll to zoom, click any point or direction to aim the virtual microphone beam. Switch presets (3D, Top-Down, Front, Side), filter by frequency band / SNR / directness / trail window, or colour by pitch or time.
-- **Timeline & Spectrogram**: Scrub or drag-select a time range on the W-channel spectrogram (two zoom levels, 0–12 kHz). Press `Space` to play/pause, `[` / `]` to step.
+- **Timeline & Spectrogram**: Scrub or drag-select a time range on the W-channel spectrogram (two zoom levels, 0–12 kHz). Press `Space` to play/pause, `Left` / `Right` arrow keys to step ±5 s.
 - **Audio Playback & Beam Steering**: Switch between `Omni`, `Stereo` (wide ±90° / narrow ±45°), and `Beam` (hypercardioid `0.25` through cardioid `0.5` to omni `1.0`), with auto-gain (shown in dB + peak limiting), optional high-pass, and optional pitch band-pass.
 - **Markers & Sync**: Press `M` to drop a marker with label, note, and current beam direction; set a calibrated **Clock start**, **Heading offset** (compass degrees), or **Front/back swap** (180° horizontal flip). All markers and sync settings are stored in `<cache>/markers.json` and preserved across cache rebuilds.
 - **Tone Tracker & Narrow-band Presence**: Follow a harmonic source's fundamental frequency and bearing over a time window (with frequency exclusion bands), or scan for a steady narrow-band tone with per-second on/off intervals and bearings.
@@ -98,26 +98,26 @@ Example for a headerless or ffmpeg-trimmed AmbiX cut:
 
 ## 5. CLI Reference
 
-All analysis, tracking, and rendering is also scriptable from the command line:
+All analysis, tracking, and rendering is also scriptable from the command line (use `.\ambix.exe` on Windows, or plain `ambix` if installed on your `PATH`):
 
 ```bash
 # Inspect WAV format, duration, metadata, recorder clock, and layout
-ambix info [--layout ID] <recording.wav>
+./ambix info [--layout ID] <recording.wav>
 
 # Pre-build the .ambix cache (or write points.bin directly with --out)
-ambix analyse [--force] [--out FILE] [--layout ID] <recording.wav>
+./ambix analyse [--force] [--out FILE] [--layout ID] <recording.wav>
 
 # Follow a harmonic source over a time window and optionally write CSV
-ambix track <recording.wav> --from 0 --to 25 --f-lo 700 --f-hi 2600 [--exclude 1840-1920] [--csv track.csv]
+./ambix track <recording.wav> --from 0 --to 25 --f-lo 700 --f-hi 2600 [--exclude 1840-1920] [--csv track.csv]
 
 # Render a virtual microphone beam, omni, or stereo WAV clip
-ambix beam <recording.wav> clip.wav --az -70 --el 15 --pattern 0.5 --from 5 --to 15
+./ambix beam <recording.wav> clip.wav --az -70 --el 15 --pattern 0.5 --from 5 --to 15
 
 # Show effective configuration and where each value came from
-ambix config [--config FILE] [--set section.key=value]...
+./ambix config [--config FILE] [--set section.key=value]...
 ```
 
-Run `ambix <command> -h` for every command's full flag list.
+Run `./ambix <command> -h` for every command's full flag list.
 
 ---
 
@@ -125,11 +125,14 @@ Run `ambix <command> -h` for every command's full flag list.
 
 Settings merge in order (lowest to highest priority):
 1. Built-in defaults
-2. User config file: `os.UserConfigDir()/ambix/config.yaml` (or `--config FILE`)
+2. User config file (or `--config FILE`):
+   - **macOS**: `~/Library/Application Support/ambix/config.yaml`
+   - **Windows**: `%AppData%\ambix\config.yaml`
+   - **Linux**: `~/.config/ambix/config.yaml`
 3. `AMBIX_*` environment variables (for example `AMBIX_ANALYSIS_SNR_DB=12`)
 4. `--set section.key=value` command-line flags
 
-Run `ambix config` to print every setting alongside its active source. Recording-specific user data (markers, clock start, heading offset, front/back swap) lives in `<cache>/markers.json`, not in `config.yaml`.
+Run `./ambix config` to print every setting alongside its active source and exact config file path on your machine. Recording-specific user data (markers, clock start, heading offset, front/back swap) lives in `<cache>/markers.json`, not in `config.yaml`.
 
 ---
 

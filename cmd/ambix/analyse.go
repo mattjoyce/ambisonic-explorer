@@ -77,6 +77,7 @@ func runAnalyse(opts *analyseOptions, e env) int {
 		_, _ = fmt.Fprintf(e.stderr, "ambix analyse: no usable layout: %v\n", err)
 		return exitFailed
 	}
+	warnLayoutConflict(e.stderr, "analyse", i, layout, opts.layoutID)
 	params := loaded.Config.Analysis.Params(i.SampleRate)
 	plan, err := ambi.PlanAnalysis(r, layout, params)
 	if err != nil {

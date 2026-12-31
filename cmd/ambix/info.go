@@ -96,6 +96,17 @@ func chooseLayout(i ambi.Info, id string) (ambi.Layout, error) {
 	return i.Layout()
 }
 
+// warnLayoutConflict prints a stderr warning when an explicit --layout ID
+// contradicts what the file itself declares (Fable R8.4 S1).
+func warnLayoutConflict(stderr io.Writer, cmd string, i ambi.Info, l ambi.Layout, id string) {
+	if id == "" {
+		return
+	}
+	if msg := i.LayoutConflict(l); msg != "" {
+		_, _ = fmt.Fprintf(stderr, "ambix %s: warning: %s\n", cmd, msg)
+	}
+}
+
 func sampleKind(i ambi.Info) string {
 	if i.Float {
 		return "float"

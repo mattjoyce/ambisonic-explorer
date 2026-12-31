@@ -126,8 +126,16 @@ func (s *Server) Open(recordingPath, layoutID string) (FileResponse, error) {
 	return sess.fileResponse(), nil
 }
 
+func cleanPathInput(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
 func (s *Server) prepareSession(recordingPath, layoutID string) (*session, ambi.Params, ambi.Plan, cache.Meta, error) {
-	trimmed := strings.TrimSpace(recordingPath)
+	trimmed := cleanPathInput(recordingPath)
 	if trimmed == "" {
 		return nil, ambi.Params{}, ambi.Plan{}, cache.Meta{}, errors.New("give the path to a WAV recording to open")
 	}
@@ -154,7 +162,7 @@ func (s *Server) prepareSession(recordingPath, layoutID string) (*session, ambi.
 		markers = cache.MarkersData{Version: cache.MarkersVersion, Markers: []cache.Marker{}}
 	}
 
-	layout, err := resolveSessionLayout(info, layoutID, markers.Settings.LayoutID)
+	layout, err := resolveSessionLayout(&info, layoutID, markers.Settings.LayoutID)
 	if err != nil {
 		_ = r.Close()
 		return nil, ambi.Params{}, ambi.Plan{}, cache.Meta{}, fmt.Errorf("no usable layout for %s: %w", filepath.Base(absPath), err)
@@ -219,9 +227,16 @@ func (s *Server) currentSession() *session {
 	return s.active
 }
 
-func resolveSessionLayout(info ambi.Info, explicitID, savedID string) (ambi.Layout, error) {
+func resolveSessionLayout(info *ambi.Info, explicitID, savedID string) (ambi.Layout, error) {
 	if explicitID != "" {
-		return ambi.LayoutByID(explicitID)
+		l, err := ambi.LayoutByID(explicitID)
+		if err != nil {
+			return ambi.Layout{}, err
+		}
+		if warn := info.LayoutConflict(l); warn != "" {
+			info.Problems = append(info.Problems, ambi.Problem{Chunk: "layout", What: warn})
+		}
+		return l, nil
 	}
 	l, err := info.Layout()
 	if err == nil {

@@ -146,4 +146,17 @@ test("suggestExportPath handles Windows drives, spaces, UNC, mixed slashes, and 
   );
 });
 
+test("cleanPastedPath strips Windows Explorer Copy-as-path double quotes", () => {
+  assert.equal(
+    R7.cleanPastedPath('"P:\\fpv\\flights\\2026-12-06 bark huts\\261206_001.WAV"'),
+    "P:\\fpv\\flights\\2026-12-06 bark huts\\261206_001.WAV"
+  );
+  assert.equal(
+    R7.cleanPastedPath('  "\\\\nas\\Projects\\clip 1.wav"  '),
+    "\\\\nas\\Projects\\clip 1.wav"
+  );
+  assert.equal(R7.cleanPastedPath("  /tmp/a b.wav  "), "/tmp/a b.wav");
+  assert.equal(R7.cleanPastedPath('""'), "");
+});
+
 console.log(`ALL ${passed} R7 LOGIC TESTS PASSED`);

@@ -77,7 +77,7 @@ Mechanical rules live in the gate. These stay as instructions, because no tool c
 - Ask Matt before adding a dependency. Say what it replaces and why the standard library is not enough. Ashlar is
   already agreed.
 - Mind the toolchain traps in go-quality's README: a Go newer than the lint tools breaks them, and `go.mod` names a
-  full release (`go 1.27.4`).
+  full release (`go 1.27.5`).
 
 ## Habits
 
@@ -87,4 +87,4 @@ Mechanical rules live in the gate. These stay as instructions, because no tool c
 - Report to Matt with what was verified and how, and what was not checked. Give him facts, numbers and critique, not
   prose to publish.
 - The full recording is at `/Volumes/Projects/fpv/flights/2026-12-06-bark-huts-reserve/evidence/audio/261206_001.WAV`
-  on this Mac (`P:\fpv\...` on Matt's PC). Read it, never write it. `NOTES.md` has its known events.
+  on this Mac (`P:\fpv\...` on Matt's PC). Read it, never write it. `docs/NOTES.md` has its known events.
