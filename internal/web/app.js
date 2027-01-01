@@ -2055,11 +2055,39 @@
       }
     });
 
-    // Playhead line.
+    // Active 3D trail window [now - uWin .. now] and playhead line.
+    var trailT0 = Math.max(0, now - U.uWin.value);
+    if (now >= win.t0 && trailT0 <= win.t1) {
+      var tx0 = Math.max(0, ((trailT0 - win.t0) / span) * w);
+      var tx1 = Math.min(w, ((now - win.t0) / span) * w);
+      if (tx1 > tx0 + 1) {
+        ctx.fillStyle = "rgba(255,255,255,.10)";
+        ctx.fillRect(tx0, 0, tx1 - tx0, h);
+        ctx.fillStyle = "rgba(255,255,255,.55)";
+        ctx.fillRect(tx0, 0, tx1 - tx0, 2);
+        if (trailT0 >= win.t0 && trailT0 <= win.t1) {
+          ctx.save();
+          ctx.strokeStyle = "rgba(255,255,255,.45)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(tx0 + 0.5, 0);
+          ctx.lineTo(tx0 + 0.5, h);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
     if (now >= win.t0 && now <= win.t1) {
       var px = ((now - win.t0) / span) * w;
       ctx.fillStyle = "#fff";
       ctx.fillRect(px - 1, 0, 2, h);
+      ctx.beginPath();
+      ctx.moveTo(px - 5, 0);
+      ctx.lineTo(px + 5, 0);
+      ctx.lineTo(px, 6);
+      ctx.closePath();
+      ctx.fill();
     }
 
     // Drag selection box (shown once pointer moves past click threshold).
@@ -2092,6 +2120,7 @@
       $(btns[k]).setAttribute("aria-pressed", k === specMode ? "true" : "false");
     });
     drawSpecStrip();
+    syncDockReserve();
   }
   $("spOff").onclick = function () { setSpecMode("off"); };
   $("sp15").onclick = function () { setSpecMode("15s"); };
@@ -3210,6 +3239,17 @@
   };
 
   /* ---- render loop ---- */
+  function syncDockReserve() {
+    var dock = $("dock");
+    if (!dock) return;
+    // 10px top margin on #side/#tools + 10px gap above #dock + 10px bottom margin on #dock = 30px
+    var reserve = Math.max(96, Math.round(dock.offsetHeight + 30));
+    document.documentElement.style.setProperty("--dock-reserve", reserve + "px");
+  }
+  if (typeof ResizeObserver !== "undefined" && $("dock")) {
+    new ResizeObserver(syncDockReserve).observe($("dock"));
+  }
+
   function size() {
     var w = host.clientWidth, h = host.clientHeight;
     renderer.setSize(w, h, false);
@@ -3219,6 +3259,7 @@
     cam.updateProjectionMatrix();
     U.uPix.value = renderer.getPixelRatio() * Math.max(0.7, h / 800);
     markDirty();
+    syncDockReserve();
     drawStrip();
     drawSpecStrip();
     drawTrackPlots();

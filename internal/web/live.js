@@ -330,35 +330,49 @@
       x.imageSmoothingEnabled = false;
       x.fillStyle = "#0a0f14";
       x.fillRect(0, 0, w, h);
-      x.drawImage(wfCanvas, 0, 0, SPEC_COLS, specBins, 0, 0, w, h);
+
+      // Reserve a clean right-hand gutter so the NOW playhead stands clearly inside the strip.
+      var gutterW = Math.min(Math.round(w * 0.16), Math.round(74 * dpr));
+      var xNow = Math.max(40 * dpr, w - gutterW);
+
+      x.drawImage(wfCanvas, 0, 0, SPEC_COLS, specBins, 0, 0, xNow, h);
+
+      // Dark instrument gutter to the right of the playhead.
+      x.fillStyle = "#0d161f";
+      x.fillRect(xNow, 0, w - xNow, h);
 
       var specWindowS = Math.max(1, SPEC_COLS * (hopMs / 1000));
       var winS = hooks.getWin ? Math.max(0.1, hooks.getWin()) : 3.0;
       var trailFrac = Math.max(0, Math.min(1, winS / specWindowS));
-      var xTrail = w * (1 - trailFrac);
+      var xTrail = xNow * (1 - trailFrac);
+      var accent = frozen ? "#ffcf5c" : "#5ce09e";
+      var accentSoft = frozen ? "rgba(255,207,92,0.16)" : "rgba(92,224,158,0.17)";
+      var accentLine = frozen ? "rgba(255,207,92,0.92)" : "rgba(92,224,158,0.92)";
 
-      // Draw active pitch filter lines (same cyan guide as file mode).
+      // Draw active pitch filter lines (same cyan guide as file mode) across waterfall [0..xNow].
       var flo = hooks.getFlo();
       var fhi = hooks.getFhi();
       var yHi = (1 - Math.max(0, Math.min(1, fhi / maxHz))) * h;
       var yLo = (1 - Math.max(0, Math.min(1, flo / maxHz))) * h;
       x.fillStyle = "rgba(8,14,20,0.52)";
-      if (yHi > 0) x.fillRect(0, 0, w, yHi);
-      if (yLo < h) x.fillRect(0, yLo, w, h - yLo);
+      if (yHi > 0) x.fillRect(0, 0, xNow, yHi);
+      if (yLo < h) x.fillRect(0, yLo, xNow, h - yLo);
       x.strokeStyle = "rgba(53,208,255,0.85)";
       x.lineWidth = Math.max(1.5, dpr);
       x.beginPath();
-      x.moveTo(0, yHi); x.lineTo(w, yHi);
-      x.moveTo(0, yLo); x.lineTo(w, yLo);
+      x.moveTo(0, yHi); x.lineTo(xNow, yHi);
+      x.moveTo(0, yLo); x.lineTo(xNow, yLo);
       x.stroke();
 
-      // Highlight the active 3D trail window immediately left of the right-edge playhead.
-      x.fillStyle = "rgba(92,224,158,0.11)";
-      x.fillRect(xTrail, 0, w - xTrail, h);
-      if (xTrail > 8 * dpr && xTrail < w - 10 * dpr) {
+      // Highlight the active 3D trail window [xTrail .. xNow] with tint, top bar, and dashed tail line.
+      x.fillStyle = accentSoft;
+      x.fillRect(xTrail, 0, xNow - xTrail, h);
+      x.fillStyle = accent;
+      x.fillRect(xTrail, 0, xNow - xTrail, Math.max(2, Math.round(3 * dpr)));
+      if (xTrail > 4 * dpr && xTrail < xNow - 4 * dpr) {
         x.save();
-        x.strokeStyle = "rgba(92,224,158,0.72)";
-        x.lineWidth = Math.max(1, dpr);
+        x.strokeStyle = accentLine;
+        x.lineWidth = Math.max(1.5, Math.round(1.6 * dpr));
         x.setLineDash([4 * dpr, 3 * dpr]);
         x.beginPath();
         x.moveTo(xTrail, 0);
@@ -367,25 +381,25 @@
         x.restore();
       }
 
-      // Bottom time-ago axis scrim and ticks (-30s ... -5s ... NOW).
+      // Bottom time-ago axis scrim and ticks (-30s ... -5s ... 0s) across [0..xNow].
       var axisH = Math.round(15 * dpr);
-      x.fillStyle = "rgba(8,13,18,0.76)";
+      x.fillStyle = "rgba(8,13,18,0.80)";
       x.fillRect(0, h - axisH, w, axisH);
       var monoFont = Math.round(9.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
       x.font = monoFont;
       x.textBaseline = "bottom";
 
-      var stepS = w >= 640 * dpr ? 5 : 10;
+      var stepS = xNow >= 580 * dpr ? 5 : 10;
       x.strokeStyle = "rgba(132,151,166,0.45)";
       x.lineWidth = Math.max(1, dpr);
-      x.fillStyle = "rgba(195,210,220,0.78)";
+      x.fillStyle = "rgba(195,210,220,0.80)";
       for (var ago = stepS; ago < specWindowS - 0.5; ago += stepS) {
-        var tx = Math.round(w * (1 - ago / specWindowS)) + 0.5;
+        var tx = Math.round(xNow * (1 - ago / specWindowS)) + 0.5;
         x.beginPath();
         x.moveTo(tx, h - axisH);
         x.lineTo(tx, h - axisH + 3.5 * dpr);
         x.stroke();
-        if (tx > 38 * dpr && tx < w - 42 * dpr) {
+        if (tx > 36 * dpr && tx < xNow - 24 * dpr) {
           x.textAlign = "center";
           x.fillText("-" + ago + "s", tx, h - 2 * dpr);
         }
@@ -393,71 +407,86 @@
       x.textAlign = "left";
       x.fillText("-" + Math.round(specWindowS) + "s", 6 * dpr, h - 2 * dpr);
 
-      // Trail window label (shown when it won't collide with left/right badges).
-      var trailLbl = (winS < 10 ? winS.toFixed(1) : Math.round(winS)) + "s 3D trail";
-      var trailLblW = x.measureText(trailLbl).width;
-      var trailRightLimit = w - 118 * dpr;
-      if (xTrail > 56 * dpr && xTrail + trailLblW + 10 * dpr < trailRightLimit) {
-        x.fillStyle = "rgba(10,18,24,0.72)";
-        x.fillRect(xTrail + 3 * dpr, 3 * dpr, trailLblW + 8 * dpr, 13 * dpr);
-        x.fillStyle = "rgba(92,224,158,0.92)";
+      // Always-visible 3D trail pill: inside [xTrail..xNow] when wide enough, else just left of xTrail.
+      x.font = "600 " + Math.round(9.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
+      var trailBandW = xNow - xTrail;
+      var trailBase = (winS < 10 ? winS.toFixed(1) : Math.round(winS)) + "s trail";
+      var inside = trailBandW >= x.measureText(trailBase).width + 18 * dpr;
+      var trailLbl = inside ? trailBase : (trailBase + " ▸");
+      var pillPadX = 5 * dpr;
+      var tBoxW = Math.round(x.measureText(trailLbl).width + pillPadX * 2);
+      var tBoxH = Math.round(15 * dpr);
+      var tBoxY = Math.round(6 * dpr);
+      var tBoxX = inside
+        ? Math.round(xTrail + (trailBandW - tBoxW) * 0.5)
+        : Math.round(Math.max(48 * dpr, xTrail - tBoxW - 6 * dpr));
+      if (tBoxX + tBoxW < xNow - 4 * dpr) {
+        x.fillStyle = "rgba(10,18,24,0.88)";
+        x.fillRect(tBoxX, tBoxY, tBoxW, tBoxH);
+        x.strokeStyle = accentLine;
+        x.lineWidth = Math.max(1, dpr);
+        x.strokeRect(tBoxX + 0.5, tBoxY + 0.5, tBoxW - 1, tBoxH - 1);
+        x.fillStyle = frozen ? "#fff3d1" : "#c8ffe3";
         x.textAlign = "left";
-        x.textBaseline = "top";
-        x.fillText(trailLbl, xTrail + 7 * dpr, 5 * dpr);
+        x.textBaseline = "middle";
+        x.fillText(trailLbl, tBoxX + pillPadX, tBoxY + tBoxH * 0.5 + 0.5 * dpr);
       }
 
-      // Unmistakable right-edge PLAYHEAD line (newest audio arrives here and scrolls left).
-      x.fillStyle = "rgba(92,224,158,0.22)";
-      x.fillRect(w - 6 * dpr, 0, 6 * dpr, h);
-      x.strokeStyle = "#5ce09e";
+      // Unmistakable PLAYHEAD vertical line + top/bottom carets at xNow.
+      x.fillStyle = frozen ? "rgba(255,207,92,0.20)" : "rgba(92,224,158,0.24)";
+      x.fillRect(xNow - 5 * dpr, 0, 7 * dpr, h);
+      x.strokeStyle = accent;
       x.lineWidth = 3 * dpr;
       x.beginPath();
-      x.moveTo(w - 1.5 * dpr, 0);
-      x.lineTo(w - 1.5 * dpr, h);
+      x.moveTo(xNow, 0);
+      x.lineTo(xNow, h);
       x.stroke();
-      x.strokeStyle = "rgba(255,255,255,0.95)";
-      x.lineWidth = Math.max(1, 1.1 * dpr);
+      x.strokeStyle = "#ffffff";
+      x.lineWidth = Math.max(1, 1.3 * dpr);
       x.beginPath();
-      x.moveTo(w - 1.5 * dpr, 0);
-      x.lineTo(w - 1.5 * dpr, h);
+      x.moveTo(xNow, 0);
+      x.lineTo(xNow, h);
       x.stroke();
 
-      // Top-right "● NOW" (or "FROZEN") pill and "← older" scroll direction cue.
-      var pillAccent = frozen ? "#ffcf5c" : "#5ce09e";
-      var pillText = frozen ? "FROZEN" : "NOW";
-      var pillH = Math.round(16 * dpr);
-      var pillW = Math.round((frozen ? 62 : 48) * dpr);
-      var pillX = w - pillW - 7 * dpr;
-      var pillY = Math.round(4 * dpr);
-      x.fillStyle = "rgba(10,18,24,0.90)";
-      x.fillRect(pillX, pillY, pillW, pillH);
-      x.strokeStyle = pillAccent;
-      x.lineWidth = Math.max(1, dpr);
-      x.strokeRect(pillX + 0.5, pillY + 0.5, pillW - 1, pillH - 1);
-      x.fillStyle = pillAccent;
+      // Top and bottom playhead carets (▼ / ▲).
+      x.fillStyle = accent;
       x.beginPath();
-      x.arc(pillX + 9 * dpr, pillY + pillH * 0.5, 3 * dpr, 0, Math.PI * 2);
+      x.moveTo(xNow - 6 * dpr, 0);
+      x.lineTo(xNow + 6 * dpr, 0);
+      x.lineTo(xNow, 7 * dpr);
+      x.closePath();
+      x.fill();
+      x.beginPath();
+      x.moveTo(xNow - 5 * dpr, h);
+      x.lineTo(xNow + 5 * dpr, h);
+      x.lineTo(xNow, h - 6 * dpr);
+      x.closePath();
+      x.fill();
+
+      // Right gutter readout: "◄ ● NOW" (or "FROZEN") + "← older" cue + "0s" axis anchor.
+      var gMidX = xNow + (w - xNow) * 0.5;
+      var gMidY = (h - axisH) * 0.44;
+      x.fillStyle = accent;
+      x.beginPath();
+      x.arc(xNow + 11 * dpr, gMidY, 3.2 * dpr, 0, Math.PI * 2);
       x.fill();
       x.fillStyle = frozen ? "#fff3d1" : "#e8fff3";
-      x.font = "600 " + Math.round(10 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
+      x.font = "700 " + Math.round(10.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
       x.textAlign = "left";
       x.textBaseline = "middle";
-      x.fillText(pillText, pillX + 16 * dpr, pillY + pillH * 0.5 + 0.5 * dpr);
+      x.fillText(frozen ? "PAUSED" : "NOW", xNow + 18 * dpr, gMidY + 0.5 * dpr);
 
-      if (pillX > 120 * dpr) {
-        x.font = monoFont;
-        x.fillStyle = "rgba(223,232,238,0.72)";
-        x.textAlign = "right";
-        x.textBaseline = "middle";
-        x.fillText("← older", pillX - 6 * dpr, pillY + pillH * 0.5);
-      }
+      x.font = Math.round(9 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
+      x.fillStyle = "rgba(195,210,220,0.72)";
+      x.textAlign = "center";
+      x.textBaseline = "middle";
+      x.fillText("← older", gMidX, gMidY + 15 * dpr);
 
-      // Bottom-right NOW axis label.
       x.font = "600 " + Math.round(9.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
-      x.fillStyle = pillAccent;
-      x.textAlign = "right";
+      x.fillStyle = accent;
+      x.textAlign = "center";
       x.textBaseline = "bottom";
-      x.fillText(frozen ? "PAUSED" : "NOW", w - 6 * dpr, h - 2 * dpr);
+      x.fillText(frozen ? "PAUSED" : "0s", gMidX, h - 2 * dpr);
 
       // Left-edge frequency labels with subtle backing for legibility.
       x.font = monoFont;
@@ -465,12 +494,12 @@
       x.textBaseline = "top";
       var hiLbl = Math.round(maxHz / 1000) + " kHz";
       var midLbl = Math.round(maxHz / 2000) + " kHz";
-      x.fillStyle = "rgba(10,15,20,0.68)";
+      x.fillStyle = "rgba(10,15,20,0.72)";
       x.fillRect(4 * dpr, 3 * dpr, x.measureText(hiLbl).width + 6 * dpr, 13 * dpr);
-      x.fillRect(4 * dpr, h * 0.5 - 6 * dpr, x.measureText(midLbl).width + 6 * dpr, 13 * dpr);
-      x.fillStyle = "rgba(223,232,238,0.85)";
+      x.fillRect(4 * dpr, (h - axisH) * 0.5 - 6 * dpr, x.measureText(midLbl).width + 6 * dpr, 13 * dpr);
+      x.fillStyle = "rgba(223,232,238,0.88)";
       x.fillText(hiLbl, 7 * dpr, 5 * dpr);
-      x.fillText(midLbl, 7 * dpr, h * 0.5 - 4 * dpr);
+      x.fillText(midLbl, 7 * dpr, (h - axisH) * 0.5 - 4 * dpr);
     }
 
     function updateMetersUI(rms, peak) {
