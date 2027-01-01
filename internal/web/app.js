@@ -607,8 +607,12 @@
     if (!sliderDragging) $("t").value = now;
 
     var w = U.uWin.value;
-    var a = lower(now - w), b = lower(now + 0.05);
-    geo.setDrawRange(a, Math.max(0, b - a));
+    if (liveCtl && liveCtl.isActive()) {
+      geo.setDrawRange(0, N);
+    } else {
+      var a = lower(now - w), b = lower(now + 0.05);
+      geo.setDrawRange(a, Math.max(0, b - a));
+    }
     updateTrackDot();
 
     if (forceSlow || !ts || (ts - lastSlowSyncTs) >= 100) {
@@ -948,7 +952,9 @@
 
     // 1. Prefer clicking directly on a visible point in the cloud (within 18 px).
     var w = U.uWin.value;
-    var a = lower(now - w), b = lower(now + 0.05);
+    var isLive = Boolean(liveCtl && liveCtl.isActive());
+    var a = isLive ? 0 : lower(now - w);
+    var b = isLive ? N : lower(now + 0.05);
     var lo = U.uFlo.value, hi = U.uFhi.value;
     var minL = U.uMinL.value, minS = U.uMinSnr.value, minD = U.uMinDir.value;
     var useRange = U.uRange.value > 0.5;
@@ -957,6 +963,10 @@
     var bestVec = null;
     var tmpV = new THREE.Vector3();
     for (var i = a; i < b; i++) {
+      if (isLive) {
+        var age = now - T[i];
+        if (age < 0 || age > w) continue;
+      }
       if (F[i] < lo || F[i] > hi || L[i] < minL || S[i] < minS || D[i] < minD) continue;
       var px = P[i * 3] * flip, py = P[i * 3 + 1] * flip, pz = P[i * 3 + 2];
       var rad = useRange ? Math.max(0.3, Math.min(4.0, Math.pow(10, (lref - L[i]) / 40))) : 1.0;
@@ -3268,6 +3278,7 @@
       sessionID: sessionID,
       state: analysisState,
       points: N,
+      drawRange: { start: geo.drawRange.start, count: geo.drawRange.count },
       chunksSeen: chunksSeen,
       now: now,
       uNow: U.uNow.value,
