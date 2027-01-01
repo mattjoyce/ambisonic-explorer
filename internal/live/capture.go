@@ -285,7 +285,10 @@ func OpenFFmpegCapture(ctx context.Context, dev Device, requestedRate int) (Sour
 }
 
 func buildFFmpegCaptureArgs(goos string, dev Device, requestedRate int) []string {
-	args := []string{"-hide_banner", "-loglevel", "info", "-nostdin"}
+	args := []string{
+		"-hide_banner", "-loglevel", "info", "-nostdin",
+		"-fflags", "nobuffer", "-flags", "low_delay",
+	}
 	switch goos {
 	case "darwin":
 		args = append(args, "-f", "avfoundation", "-i", ":"+dev.Index)
@@ -297,7 +300,7 @@ func buildFFmpegCaptureArgs(goos string, dev Device, requestedRate int) []string
 	if requestedRate > 0 {
 		args = append(args, "-ar", strconv.Itoa(requestedRate))
 	}
-	args = append(args, "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1")
+	args = append(args, "-flush_packets", "1", "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1")
 	return args
 }
 

@@ -52,6 +52,8 @@ type LiveStatusResponse struct {
 	Tracks        []string            `json:"tracks,omitempty"`
 	MaxHz         float64             `json:"max_hz,omitempty"`
 	SpecBins      int                 `json:"spec_bins,omitempty"`
+	HopMS         float64             `json:"hop_ms,omitempty"`
+	DSPDelayMS    float64             `json:"dsp_delay_ms,omitempty"`
 	ElapsedS      float64             `json:"elapsed_s,omitempty"`
 	Frames        uint64              `json:"frames,omitempty"`
 	SwapFrontBack bool                `json:"swap_front_back"`
@@ -75,16 +77,20 @@ type liveDomWire struct {
 }
 
 type liveFrameEvent struct {
-	Seq           uint64          `json:"seq"`
-	TimeS         float64         `json:"t"`
-	Points        []livePointWire `json:"pts"`
-	Dominant      *liveDomWire    `json:"dom,omitempty"`
-	Spec          string          `json:"spec"`
-	RMSDB         [4]float64      `json:"rms_db"`
-	PeakDB        [4]float64      `json:"peak_db"`
-	AppliedGainDB float64         `json:"applied_gain_db"`
-	RecActive     bool            `json:"rec_active"`
-	RecSeconds    float64         `json:"rec_seconds,omitempty"`
+	Seq            uint64          `json:"seq"`
+	TimeS          float64         `json:"t"`
+	EmittedMS      int64           `json:"emitted_ms"`
+	DSPDelayMS     float64         `json:"dsp_delay_ms"`
+	CaptureExtraMS float64         `json:"capture_extra_ms"`
+	ProcMS         float64         `json:"proc_ms"`
+	Points         []livePointWire `json:"pts"`
+	Dominant       *liveDomWire    `json:"dom,omitempty"`
+	Spec           string          `json:"spec"`
+	RMSDB          [4]float64      `json:"rms_db"`
+	PeakDB         [4]float64      `json:"peak_db"`
+	AppliedGainDB  float64         `json:"applied_gain_db"`
+	RecActive      bool            `json:"rec_active"`
+	RecSeconds     float64         `json:"rec_seconds,omitempty"`
 }
 
 type liveSession struct {
@@ -93,6 +99,8 @@ type liveSession struct {
 	maxHz      float64
 	specBins   int
 	hop        int
+	hopMS      float64
+	dspDelayMS float64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -156,6 +164,8 @@ func (s *Server) StartLive(src live.Source, layoutID string, params ambi.LivePar
 		maxHz:      proc.MaxHz(),
 		specBins:   params.SpecBins,
 		hop:        params.Hop,
+		hopMS:      float64(params.Hop) * 1000.0 / float64(src.SampleRate()),
+		dspDelayMS: proc.NominalDelayMS(),
 		ctx:        ctx,
 		cancel:     cancel,
 		done:       make(chan struct{}),
@@ -235,7 +245,8 @@ func (ls *liveSession) applyPendingConfig(proc *ambi.LiveProcessor, beam *ambi.L
 	return rec
 }
 
-func (ls *liveSession) processBlock(block []float32, proc *ambi.LiveProcessor, beam *ambi.LiveBeamRenderer) {
+func (ls *liveSession) processBlock(block []float32, proc *ambi.LiveProcessor, beam *ambi.LiveBeamRenderer, captureExtraMS float64) {
+	tProc := time.Now()
 	rec := ls.applyPendingConfig(proc, beam)
 	if rec != nil {
 		if werr := rec.WriteFrames(block); werr != nil {
@@ -262,6 +273,7 @@ func (ls *liveSession) processBlock(block []float32, proc *ambi.LiveProcessor, b
 	if perr != nil || len(frames) == 0 {
 		return
 	}
+	procMS := float64(time.Since(tProc).Microseconds()) / 1000.0
 	appliedGain := beam.AppliedGainDB()
 	for _, fr := range frames {
 		ls.mu.Lock()
@@ -274,7 +286,7 @@ func (ls *liveSession) processBlock(block []float32, proc *ambi.LiveProcessor, b
 			_, _, recSec = ls.recorder.Stats()
 		}
 		ls.mu.Unlock()
-		ls.broadcastFrame(fr, appliedGain, recActive, recSec)
+		ls.broadcastFrame(fr, appliedGain, recActive, recSec, captureExtraMS, procMS)
 	}
 }
 
@@ -282,14 +294,38 @@ func (ls *liveSession) run(proc *ambi.LiveProcessor, beam *ambi.LiveBeamRenderer
 	defer close(ls.done)
 	defer ls.finalizeRecorder()
 
+	const burstDecay = 0.94
 	pcmBuf := make([]float32, ls.hop*4)
+	var readCount uint64
+	var captureBurstMS float64
 	for {
 		if ls.ctx.Err() != nil {
 			return
 		}
+		tRead := time.Now()
 		nFrames, err := ls.src.ReadFrames(pcmBuf)
+		readWaitMS := float64(time.Since(tRead).Microseconds()) / 1000.0
 		if nFrames > 0 {
-			ls.processBlock(pcmBuf[:nFrames*4], proc, beam)
+			readCount++
+			if readCount > 1 {
+				expectedMS := float64(nFrames) * 1000.0 / float64(ls.sampleRate)
+				excess := readWaitMS - expectedMS
+				if excess < 0 {
+					excess = 0
+				}
+				if excess > 2500 {
+					excess = 2500
+				}
+				if excess > captureBurstMS {
+					captureBurstMS = excess
+				} else {
+					captureBurstMS *= burstDecay
+					if captureBurstMS < 1 {
+						captureBurstMS = 0
+					}
+				}
+			}
+			ls.processBlock(pcmBuf[:nFrames*4], proc, beam, captureBurstMS)
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) && ls.ctx.Err() == nil {
@@ -303,7 +339,7 @@ func (ls *liveSession) run(proc *ambi.LiveProcessor, beam *ambi.LiveBeamRenderer
 	}
 }
 
-func (ls *liveSession) broadcastFrame(fr ambi.LiveFrame, appliedGain float64, recActive bool, recSec float64) {
+func (ls *liveSession) broadcastFrame(fr ambi.LiveFrame, appliedGain float64, recActive bool, recSec, captureExtraMS, procMS float64) {
 	ls.subMu.Lock()
 	hasSubs := len(ls.eventSubs) > 0
 	ls.subMu.Unlock()
@@ -336,16 +372,20 @@ func (ls *liveSession) broadcastFrame(fr ambi.LiveFrame, appliedGain float64, re
 		}
 	}
 	ev := liveFrameEvent{
-		Seq:           fr.Seq,
-		TimeS:         round3(fr.TimeS),
-		Points:        pts,
-		Dominant:      dom,
-		Spec:          base64.StdEncoding.EncodeToString(fr.Spec),
-		RMSDB:         [4]float64{round1(float64(fr.RMSDB[0])), round1(float64(fr.RMSDB[1])), round1(float64(fr.RMSDB[2])), round1(float64(fr.RMSDB[3]))},
-		PeakDB:        [4]float64{round1(float64(fr.PeakDB[0])), round1(float64(fr.PeakDB[1])), round1(float64(fr.PeakDB[2])), round1(float64(fr.PeakDB[3]))},
-		AppliedGainDB: round1(appliedGain),
-		RecActive:     recActive,
-		RecSeconds:    round1(recSec),
+		Seq:            fr.Seq,
+		TimeS:          round3(fr.TimeS),
+		EmittedMS:      time.Now().UnixMilli(),
+		DSPDelayMS:     round1(ls.dspDelayMS),
+		CaptureExtraMS: round1(captureExtraMS),
+		ProcMS:         round1(procMS),
+		Points:         pts,
+		Dominant:       dom,
+		Spec:           base64.StdEncoding.EncodeToString(fr.Spec),
+		RMSDB:          [4]float64{round1(float64(fr.RMSDB[0])), round1(float64(fr.RMSDB[1])), round1(float64(fr.RMSDB[2])), round1(float64(fr.RMSDB[3]))},
+		PeakDB:         [4]float64{round1(float64(fr.PeakDB[0])), round1(float64(fr.PeakDB[1])), round1(float64(fr.PeakDB[2])), round1(float64(fr.PeakDB[3]))},
+		AppliedGainDB:  round1(appliedGain),
+		RecActive:      recActive,
+		RecSeconds:     round1(recSec),
 	}
 	data, err := json.Marshal(ev)
 	if err != nil {
@@ -509,6 +549,8 @@ func (ls *liveSession) status() LiveStatusResponse {
 		Tracks:        tracks,
 		MaxHz:         ls.maxHz,
 		SpecBins:      ls.specBins,
+		HopMS:         round1(ls.hopMS),
+		DSPDelayMS:    round1(ls.dspDelayMS),
 		ElapsedS:      round3(ls.elapsedS),
 		Frames:        ls.frameCount,
 		SwapFrontBack: ls.beamCfg.SwapFrontBack,

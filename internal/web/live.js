@@ -154,6 +154,15 @@
     this.onState("off", msg || "");
   };
 
+  LiveAudioMonitor.prototype.bufferedMs = function () {
+    if (!this.active || !this.ctx) return 0;
+    var queuedS = Math.max(0, this.nextTime - this.ctx.currentTime);
+    var outS = (typeof this.ctx.outputLatency === "number" && this.ctx.outputLatency > 0)
+      ? this.ctx.outputLatency
+      : ((typeof this.ctx.baseLatency === "number" && this.ctx.baseLatency > 0) ? this.ctx.baseLatency : 0);
+    return (queuedS + outS) * 1000;
+  };
+
   function createLiveController(hooks) {
     var $ = function (id) { return document.getElementById(id); };
     var R7 = window.AmbixR7;
@@ -166,6 +175,16 @@
     var framesReceived = 0;
     var writeIdx = 0;
     var filledPts = 0;
+
+    // Latency telemetry (ms).
+    var hopMs = 50;
+    var dspDelayMs = 0;
+    var captureExtraMs = 0;
+    var procMs = 0;
+    var ipcMs = 0;
+    var latencyMs = 0;
+    var monitorLatencyMs = 0;
+    var lastLatencyPaint = 0;
 
     // Fixed GPU-backed ring buffers (zero allocation per frame).
     var P = new Float32Array(MAX_PTS * 3);
@@ -194,6 +213,40 @@
     var latestRMS = [-120, -120, -120, -120];
     var latestPeak = [-120, -120, -120, -120];
 
+    function updateLatencyUI(force) {
+      var el = $("liveLatency");
+      if (!el) return;
+      var nowMs = performance.now();
+      if (!force && nowMs - lastLatencyPaint < 250) return;
+      lastLatencyPaint = nowMs;
+
+      var visBase = latencyMs > 0 ? latencyMs : dspDelayMs;
+      if (visBase <= 0) {
+        el.textContent = "~— ms";
+        el.classList.remove("warn");
+        return;
+      }
+      var visMs = Math.round(visBase);
+      var monMs = Math.round(monitor.bufferedMs());
+      monitorLatencyMs = monMs;
+      el.textContent = monMs > 0
+        ? ("~" + visMs + " ms · mon +" + monMs)
+        : ("~" + visMs + " ms");
+      el.classList.toggle("warn", visMs >= 450);
+
+      var lines = [
+        "Estimated input-to-screen delay: ~" + visMs + " ms",
+        "• DSP analysis window + smoothing: " + Math.round(dspDelayMs) + " ms",
+        "• Capture pipe burst: " + Math.round(captureExtraMs) + " ms",
+        "• Server + browser SSE: " + Math.round(procMs + ipcMs) + " ms",
+        "• Plus ~20–50 ms USB / OS audio input buffer"
+      ];
+      if (monMs > 0) {
+        lines.push("• Headphone monitor adds ~" + monMs + " ms WebAudio jitter buffer");
+      }
+      el.title = lines.join("\n");
+    }
+
     var monitor = new LiveAudioMonitor(function (state, msg) {
       var btn = $("liveMonBtn");
       if (btn) {
@@ -211,6 +264,7 @@
           el.textContent = msg;
         }
       }
+      updateLatencyUI(true);
     });
 
     function clearBuffers() {
@@ -278,6 +332,11 @@
       x.fillRect(0, 0, w, h);
       x.drawImage(wfCanvas, 0, 0, SPEC_COLS, specBins, 0, 0, w, h);
 
+      var specWindowS = Math.max(1, SPEC_COLS * (hopMs / 1000));
+      var winS = hooks.getWin ? Math.max(0.1, hooks.getWin()) : 3.0;
+      var trailFrac = Math.max(0, Math.min(1, winS / specWindowS));
+      var xTrail = w * (1 - trailFrac);
+
       // Draw active pitch filter lines (same cyan guide as file mode).
       var flo = hooks.getFlo();
       var fhi = hooks.getFhi();
@@ -293,12 +352,125 @@
       x.moveTo(0, yLo); x.lineTo(w, yLo);
       x.stroke();
 
-      // Frequency labels on left edge.
-      x.fillStyle = "rgba(223,232,238,0.75)";
-      x.font = Math.round(10 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
-      x.fillText(Math.round(maxHz / 1000) + " kHz", 6 * dpr, 12 * dpr);
-      x.fillText(Math.round(maxHz / 2000) + " kHz", 6 * dpr, h * 0.5 + 4 * dpr);
-      x.fillText("LIVE 30s →", w - 72 * dpr, 12 * dpr);
+      // Highlight the active 3D trail window immediately left of the right-edge playhead.
+      x.fillStyle = "rgba(92,224,158,0.11)";
+      x.fillRect(xTrail, 0, w - xTrail, h);
+      if (xTrail > 8 * dpr && xTrail < w - 10 * dpr) {
+        x.save();
+        x.strokeStyle = "rgba(92,224,158,0.72)";
+        x.lineWidth = Math.max(1, dpr);
+        x.setLineDash([4 * dpr, 3 * dpr]);
+        x.beginPath();
+        x.moveTo(xTrail, 0);
+        x.lineTo(xTrail, h);
+        x.stroke();
+        x.restore();
+      }
+
+      // Bottom time-ago axis scrim and ticks (-30s ... -5s ... NOW).
+      var axisH = Math.round(15 * dpr);
+      x.fillStyle = "rgba(8,13,18,0.76)";
+      x.fillRect(0, h - axisH, w, axisH);
+      var monoFont = Math.round(9.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
+      x.font = monoFont;
+      x.textBaseline = "bottom";
+
+      var stepS = w >= 640 * dpr ? 5 : 10;
+      x.strokeStyle = "rgba(132,151,166,0.45)";
+      x.lineWidth = Math.max(1, dpr);
+      x.fillStyle = "rgba(195,210,220,0.78)";
+      for (var ago = stepS; ago < specWindowS - 0.5; ago += stepS) {
+        var tx = Math.round(w * (1 - ago / specWindowS)) + 0.5;
+        x.beginPath();
+        x.moveTo(tx, h - axisH);
+        x.lineTo(tx, h - axisH + 3.5 * dpr);
+        x.stroke();
+        if (tx > 38 * dpr && tx < w - 42 * dpr) {
+          x.textAlign = "center";
+          x.fillText("-" + ago + "s", tx, h - 2 * dpr);
+        }
+      }
+      x.textAlign = "left";
+      x.fillText("-" + Math.round(specWindowS) + "s", 6 * dpr, h - 2 * dpr);
+
+      // Trail window label (shown when it won't collide with left/right badges).
+      var trailLbl = (winS < 10 ? winS.toFixed(1) : Math.round(winS)) + "s 3D trail";
+      var trailLblW = x.measureText(trailLbl).width;
+      var trailRightLimit = w - 118 * dpr;
+      if (xTrail > 56 * dpr && xTrail + trailLblW + 10 * dpr < trailRightLimit) {
+        x.fillStyle = "rgba(10,18,24,0.72)";
+        x.fillRect(xTrail + 3 * dpr, 3 * dpr, trailLblW + 8 * dpr, 13 * dpr);
+        x.fillStyle = "rgba(92,224,158,0.92)";
+        x.textAlign = "left";
+        x.textBaseline = "top";
+        x.fillText(trailLbl, xTrail + 7 * dpr, 5 * dpr);
+      }
+
+      // Unmistakable right-edge PLAYHEAD line (newest audio arrives here and scrolls left).
+      x.fillStyle = "rgba(92,224,158,0.22)";
+      x.fillRect(w - 6 * dpr, 0, 6 * dpr, h);
+      x.strokeStyle = "#5ce09e";
+      x.lineWidth = 3 * dpr;
+      x.beginPath();
+      x.moveTo(w - 1.5 * dpr, 0);
+      x.lineTo(w - 1.5 * dpr, h);
+      x.stroke();
+      x.strokeStyle = "rgba(255,255,255,0.95)";
+      x.lineWidth = Math.max(1, 1.1 * dpr);
+      x.beginPath();
+      x.moveTo(w - 1.5 * dpr, 0);
+      x.lineTo(w - 1.5 * dpr, h);
+      x.stroke();
+
+      // Top-right "● NOW" (or "FROZEN") pill and "← older" scroll direction cue.
+      var pillAccent = frozen ? "#ffcf5c" : "#5ce09e";
+      var pillText = frozen ? "FROZEN" : "NOW";
+      var pillH = Math.round(16 * dpr);
+      var pillW = Math.round((frozen ? 62 : 48) * dpr);
+      var pillX = w - pillW - 7 * dpr;
+      var pillY = Math.round(4 * dpr);
+      x.fillStyle = "rgba(10,18,24,0.90)";
+      x.fillRect(pillX, pillY, pillW, pillH);
+      x.strokeStyle = pillAccent;
+      x.lineWidth = Math.max(1, dpr);
+      x.strokeRect(pillX + 0.5, pillY + 0.5, pillW - 1, pillH - 1);
+      x.fillStyle = pillAccent;
+      x.beginPath();
+      x.arc(pillX + 9 * dpr, pillY + pillH * 0.5, 3 * dpr, 0, Math.PI * 2);
+      x.fill();
+      x.fillStyle = frozen ? "#fff3d1" : "#e8fff3";
+      x.font = "600 " + Math.round(10 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
+      x.textAlign = "left";
+      x.textBaseline = "middle";
+      x.fillText(pillText, pillX + 16 * dpr, pillY + pillH * 0.5 + 0.5 * dpr);
+
+      if (pillX > 120 * dpr) {
+        x.font = monoFont;
+        x.fillStyle = "rgba(223,232,238,0.72)";
+        x.textAlign = "right";
+        x.textBaseline = "middle";
+        x.fillText("← older", pillX - 6 * dpr, pillY + pillH * 0.5);
+      }
+
+      // Bottom-right NOW axis label.
+      x.font = "600 " + Math.round(9.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
+      x.fillStyle = pillAccent;
+      x.textAlign = "right";
+      x.textBaseline = "bottom";
+      x.fillText(frozen ? "PAUSED" : "NOW", w - 6 * dpr, h - 2 * dpr);
+
+      // Left-edge frequency labels with subtle backing for legibility.
+      x.font = monoFont;
+      x.textAlign = "left";
+      x.textBaseline = "top";
+      var hiLbl = Math.round(maxHz / 1000) + " kHz";
+      var midLbl = Math.round(maxHz / 2000) + " kHz";
+      x.fillStyle = "rgba(10,15,20,0.68)";
+      x.fillRect(4 * dpr, 3 * dpr, x.measureText(hiLbl).width + 6 * dpr, 13 * dpr);
+      x.fillRect(4 * dpr, h * 0.5 - 6 * dpr, x.measureText(midLbl).width + 6 * dpr, 13 * dpr);
+      x.fillStyle = "rgba(223,232,238,0.85)";
+      x.fillText(hiLbl, 7 * dpr, 5 * dpr);
+      x.fillText(midLbl, 7 * dpr, h * 0.5 - 4 * dpr);
     }
 
     function updateMetersUI(rms, peak) {
@@ -356,6 +528,8 @@
     function updateStatusUI(st) {
       status = st;
       maxHz = st.max_hz || 12000;
+      if (typeof st.hop_ms === "number" && st.hop_ms > 0) hopMs = st.hop_ms;
+      if (typeof st.dsp_delay_ms === "number" && st.dsp_delay_ms > 0) dspDelayMs = st.dsp_delay_ms;
       $("fileMeta").textContent = "LIVE · " + (st.device || "USB Mic") + " · " +
         ((st.sample_rate || 44100) / 1000).toFixed(1) + " kHz · " + (st.layout_id || "h3vr-a-upright");
       var sel = $("liveLayout");
@@ -388,6 +562,7 @@
       } else {
         hooks.showStatus("ready", "");
       }
+      updateLatencyUI(true);
       updateMetersUI(latestRMS, latestPeak);
     }
 
@@ -426,6 +601,7 @@
           frozen = !frozen;
           this.setAttribute("aria-pressed", frozen ? "true" : "false");
           this.textContent = frozen ? "Resume" : "Freeze";
+          drawWaterfall();
         };
       }
       var clearBtn = $("liveClearBtn");
@@ -462,6 +638,8 @@
       status = initialStatus;
       maxHz = initialStatus.max_hz || 12000;
       specBins = initialStatus.spec_bins || 128;
+      if (typeof initialStatus.hop_ms === "number" && initialStatus.hop_ms > 0) hopMs = initialStatus.hop_ms;
+      if (typeof initialStatus.dsp_delay_ms === "number" && initialStatus.dsp_delay_ms > 0) dspDelayMs = initialStatus.dsp_delay_ms;
       wfCanvas.height = specBins;
       colImg = wfCtx.createImageData(1, specBins);
 
@@ -499,6 +677,15 @@
         var ev;
         try { ev = JSON.parse(e.data); } catch (_) { return; }
         framesReceived++;
+        if (typeof ev.dsp_delay_ms === "number" && ev.dsp_delay_ms > 0) dspDelayMs = ev.dsp_delay_ms;
+        if (typeof ev.capture_extra_ms === "number" && ev.capture_extra_ms >= 0) captureExtraMs = ev.capture_extra_ms;
+        if (typeof ev.proc_ms === "number" && ev.proc_ms >= 0) procMs = ev.proc_ms;
+        if (typeof ev.emitted_ms === "number" && ev.emitted_ms > 0) {
+          var rawIpc = Math.max(0, Math.min(2000, Date.now() - ev.emitted_ms));
+          ipcMs = framesReceived <= 1 ? rawIpc : (ipcMs * 0.8 + rawIpc * 0.2);
+        }
+        latencyMs = dspDelayMs + captureExtraMs + procMs + ipcMs;
+        updateLatencyUI(false);
         updateMetersUI(ev.rms_db, ev.peak_db);
         if (ev.rec_active && $("liveRecBtn")) {
           $("liveRecBtn").textContent = "Stop REC " + formatMMSS(ev.rec_seconds);
@@ -549,6 +736,10 @@
           framesReceived: framesReceived,
           pointsFilled: filledPts,
           liveTimeS: liveTimeS,
+          latencyMs: Math.round(latencyMs),
+          dspDelayMs: Math.round(dspDelayMs),
+          captureExtraMs: Math.round(captureExtraMs),
+          monitorLatencyMs: Math.round(monitorLatencyMs),
           monitoring: monitor.active,
           device: status ? status.device : null,
           layoutID: status ? status.layout_id : null,

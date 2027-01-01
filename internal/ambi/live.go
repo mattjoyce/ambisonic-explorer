@@ -176,6 +176,17 @@ func (lp *LiveProcessor) Params() LiveParams { return lp.p }
 // MaxHz returns the upper frequency edge of emitted spectrogram columns.
 func (lp *LiveProcessor) MaxHz() float64 { return lp.maxHz }
 
+// NominalDelayMS returns the deterministic DSP analysis group delay in
+// milliseconds (one hop accumulation + half Hann window + causal intensity
+// smoothing group delay). It excludes external OS/USB capture and transport.
+func (lp *LiveProcessor) NominalDelayMS() float64 {
+	if lp.sr <= 0 {
+		return 0
+	}
+	samples := float64(lp.p.Hop) + float64(lp.p.N)/2.0 + float64(max(0, lp.p.SmoothFrames-1))*float64(lp.p.Hop)/2.0
+	return samples * 1000.0 / lp.sr
+}
+
 // SetLayout switches the input channel layout (for example A-format to AmbiX)
 // without stopping the stream, resetting the short intensity smoothing ring.
 func (lp *LiveProcessor) SetLayout(layout Layout) error {

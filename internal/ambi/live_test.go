@@ -81,6 +81,9 @@ func TestLiveProcessorPlaneWaveDirections(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewLiveProcessor: %v", err)
 			}
+			if d := lp.NominalDelayMS(); d < 85 || d > 115 {
+				t.Fatalf("NominalDelayMS = %.1f ms, want ~98 ms at 44.1 kHz", d)
+			}
 			// 0.6 s quiet baseline so rolling median locks onto floor, then 0.5 s plane wave.
 			pcm := synthLivePlaneWave(sr, tc.layoutID, tc.az, tc.el, tc.freq, sr*6/10, sr*5/10)
 			// Push in realistic 50 ms hops.

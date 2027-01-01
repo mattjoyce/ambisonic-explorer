@@ -55,6 +55,9 @@ func TestLiveEndpointsEndToEnd(t *testing.T) {
 	if !st.Active || st.LayoutID != "h3vr-a-upright" || st.SampleRate != 48000 {
 		t.Fatalf("unexpected start status: %+v", st)
 	}
+	if st.HopMS < 40 || st.HopMS > 60 || st.DSPDelayMS < 85 || st.DSPDelayMS > 115 {
+		t.Fatalf("unexpected latency metadata: hop_ms=%v dsp_delay_ms=%v", st.HopMS, st.DSPDelayMS)
+	}
 
 	// Update config (beam steering + layout switch + back).
 	cfgBody := `{"mode":"beam","az":-60,"el":15,"pattern":0.5,"swap_front_back":true,"snr_db":5,"min_direct":0.5}`
@@ -97,6 +100,9 @@ func TestLiveEndpointsEndToEnd(t *testing.T) {
 					t.Fatalf("invalid frame JSON: %v", err)
 				}
 				if fe.Seq > 0 && len(fe.Spec) > 0 {
+					if fe.EmittedMS <= 0 || fe.DSPDelayMS <= 0 {
+						t.Fatalf("frame missing latency telemetry: %+v", fe)
+					}
 					gotFrame = true
 					break
 				}

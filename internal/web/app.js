@@ -1688,6 +1688,7 @@
             },
             getFlo: function () { return U.uFlo.value; },
             getFhi: function () { return U.uFhi.value; },
+            getWin: function () { return U.uWin.value; },
             isSwapped: function () { return flip < 0; },
             showStatus: showStatus
           });
