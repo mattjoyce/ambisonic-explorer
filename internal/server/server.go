@@ -42,10 +42,11 @@ type Server struct {
 	specSem   chan struct{}
 	scanSem   chan struct{}
 
-	openMu  sync.Mutex
-	mu      sync.RWMutex
-	active  *session
-	nextSeq uint64
+	openMu   sync.Mutex
+	mu       sync.RWMutex
+	active   *session
+	liveSess *liveSession
+	nextSeq  uint64
 }
 
 func makeServerNonce() string {
@@ -188,20 +189,24 @@ func (s *Server) prepareSession(recordingPath, layoutID string) (*session, ambi.
 	return sess, params, plan, expected, nil
 }
 
-// StopStreams immediately cancels any active analysis and closes all connected
-// SSE subscriber channels without waiting for HTTP handlers to return. Call it
-// before http.Server.Shutdown so Ctrl-C exits immediately even with browser
-// tabs attached (Fable R5.5 M1/S7).
+// StopStreams immediately cancels any active analysis or live capture and
+// closes all connected SSE/audio subscriber channels without waiting for HTTP
+// handlers to return. Call it before http.Server.Shutdown so Ctrl-C exits
+// immediately even with browser tabs attached (Fable R5.5 M1/S7).
 func (s *Server) StopStreams() {
 	s.mu.RLock()
 	active := s.active
+	ls := s.liveSess
 	s.mu.RUnlock()
 	if active != nil {
 		active.stopStreams()
 	}
+	if ls != nil {
+		ls.stopStreams()
+	}
 }
 
-// Close cancels any running analysis and closes the active recording reader.
+// Close cancels any running analysis or live capture and closes active readers.
 func (s *Server) Close() {
 	s.openMu.Lock()
 	defer s.openMu.Unlock()
@@ -209,9 +214,14 @@ func (s *Server) Close() {
 	s.mu.Lock()
 	prev := s.active
 	s.active = nil
+	prevLive := s.liveSess
+	s.liveSess = nil
 	s.mu.Unlock()
 	if prev != nil {
 		prev.close()
+	}
+	if prevLive != nil {
+		prevLive.close()
 	}
 }
 
@@ -268,6 +278,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/export", s.handleExport)
 	mux.HandleFunc("GET /api/markers", s.handleMarkersGet)
 	mux.HandleFunc("PUT /api/markers", s.handleMarkersPut)
+	mux.HandleFunc("GET /api/live/status", s.handleLiveStatus)
+	mux.HandleFunc("POST /api/live/config", s.handleLiveConfig)
+	mux.HandleFunc("GET /api/live/events", s.handleLiveEvents)
+	mux.HandleFunc("GET /api/live/audio", s.handleLiveAudio)
+	mux.HandleFunc("POST /api/live/record", s.handleLiveRecord)
 
 	if s.opts.WebFS != nil {
 		fileServer := http.FileServer(http.FS(s.opts.WebFS))

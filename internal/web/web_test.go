@@ -11,7 +11,7 @@ import (
 func TestEmbeddedAssetsExistAndHaveNoExternalURLs(t *testing.T) {
 	t.Parallel()
 	fsys := web.FS()
-	for _, name := range []string{"index.html", "player.js", "app.js", "vendor/three.min.js", "vendor/OrbitControls.js"} {
+	for _, name := range []string{"index.html", "r7_helpers.js", "player.js", "live.js", "app.js", "vendor/three.min.js", "vendor/OrbitControls.js"} {
 		b, err := fs.ReadFile(fsys, name)
 		if err != nil {
 			t.Fatalf("missing embedded asset %s: %v", name, err)
@@ -22,7 +22,7 @@ func TestEmbeddedAssetsExistAndHaveNoExternalURLs(t *testing.T) {
 	}
 
 	// No CDN or Google Fonts links allowed in our HTML or JS (GOTCHAS.md 25, R5.4).
-	for _, name := range []string{"index.html", "player.js", "app.js"} {
+	for _, name := range []string{"index.html", "r7_helpers.js", "player.js", "live.js", "app.js"} {
 		b, err := fs.ReadFile(fsys, name)
 		if err != nil {
 			t.Fatal(err)

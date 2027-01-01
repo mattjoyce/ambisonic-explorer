@@ -138,6 +138,18 @@ details summary{cursor:pointer;font-size:11.5px;color:var(--dim);user-select:non
 .chkRow{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--dim);cursor:pointer;user-select:none}
 .gainRow{display:flex;align-items:center;gap:5px}
 .gainRow input[type=range]{flex:1}
+#liveBar[hidden]{display:none}
+#liveBar{display:flex;flex-direction:column;gap:6px;padding:7px 8px;border:1px solid #245a44;border-radius:5px;background:rgba(12,34,26,.65)}
+.liveHead{display:flex;align-items:center;justify-content:space-between;gap:6px;font:600 11.5px var(--mono)}
+.liveBadge{display:inline-flex;align-items:center;gap:5px;color:var(--ok)}
+.liveDot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+#liveDom{font:600 11.5px/1.35 var(--mono);color:var(--warn);padding:4px 6px;border-radius:4px;background:rgba(10,16,22,.75);border:1px solid #243646}
+.meterGrid{display:grid;grid-template-columns:34px 1fr 40px;gap:3px 6px;align-items:center;font:10.5px var(--mono);color:var(--dim)}
+.meterTrack{height:6px;border-radius:3px;background:#0a1118;overflow:hidden;border:1px solid #1d2b38}
+.meterTrack i{display:block;height:100%;width:0%;background:var(--ok);transition:width 45ms linear}
+.meterVal{text-align:right;font-variant-numeric:tabular-nums}
+#liveRecBtn[aria-pressed=true]{border-color:var(--err);background:rgba(90,18,28,.8);color:#ffd5da}
+#liveMonBtn[aria-pressed=true]{border-color:var(--ok);background:rgba(18,62,44,.8);color:#d6ffea}
 #fail{position:absolute;inset:0;display:none;align-items:center;justify-content:center;padding:24px;text-align:center}
 </style>
 </head>
@@ -147,6 +159,34 @@ details summary{cursor:pointer;font-size:11.5px;color:var(--dim);user-select:non
 <section class="panel" id="side" aria-label="Settings">
   <h1>Where the sound came from</h1>
   <div id="fileMeta">Loading recording…</div>
+  <div id="liveBar" hidden aria-label="Live microphone controls">
+    <div class="liveHead">
+      <span class="liveBadge"><span class="liveDot"></span>LIVE INPUT</span>
+      <span id="liveClock">00:00</span>
+    </div>
+    <div id="liveDom">Listening…</div>
+    <div class="meterGrid" aria-label="4-channel input meters">
+      <span id="liveChLbl0">FLU</span><div class="meterTrack"><i id="liveChBar0"></i></div><span class="meterVal" id="liveChVal0">-∞</span>
+      <span id="liveChLbl1">FRD</span><div class="meterTrack"><i id="liveChBar1"></i></div><span class="meterVal" id="liveChVal1">-∞</span>
+      <span id="liveChLbl2">BLD</span><div class="meterTrack"><i id="liveChBar2"></i></div><span class="meterVal" id="liveChVal2">-∞</span>
+      <span id="liveChLbl3">BRU</span><div class="meterTrack"><i id="liveChBar3"></i></div><span class="meterVal" id="liveChVal3">-∞</span>
+    </div>
+    <div class="row">
+      <label for="liveLayout">Mic format</label>
+      <select id="liveLayout">
+        <option value="h3vr-a-upright">H3-VR A-format (FLU FRD BLD BRU)</option>
+        <option value="ambix">AmbiX B-format (W Y Z X)</option>
+        <option value="fuma">FuMa B-format (W X Y Z)</option>
+      </select>
+    </div>
+    <div class="seg">
+      <button id="liveMonBtn" class="btn" type="button" aria-pressed="false" title="Stream steered beam audio (use headphones to avoid feedback)">Monitor (headphones)</button>
+      <button id="liveFreezeBtn" class="btn" type="button" aria-pressed="false">Freeze</button>
+      <button id="liveClearBtn" class="btn" type="button">Clear</button>
+      <button id="liveRecBtn" class="btn" type="button" aria-pressed="false">Record WAV</button>
+    </div>
+    <div id="liveRecMsg" class="miniMsg" role="status"></div>
+  </div>
   <div id="statusBanner" aria-live="polite">
     <div id="statusText">Analysing…</div>
     <div id="statusProg"><i id="statusBar"></i></div>
@@ -485,6 +525,7 @@ details summary{cursor:pointer;font-size:11.5px;color:var(--dim);user-select:non
 <script src="/vendor/OrbitControls.js"></script>
 <script src="/r7_helpers.js"></script>
 <script src="/player.js"></script>
+<script src="/live.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

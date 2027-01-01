@@ -35,6 +35,7 @@ type command struct {
 }
 
 var commands = []command{
+	{"live", "stream live 4-channel audio from a USB ambisonic mic (e.g. H3-VR)", "Live", liveCmd},
 	{"info", "print what the file says about itself", "R1.3", infoCmd},
 	{"analyse", "find directions in the whole file and write points.bin", "R2.5", analyseCmd},
 	{"track", "follow one harmonic source and print its bearing", "R3.2", trackCmd},

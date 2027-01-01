@@ -530,25 +530,44 @@
     return " · " + c.toFixed(0) + "° " + R7.cardinal16(c);
   }
 
+  var liveCtl = null;
+
   function updateReadout() {
     var w = U.uWin.value;
     var lo = U.uFlo.value, hi = U.uFhi.value;
     var minL = U.uMinL.value, minS = U.uMinSnr.value, minD = U.uMinDir.value;
-    var a = lower(now - w), b = lower(now + 0.05);
-    var a2 = lower(now - Math.min(3, w));
     var sx = 0, sy = 0, sz = 0, n = 0, shown = 0, lowConfShown = 0;
-    for (var i = a; i < b; i++) {
-      if (F[i] >= lo && F[i] <= hi && L[i] >= minL && S[i] >= minS && D[i] >= minD) {
-        shown++;
-        if (F[i] > 6000) lowConfShown++;
-        if (i >= a2) {
-          var wgt = Math.pow(10, L[i] / 20);
-          sx += P[i * 3] * wgt; sy += P[i * 3 + 1] * wgt; sz += P[i * 3 + 2] * wgt;
-          n++;
+    if (liveCtl && liveCtl.isActive()) {
+      var recentW = Math.min(2, w);
+      for (var li = 0; li < N; li++) {
+        var age = now - T[li];
+        if (age < 0 || age > w) continue;
+        if (F[li] >= lo && F[li] <= hi && L[li] >= minL && S[li] >= minS && D[li] >= minD) {
+          shown++;
+          if (F[li] > 6000) lowConfShown++;
+          if (age <= recentW) {
+            var lwgt = Math.pow(10, L[li] / 20);
+            sx += P[li * 3] * lwgt; sy += P[li * 3 + 1] * lwgt; sz += P[li * 3 + 2] * lwgt;
+            n++;
+          }
+        }
+      }
+    } else {
+      var a = lower(now - w), b = lower(now + 0.05);
+      var a2 = lower(now - Math.min(3, w));
+      for (var i = a; i < b; i++) {
+        if (F[i] >= lo && F[i] <= hi && L[i] >= minL && S[i] >= minS && D[i] >= minD) {
+          shown++;
+          if (F[i] > 6000) lowConfShown++;
+          if (i >= a2) {
+            var wgt = Math.pow(10, L[i] / 20);
+            sx += P[i * 3] * wgt; sy += P[i * 3 + 1] * wgt; sz += P[i * 3 + 2] * wgt;
+            n++;
+          }
         }
       }
     }
-    var txt = "<span>dots shown</span> " + shown.toLocaleString() + " <span>of " + N.toLocaleString() + "</span>";
+    var txt = "<span>dots shown</span> " + shown.toLocaleString() + (liveCtl && liveCtl.isActive() ? " <span>(live)</span>" : (" <span>of " + N.toLocaleString() + "</span>"));
     if (lowConfShown > 0) {
       txt += " <span>(" + lowConfShown.toLocaleString() + " &gt;6 kHz)</span>";
     }
@@ -793,6 +812,19 @@
   function pushAudioParams(shouldSteer) {
     var filt = effectiveAudioFilters();
     audioFilterNote = filt.note;
+    if (liveCtl && liveCtl.isActive()) {
+      liveCtl.pushConfig({
+        mode: audioMode,
+        az: beamAz,
+        el: beamEl,
+        pattern: beamPattern,
+        hp: audioHp,
+        auto_gain: audioAutoGain,
+        gain_db: audioManualGainDB,
+        swap_front_back: flip < 0
+      });
+      return;
+    }
     renderAudioBanner();
     player.setParams({
       mode: audioMode,
@@ -1199,7 +1231,12 @@
     renderMarkersUI();
     drawTrackPlots();
     sync();
-    if (persist) saveMarkers("sync");
+    if (liveCtl && liveCtl.isActive()) {
+      liveCtl.updateDomHUD();
+      if (persist) liveCtl.pushConfig({ swap_front_back: flip < 0 });
+    } else if (persist) {
+      saveMarkers("sync");
+    }
   }
   $("flip").onclick = function () { setSwapFrontBack(flip > 0, true); };
   $("spin").onclick = function () {
@@ -1602,6 +1639,58 @@
     if (qp.has("minDir")) $("minDir").value = qp.get("minDir");
     if (qp.has("t")) now = parseFloat(qp.get("t")) || 0;
 
+    fetch("/api/live/status", { cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : { active: false }; })
+      .catch(function () { return { active: false }; })
+      .then(function (liveSt) {
+        if (liveSt && liveSt.active && window.AmbixLive) {
+          DUR = 30;
+          liveCtl = window.AmbixLive.create({
+            bindLiveBuffers: function (maxPts, pos, tArr, fArr, lArr, sArr, dArr) {
+              N = maxPts; P = pos; T = tArr; F = fArr; L = lArr; S = sArr; D = dArr;
+              geo.setAttribute("position", new THREE.BufferAttribute(P, 3));
+              geo.setAttribute("aT", new THREE.BufferAttribute(T, 1));
+              geo.setAttribute("aF", new THREE.BufferAttribute(F, 1));
+              geo.setAttribute("aL", new THREE.BufferAttribute(L, 1));
+              geo.setAttribute("aSnr", new THREE.BufferAttribute(S, 1));
+              geo.setAttribute("aDir", new THREE.BufferAttribute(D, 1));
+              geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 20);
+              U.uLref.value = 30;
+              markDirty();
+            },
+            markPointsUpdated: function () {
+              geo.attributes.position.needsUpdate = true;
+              geo.attributes.aT.needsUpdate = true;
+              geo.attributes.aF.needsUpdate = true;
+              geo.attributes.aL.needsUpdate = true;
+              geo.attributes.aSnr.needsUpdate = true;
+              geo.attributes.aDir.needsUpdate = true;
+              markDirty();
+            },
+            setLiveNow: function (tSec) {
+              now = tSec;
+              syncPlayhead(performance.now(), false);
+            },
+            setLiveTrailDefault: function (sec) {
+              var maxW = Math.min(600, Math.max(10, DUR));
+              $("win").value = Math.min(100, Math.max(0, Math.round(Math.log10(sec) / Math.log10(maxW) * 100)));
+              sync();
+            },
+            getFlo: function () { return U.uFlo.value; },
+            getFhi: function () { return U.uFhi.value; },
+            isSwapped: function () { return flip < 0; },
+            showStatus: showStatus
+          });
+          liveCtl.start(liveSt);
+          updateListenUI();
+          sync();
+          return;
+        }
+        bootstrapFileMode(qp);
+      });
+  }
+
+  function bootstrapFileMode(qp) {
     fetch("/api/file", { cache: "no-store" })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
       .then(function (res) {
@@ -1809,6 +1898,10 @@
   }
 
   function drawSpecStrip() {
+    if (liveCtl && liveCtl.isActive()) {
+      liveCtl.drawWaterfall();
+      return;
+    }
     var wrap = $("specWrap");
     if (!wrap || !specCanvas) return;
     if (specMode === "off") {
@@ -2029,6 +2122,7 @@
       drawSpecStrip();
       return;
     }
+    if (liveCtl && liveCtl.isActive()) return;
     specDragBox = {
       x0: px,
       y0: py,
@@ -3208,6 +3302,7 @@
       trackVisible: trackGroup.visible,
       presenceIntervals: (presenceResult && presenceResult.intervals) ? presenceResult.intervals.length : 0,
       activeToolTab: activeToolTab,
+      live: liveCtl ? liveCtl.state() : { active: false },
       stats: {
         chunksScheduled: player.stats.chunksScheduled,
         lateChunks: player.stats.lateChunks,

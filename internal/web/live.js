@@ -1,0 +1,563 @@
+(function (root) {
+  "use strict";
+
+  var MAX_PTS = 16000;
+  var SPEC_COLS = 600; // 30 seconds at 20 fps
+
+  // Build 256-entry RGB lookup matching internal/ambi/spec.go's dark-navy -> teal -> amber -> cream palette.
+  var PALETTE = (function () {
+    var stops = [
+      [0.00, 10, 15, 22],
+      [0.25, 16, 48, 78],
+      [0.50, 32, 118, 148],
+      [0.75, 232, 142, 30],
+      [0.92, 255, 212, 92],
+      [1.00, 255, 248, 220]
+    ];
+    var lut = new Uint8ClampedArray(256 * 3);
+    for (var i = 0; i < 256; i++) {
+      var u = i / 255;
+      var s0 = stops[0], s1 = stops[stops.length - 1];
+      for (var j = 0; j < stops.length - 1; j++) {
+        if (u >= stops[j][0] && u <= stops[j + 1][0]) {
+          s0 = stops[j];
+          s1 = stops[j + 1];
+          break;
+        }
+      }
+      var span = Math.max(1e-6, s1[0] - s0[0]);
+      var t = (u - s0[0]) / span;
+      lut[i * 3 + 0] = Math.round(s0[1] + (s1[1] - s0[1]) * t);
+      lut[i * 3 + 1] = Math.round(s0[2] + (s1[2] - s0[2]) * t);
+      lut[i * 3 + 2] = Math.round(s0[3] + (s1[3] - s0[3]) * t);
+    }
+    return lut;
+  })();
+
+  function decodeBase64Bytes(b64) {
+    if (!b64) return null;
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function LiveAudioMonitor(onState) {
+    this.onState = onState || function () {};
+    this.active = false;
+    this.ctx = null;
+    this.abortCtl = null;
+    this.nextTime = 0;
+    this.sources = [];
+  }
+
+  LiveAudioMonitor.prototype.start = function () {
+    var self = this;
+    if (self.active) return;
+    var AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      self.onState("error", "Web Audio API unavailable in this browser.");
+      return;
+    }
+    if (!self.ctx) self.ctx = new AudioCtx();
+    if (self.ctx.state === "suspended") self.ctx.resume();
+
+    self.active = true;
+    self.abortCtl = new AbortController();
+    self.nextTime = 0;
+    self.onState("connecting", "Connecting live audio monitor…");
+
+    fetch("/api/live/audio", { signal: self.abortCtl.signal, cache: "no-store" })
+      .then(function (resp) {
+        if (!resp.ok || !resp.body) {
+          throw new Error("HTTP " + resp.status);
+        }
+        var sr = parseInt(resp.headers.get("X-Sample-Rate") || "48000", 10) || 48000;
+        var ch = parseInt(resp.headers.get("X-Channels") || "2", 10) || 2;
+        var frameBytes = ch * 2; // s16le
+        var reader = resp.body.getReader();
+        var leftover = new Uint8Array(0);
+        self.onState("playing", "Monitoring live (" + (sr / 1000).toFixed(1) + " kHz — use headphones)");
+
+        function pump() {
+          if (!self.active) return;
+          reader.read().then(function (res) {
+            if (!self.active || res.done) {
+              if (self.active) self.stop("Live audio stream ended.");
+              return;
+            }
+            var chunk = res.value;
+            var merged;
+            if (leftover.length > 0) {
+              merged = new Uint8Array(leftover.length + chunk.length);
+              merged.set(leftover, 0);
+              merged.set(chunk, leftover.length);
+            } else {
+              merged = chunk;
+            }
+            var usable = merged.length - (merged.length % frameBytes);
+            leftover = merged.slice(usable);
+            if (usable > 0 && self.ctx) {
+              var nFrames = usable / frameBytes;
+              var ab = self.ctx.createBuffer(ch, nFrames, sr);
+              var dv = new DataView(merged.buffer, merged.byteOffset, usable);
+              var c0 = ab.getChannelData(0);
+              var c1 = ch > 1 ? ab.getChannelData(1) : null;
+              for (var i = 0; i < nFrames; i++) {
+                var off = i * frameBytes;
+                c0[i] = dv.getInt16(off, true) / 32768;
+                if (c1) c1[i] = dv.getInt16(off + 2, true) / 32768;
+              }
+              var now = self.ctx.currentTime;
+              // Keep jitter buffer tight (~110 ms), reset if stalled or drifted far ahead.
+              if (self.nextTime < now + 0.02 || self.nextTime > now + 0.45) {
+                self.nextTime = now + 0.11;
+              }
+              var src = self.ctx.createBufferSource();
+              src.buffer = ab;
+              src.connect(self.ctx.destination);
+              src.onended = function () {
+                var idx = self.sources.indexOf(src);
+                if (idx >= 0) self.sources.splice(idx, 1);
+              };
+              self.sources.push(src);
+              src.start(self.nextTime);
+              self.nextTime += ab.duration;
+            }
+            pump();
+          }).catch(function (err) {
+            if (self.active && err && err.name !== "AbortError") {
+              self.stop("Monitor stopped: " + err.message);
+            }
+          });
+        }
+        pump();
+      })
+      .catch(function (err) {
+        if (self.active && err && err.name !== "AbortError") {
+          self.stop("Monitor failed: " + err.message);
+        }
+      });
+  };
+
+  LiveAudioMonitor.prototype.stop = function (msg) {
+    this.active = false;
+    if (this.abortCtl) {
+      try { this.abortCtl.abort(); } catch (_) {}
+      this.abortCtl = null;
+    }
+    while (this.sources.length > 0) {
+      var s = this.sources.pop();
+      try { s.stop(); } catch (_) {}
+    }
+    this.nextTime = 0;
+    this.onState("off", msg || "");
+  };
+
+  function createLiveController(hooks) {
+    var $ = function (id) { return document.getElementById(id); };
+    var R7 = window.AmbixR7;
+
+    var status = null;
+    var es = null;
+    var frozen = false;
+    var active = false;
+    var liveTimeS = 0;
+    var framesReceived = 0;
+    var writeIdx = 0;
+    var filledPts = 0;
+
+    // Fixed GPU-backed ring buffers (zero allocation per frame).
+    var P = new Float32Array(MAX_PTS * 3);
+    var T = new Float32Array(MAX_PTS);
+    var F = new Float32Array(MAX_PTS);
+    var L = new Float32Array(MAX_PTS);
+    var S = new Float32Array(MAX_PTS);
+    var D = new Float32Array(MAX_PTS);
+    for (var i = 0; i < MAX_PTS; i++) T[i] = -9999;
+
+    // Rolling spectrogram offscreen canvas.
+    var specBins = 128;
+    var maxHz = 12000;
+    var wfCanvas = document.createElement("canvas");
+    wfCanvas.width = SPEC_COLS;
+    wfCanvas.height = specBins;
+    var wfCtx = wfCanvas.getContext("2d");
+    wfCtx.fillStyle = "#0a0f14";
+    wfCtx.fillRect(0, 0, SPEC_COLS, specBins);
+    var colImg = wfCtx.createImageData(1, specBins);
+
+    // Peak hold for dominant bearing HUD (~0.7s hold so claps are readable).
+    var domHold = null;
+    var domHoldUntil = 0;
+    var meterHold = [-120, -120, -120, -120];
+    var latestRMS = [-120, -120, -120, -120];
+    var latestPeak = [-120, -120, -120, -120];
+
+    var monitor = new LiveAudioMonitor(function (state, msg) {
+      var btn = $("liveMonBtn");
+      if (btn) {
+        var on = state === "playing" || state === "connecting";
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+        btn.textContent = on ? "Monitoring (Mute)" : "Monitor (headphones)";
+      }
+      var el = $("audState");
+      if (el) {
+        if (!msg) {
+          el.className = "";
+          el.textContent = "";
+        } else {
+          el.className = state === "error" ? "err" : "info";
+          el.textContent = msg;
+        }
+      }
+    });
+
+    function clearBuffers() {
+      writeIdx = 0;
+      filledPts = 0;
+      for (var k = 0; k < MAX_PTS; k++) T[k] = -9999;
+      hooks.markPointsUpdated();
+      wfCtx.fillStyle = "#0a0f14";
+      wfCtx.fillRect(0, 0, SPEC_COLS, specBins);
+      domHold = null;
+      domHoldUntil = 0;
+      updateDomHUD();
+      drawWaterfall();
+    }
+
+    function pushPoint(pt, tSec) {
+      var idx = writeIdx;
+      P[idx * 3 + 0] = pt[0];
+      P[idx * 3 + 1] = pt[1];
+      P[idx * 3 + 2] = pt[2];
+      T[idx] = tSec;
+      F[idx] = pt[3];
+      L[idx] = pt[4];
+      S[idx] = pt[5];
+      D[idx] = pt[6];
+      writeIdx = (writeIdx + 1) % MAX_PTS;
+      if (filledPts < MAX_PTS) filledPts++;
+    }
+
+    function appendSpecColumn(bytes) {
+      if (!bytes || bytes.length === 0) return;
+      if (bytes.length !== specBins) {
+        specBins = bytes.length;
+        wfCanvas.height = specBins;
+        wfCtx.fillStyle = "#0a0f14";
+        wfCtx.fillRect(0, 0, SPEC_COLS, specBins);
+        colImg = wfCtx.createImageData(1, specBins);
+      }
+      // Shift left by 1 px and stamp newest column at right edge.
+      wfCtx.drawImage(wfCanvas, 1, 0, SPEC_COLS - 1, specBins, 0, 0, SPEC_COLS - 1, specBins);
+      var d = colImg.data;
+      for (var y = 0; y < specBins; y++) {
+        var v = bytes[y];
+        d[y * 4 + 0] = PALETTE[v * 3 + 0];
+        d[y * 4 + 1] = PALETTE[v * 3 + 1];
+        d[y * 4 + 2] = PALETTE[v * 3 + 2];
+        d[y * 4 + 3] = 255;
+      }
+      wfCtx.putImageData(colImg, SPEC_COLS - 1, 0);
+    }
+
+    function drawWaterfall() {
+      var c = $("specStrip");
+      if (!c) return;
+      var dpr = Math.min(2, window.devicePixelRatio || 1);
+      var w = Math.max(10, Math.round(c.clientWidth * dpr));
+      var h = Math.max(10, Math.round(c.clientHeight * dpr));
+      if (c.width !== w || c.height !== h) {
+        c.width = w;
+        c.height = h;
+      }
+      var x = c.getContext("2d");
+      x.imageSmoothingEnabled = false;
+      x.fillStyle = "#0a0f14";
+      x.fillRect(0, 0, w, h);
+      x.drawImage(wfCanvas, 0, 0, SPEC_COLS, specBins, 0, 0, w, h);
+
+      // Draw active pitch filter lines (same cyan guide as file mode).
+      var flo = hooks.getFlo();
+      var fhi = hooks.getFhi();
+      var yHi = (1 - Math.max(0, Math.min(1, fhi / maxHz))) * h;
+      var yLo = (1 - Math.max(0, Math.min(1, flo / maxHz))) * h;
+      x.fillStyle = "rgba(8,14,20,0.52)";
+      if (yHi > 0) x.fillRect(0, 0, w, yHi);
+      if (yLo < h) x.fillRect(0, yLo, w, h - yLo);
+      x.strokeStyle = "rgba(53,208,255,0.85)";
+      x.lineWidth = Math.max(1.5, dpr);
+      x.beginPath();
+      x.moveTo(0, yHi); x.lineTo(w, yHi);
+      x.moveTo(0, yLo); x.lineTo(w, yLo);
+      x.stroke();
+
+      // Frequency labels on left edge.
+      x.fillStyle = "rgba(223,232,238,0.75)";
+      x.font = Math.round(10 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
+      x.fillText(Math.round(maxHz / 1000) + " kHz", 6 * dpr, 12 * dpr);
+      x.fillText(Math.round(maxHz / 2000) + " kHz", 6 * dpr, h * 0.5 + 4 * dpr);
+      x.fillText("LIVE 30s →", w - 72 * dpr, 12 * dpr);
+    }
+
+    function updateMetersUI(rms, peak) {
+      latestRMS = rms || latestRMS;
+      latestPeak = peak || latestPeak;
+      var tracks = (status && status.tracks && status.tracks.length === 4)
+        ? status.tracks
+        : ["CH1", "CH2", "CH3", "CH4"];
+      for (var ch = 0; ch < 4; ch++) {
+        var lbl = $("liveChLbl" + ch);
+        if (lbl) lbl.textContent = tracks[ch];
+        var pDB = latestPeak[ch];
+        var rDB = latestRMS[ch];
+        if (pDB > meterHold[ch]) meterHold[ch] = pDB;
+        else meterHold[ch] = Math.max(pDB, meterHold[ch] - 1.5);
+        var pct = Math.max(0, Math.min(100, ((rDB + 66) / 66) * 100));
+        var bar = $("liveChBar" + ch);
+        if (bar) {
+          bar.style.width = pct.toFixed(1) + "%";
+          if (pDB >= -1.0) bar.style.background = "#ff5566";
+          else if (pDB >= -12.0) bar.style.background = "#ffb000";
+          else bar.style.background = "#5ce09e";
+        }
+        var val = $("liveChVal" + ch);
+        if (val) {
+          val.textContent = (pDB <= -90 ? "-∞" : pDB.toFixed(0)) + " dB";
+          val.style.color = pDB >= -1.0 ? "#ff6b7a" : "";
+        }
+      }
+    }
+
+    function updateDomHUD() {
+      var el = $("liveDom");
+      if (!el) return;
+      var nowMs = performance.now();
+      if (!domHold || nowMs > domHoldUntil) {
+        el.innerHTML = "<span style=\"color:var(--dim)\">Listening… clap or speak near the mic</span>";
+        return;
+      }
+      var effAz = R7.applySwapAz(domHold.az, hooks.isSwapped());
+      var azTxt = (effAz >= 0 ? "+" : "") + effAz.toFixed(0) + "°";
+      var side = Math.abs(effAz) < 15 ? "FRONT" : (Math.abs(effAz) > 165 ? "BACK" : (effAz > 0 ? "LEFT" : "RIGHT"));
+      var elTxt = (domHold.el >= 0 ? "+" : "") + domHold.el.toFixed(0) + "°";
+      var fTxt = domHold.freq >= 1000 ? (domHold.freq / 1000).toFixed(2) + " kHz" : Math.round(domHold.freq) + " Hz";
+      el.textContent = side + " · Az " + azTxt + " · El " + elTxt + " · " + fTxt + " · dir " + domHold.direct.toFixed(2);
+    }
+
+    function formatMMSS(sec) {
+      var s = Math.max(0, Math.floor(sec || 0));
+      var m = Math.floor(s / 60);
+      var r = s % 60;
+      return (m < 10 ? "0" : "") + m + ":" + (r < 10 ? "0" : "") + r;
+    }
+
+    function updateStatusUI(st) {
+      status = st;
+      maxHz = st.max_hz || 12000;
+      $("fileMeta").textContent = "LIVE · " + (st.device || "USB Mic") + " · " +
+        ((st.sample_rate || 44100) / 1000).toFixed(1) + " kHz · " + (st.layout_id || "h3vr-a-upright");
+      var sel = $("liveLayout");
+      if (sel && st.layout_id) sel.value = st.layout_id;
+      var recBtn = $("liveRecBtn");
+      var recMsg = $("liveRecMsg");
+      if (recBtn) {
+        var on = Boolean(st.recording && st.recording.active);
+        recBtn.setAttribute("aria-pressed", on ? "true" : "false");
+        recBtn.textContent = on ? ("Stop REC " + formatMMSS(st.recording.seconds)) : "Record WAV";
+      }
+      if (recMsg) {
+        if (st.recording && st.recording.error) {
+          recMsg.className = "miniMsg err";
+          recMsg.textContent = "Record error: " + st.recording.error;
+        } else if (st.recording && st.recording.active) {
+          recMsg.className = "miniMsg info";
+          recMsg.textContent = "Recording 4ch 24-bit WAV -> " + st.recording.path;
+        } else if (st.recording && st.recording.last_path) {
+          recMsg.className = "miniMsg ok";
+          recMsg.textContent = "Saved " + st.recording.last_path + " (" +
+            (st.recording.last_bytes / (1024 * 1024)).toFixed(2) + " MB)";
+        } else {
+          recMsg.className = "miniMsg";
+          recMsg.textContent = "";
+        }
+      }
+      if (st.error) {
+        hooks.showStatus("error", "Live capture error: " + st.error);
+      } else {
+        hooks.showStatus("ready", "");
+      }
+      updateMetersUI(latestRMS, latestPeak);
+    }
+
+    function pushConfig(patch) {
+      if (!active) return;
+      fetch("/api/live/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch)
+      })
+        .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+        .then(function (res) {
+          if (res.ok) updateStatusUI(res.body);
+        })
+        .catch(function () {});
+    }
+
+    function bindControls() {
+      var layoutSel = $("liveLayout");
+      if (layoutSel) {
+        layoutSel.onchange = function () {
+          clearBuffers();
+          pushConfig({ layout_id: this.value });
+        };
+      }
+      var monBtn = $("liveMonBtn");
+      if (monBtn) {
+        monBtn.onclick = function () {
+          if (monitor.active) monitor.stop("");
+          else monitor.start();
+        };
+      }
+      var freezeBtn = $("liveFreezeBtn");
+      if (freezeBtn) {
+        freezeBtn.onclick = function () {
+          frozen = !frozen;
+          this.setAttribute("aria-pressed", frozen ? "true" : "false");
+          this.textContent = frozen ? "Resume" : "Freeze";
+        };
+      }
+      var clearBtn = $("liveClearBtn");
+      if (clearBtn) {
+        clearBtn.onclick = clearBuffers;
+      }
+      var recBtn = $("liveRecBtn");
+      if (recBtn) {
+        recBtn.onclick = function () {
+          var isRec = Boolean(status && status.recording && status.recording.active);
+          fetch("/api/live/record", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: isRec ? "stop" : "start" })
+          })
+            .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
+            .then(function (res) {
+              if (res.ok) updateStatusUI(res.body);
+              else {
+                var recMsg = $("liveRecMsg");
+                if (recMsg) {
+                  recMsg.className = "miniMsg err";
+                  recMsg.textContent = res.body.error || "Record action failed.";
+                }
+              }
+            })
+            .catch(function () {});
+        };
+      }
+    }
+
+    function start(initialStatus) {
+      active = true;
+      status = initialStatus;
+      maxHz = initialStatus.max_hz || 12000;
+      specBins = initialStatus.spec_bins || 128;
+      wfCanvas.height = specBins;
+      colImg = wfCtx.createImageData(1, specBins);
+
+      document.body.classList.add("live-mode");
+      if ($("liveBar")) $("liveBar").hidden = false;
+      if ($("tools")) $("tools").style.display = "none";
+      if ($("strip")) $("strip").style.display = "none";
+      if ($("marks")) $("marks").style.display = "none";
+      if ($("bar")) $("bar").style.display = "none";
+      if ($("specHead")) $("specHead").style.display = "none";
+      var details = document.querySelector("#side details");
+      if (details) details.style.display = "none";
+
+      // Tune default sliders for crisp indoor live responsiveness.
+      if ($("flo")) $("flo").value = "300";
+      if ($("fhi")) $("fhi").value = String(Math.min(6000, Math.round(maxHz)));
+      if ($("minSnr")) $("minSnr").value = "4";
+      if ($("minDir")) $("minDir").value = "0.45";
+
+      hooks.bindLiveBuffers(MAX_PTS, P, T, F, L, S, D);
+      hooks.setLiveTrailDefault(3.0);
+      bindControls();
+      updateStatusUI(initialStatus);
+      updateDomHUD();
+      drawWaterfall();
+
+      if (es) es.close();
+      es = new EventSource("/api/live/events");
+      es.addEventListener("status", function (e) {
+        try {
+          updateStatusUI(JSON.parse(e.data));
+        } catch (_) {}
+      });
+      es.addEventListener("frame", function (e) {
+        var ev;
+        try { ev = JSON.parse(e.data); } catch (_) { return; }
+        framesReceived++;
+        updateMetersUI(ev.rms_db, ev.peak_db);
+        if (ev.rec_active && $("liveRecBtn")) {
+          $("liveRecBtn").textContent = "Stop REC " + formatMMSS(ev.rec_seconds);
+        }
+        if ($("liveClock")) {
+          $("liveClock").textContent = formatMMSS(ev.t);
+        }
+        if (typeof ev.applied_gain_db === "number" && $("audGainv")) {
+          $("audGainv").textContent = "Gain: " + (ev.applied_gain_db >= 0 ? "+" : "") + ev.applied_gain_db.toFixed(1) + " dB";
+        }
+        if (frozen) return;
+
+        liveTimeS = ev.t;
+        if (ev.pts && ev.pts.length > 0) {
+          for (var j = 0; j < ev.pts.length; j++) {
+            pushPoint(ev.pts[j], ev.t);
+          }
+          hooks.markPointsUpdated();
+        }
+        if (ev.dom) {
+          var nowMs = performance.now();
+          if (!domHold || nowMs > domHoldUntil || ev.dom.level_db >= domHold.level_db - 3) {
+            domHold = ev.dom;
+            domHoldUntil = nowMs + 700;
+          }
+        }
+        updateDomHUD();
+        hooks.setLiveNow(liveTimeS);
+
+        var col = decodeBase64Bytes(ev.spec);
+        if (col) {
+          appendSpecColumn(col);
+          drawWaterfall();
+        }
+      });
+    }
+
+    return {
+      start: start,
+      isActive: function () { return active; },
+      pushConfig: pushConfig,
+      drawWaterfall: drawWaterfall,
+      updateDomHUD: updateDomHUD,
+      state: function () {
+        return {
+          active: active,
+          frozen: frozen,
+          framesReceived: framesReceived,
+          pointsFilled: filledPts,
+          liveTimeS: liveTimeS,
+          monitoring: monitor.active,
+          device: status ? status.device : null,
+          layoutID: status ? status.layout_id : null,
+          sampleRate: status ? status.sample_rate : null,
+          recording: status ? Boolean(status.recording && status.recording.active) : false
+        };
+      }
+    };
+  }
+
+  root.AmbixLive = { create: createLiveController };
+})(typeof self !== "undefined" ? self : this);

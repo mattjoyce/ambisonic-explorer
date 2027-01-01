@@ -96,6 +96,7 @@ Example for a headerless or ffmpeg-trimmed AmbiX cut (if a recording declares a 
 - **Markers & Sync**: Press `M` to drop a marker with label, note, and current beam direction — if a time span is active, `M` creates a **span marker** (`start–end`) and clicking it later restores that span. Set a calibrated **Clock start**, **Heading offset** (compass degrees), or **Front/back swap** (180° horizontal flip). All markers and sync settings are stored in `<cache>/markers.json` and preserved across cache rebuilds.
 - **Tone Tracker & Narrow-band Presence**: Follow a harmonic source's fundamental frequency and bearing over a time window (with frequency exclusion bands), or scan for a steady narrow-band tone with per-second on/off intervals and bearings.
 - **Safe Exports**: Export markers (JSON / Markdown, including span ranges), tone tracks (CSV), or rendered beam audio (WAV) to any existing folder. `ambix` refuses to overwrite the source recording or its cache folder, and refuses to overwrite existing files unless you explicitly confirm.
+- **Live Microphone Mode (`ambix live`)**: Stream live 4-channel audio from a connected USB ambisonic microphone (such as a Zoom H3-VR in 4ch Ambisonics A/B USB mode via `ffmpeg`) directly into the 3D sphere, dominant bearing readout, 4-capsule input meters, and 30-second scrolling waterfall spectrogram — with live click-to-steer beam monitoring (headphones), Freeze/Clear, format switching, and 4-channel 24-bit WAV recording.
 
 ---
 
@@ -104,6 +105,11 @@ Example for a headerless or ffmpeg-trimmed AmbiX cut (if a recording declares a 
 All analysis, tracking, and rendering is also scriptable from the command line (use `.\ambix.exe` on Windows, or plain `ambix` if installed on your `PATH`):
 
 ```bash
+# Live 3D direction finder + spectrogram + steerable beam from a 4-channel USB mic (e.g. Zoom H3-VR)
+./ambix live [--device NAME_OR_INDEX] [--layout h3vr-a-upright|ambix|fuma] [--rate HZ] [--port N]
+./ambix live --list-devices
+./ambix live --from-file fixtures/circles_pack2_797s_25s.wav   # loop a WAV in real time
+
 # Inspect WAV format, duration, metadata, recorder clock, and layout
 ./ambix info [--layout ID] <recording.wav>
 
