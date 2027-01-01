@@ -361,6 +361,9 @@ func TestNewerMarkersVersionRefusedOnSave(t *testing.T) {
 func TestValidateMarkersRejectsBadDomainValues(t *testing.T) {
 	t.Parallel()
 	badHeading := 99999.0
+	badEndBefore := 5.0
+	badEndEqual := 10.0
+	badEndHuge := 1e300
 	cases := []struct {
 		name string
 		data cache.MarkersData
@@ -372,11 +375,23 @@ func TestValidateMarkersRejectsBadDomainValues(t *testing.T) {
 		{"empty id", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: " ", TimeS: 1}}}},
 		{"dup id", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: "a", TimeS: 1}, {ID: "a", TimeS: 2}}}},
 		{"huge time", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: "a", TimeS: 1e300}}}},
+		{"end before start", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: "a", TimeS: 10, EndTimeS: &badEndBefore}}}},
+		{"end equal start", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: "a", TimeS: 10, EndTimeS: &badEndEqual}}}},
+		{"huge end time", cache.MarkersData{Version: 1, Markers: []cache.Marker{{ID: "a", TimeS: 10, EndTimeS: &badEndHuge}}}},
 	}
 	for _, tc := range cases {
 		if err := cache.ValidateMarkers(tc.data); err == nil {
 			t.Errorf("%s: expected validation error, got nil", tc.name)
 		}
+	}
+
+	validEnd := 18.5
+	validSpan := cache.MarkersData{
+		Version: cache.MarkersVersion,
+		Markers: []cache.Marker{{ID: "span-1", TimeS: 12.25, EndTimeS: &validEnd, Label: "Circling run"}},
+	}
+	if err := cache.ValidateMarkers(validSpan); err != nil {
+		t.Fatalf("expected valid span marker to pass, got %v", err)
 	}
 }
 

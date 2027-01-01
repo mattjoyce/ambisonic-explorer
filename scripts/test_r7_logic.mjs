@@ -159,4 +159,66 @@ test("cleanPastedPath strips Windows Explorer Copy-as-path double quotes", () =>
   assert.equal(R7.cleanPastedPath('""'), "");
 });
 
+test("normalizePrefs validates ranges and applies defaults", () => {
+  assert.deepEqual(R7.normalizePrefs(null), {
+    nudgeS: 2,
+    specDoubleClickClearsSpan: false,
+    defaultSpecMode: "60s"
+  });
+  assert.deepEqual(R7.normalizePrefs({ nudgeS: 5, specDoubleClickClearsSpan: true, defaultSpecMode: "15s" }), {
+    nudgeS: 5,
+    specDoubleClickClearsSpan: true,
+    defaultSpecMode: "15s"
+  });
+  assert.equal(R7.normalizePrefs({ nudgeS: -3 }).nudgeS, 2);
+  assert.equal(R7.normalizePrefs({ nudgeS: 999 }).nudgeS, 2);
+  assert.equal(R7.normalizePrefs({ nudgeS: 0.5 }).nudgeS, 0.5);
+  assert.equal(R7.normalizePrefs({ defaultSpecMode: "bogus" }).defaultSpecMode, "60s");
+  assert.equal(R7.formatStepSeconds(2), "2s");
+  assert.equal(R7.formatStepSeconds(0.5), "0.5s");
+});
+
+test("specBandHitTest detects upper and lower filter lines and tie-breaks cleanly", () => {
+  // height=100, maxHz=12000 -> 6000 Hz at y=50, 1200 Hz at y=90.
+  assert.equal(R7.specBandHitTest(50, 100, 1200, 6000, 12000, 7), "hi");
+  assert.equal(R7.specBandHitTest(55, 100, 1200, 6000, 12000, 7), "hi");
+  assert.equal(R7.specBandHitTest(88, 100, 1200, 6000, 12000, 7), "lo");
+  assert.equal(R7.specBandHitTest(20, 100, 1200, 6000, 12000, 7), null);
+  assert.equal(R7.specBandHitTest(70, 100, 1200, 6000, 12000, 7), null);
+});
+
+test("dragFilterBand drags bands and swaps roles cleanly on crossover", () => {
+  // Start with fLo=2000 (anchor), dragging "hi" down through 2000 -> swaps to "lo"
+  const downBefore = R7.dragFilterBand("hi", (1 - 4000 / 12000) * 100, 100, 2000, 100, 12000, 50);
+  assert.deepEqual(downBefore, { fLo: 2000, fHi: 4000, handle: "hi" });
+
+  // Cross below anchor 2000 -> 1000 Hz: role swaps to "lo", fHi becomes anchor 2000
+  const crossed = R7.dragFilterBand("hi", (1 - 1000 / 12000) * 100, 100, 2000, 100, 12000, 50);
+  assert.deepEqual(crossed, { fLo: 1000, fHi: 2000, handle: "lo" });
+
+  // Continue dragging back up above anchor 2000 -> 3500 Hz: role swaps back to "hi"
+  const crossedBack = R7.dragFilterBand(crossed.handle, (1 - 3500 / 12000) * 100, 100, 2000, 100, 12000, 50);
+  assert.deepEqual(crossedBack, { fLo: 2000, fHi: 3500, handle: "hi" });
+
+  // Landing exactly on anchor keeps minimum 50 Hz separation without invalid fLo >= fHi
+  const onAnchor = R7.dragFilterBand("hi", (1 - 2000 / 12000) * 100, 100, 2000, 100, 12000, 50);
+  assert.equal(onAnchor.fLo < onAnchor.fHi, true);
+  assert.equal(onAnchor.fHi - onAnchor.fLo, 50);
+});
+
+test("createHistoryStack deduplicates, pops LIFO, and enforces cap", () => {
+  const h = R7.createHistoryStack(3);
+  assert.equal(h.size(), 0);
+  assert.equal(h.push({ flo: 600, fhi: 6000, span: null }), true);
+  assert.equal(h.push({ flo: 600, fhi: 6000, span: null }), false); // dedup
+  assert.equal(h.push({ flo: 900, fhi: 2200, span: { t0: 10, t1: 20 } }), true);
+  assert.equal(h.push({ flo: 100, fhi: 12000, span: { t0: 10, t1: 20 } }), true);
+  assert.equal(h.push({ flo: 100, fhi: 12000, span: null }), true); // evicts oldest
+  assert.equal(h.size(), 3);
+  assert.deepEqual(h.pop(), { flo: 100, fhi: 12000, span: null });
+  assert.deepEqual(h.pop(), { flo: 100, fhi: 12000, span: { t0: 10, t1: 20 } });
+  assert.deepEqual(h.pop(), { flo: 900, fhi: 2200, span: { t0: 10, t1: 20 } });
+  assert.equal(h.pop(), null);
+});
+
 console.log(`ALL ${passed} R7 LOGIC TESTS PASSED`);

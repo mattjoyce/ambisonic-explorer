@@ -184,6 +184,136 @@
     return s;
   }
 
+  var DEFAULT_PREFS = {
+    nudgeS: 2,
+    specDoubleClickClearsSpan: false,
+    defaultSpecMode: "60s"
+  };
+
+  function normalizePrefs(raw) {
+    var src = (raw && typeof raw === "object") ? raw : {};
+    var n = Number(src.nudgeS);
+    if (!isFinite(n) || n < 0.1 || n > 60) n = DEFAULT_PREFS.nudgeS;
+    n = Math.round(n * 10) / 10;
+    var mode = src.defaultSpecMode;
+    if (mode !== "off" && mode !== "15s" && mode !== "60s" && mode !== "5m" && mode !== "all") {
+      mode = DEFAULT_PREFS.defaultSpecMode;
+    }
+    return {
+      nudgeS: n,
+      specDoubleClickClearsSpan: Boolean(src.specDoubleClickClearsSpan),
+      defaultSpecMode: mode
+    };
+  }
+
+  function formatStepSeconds(sec) {
+    var n = Number(sec);
+    if (!isFinite(n) || n <= 0) return "2s";
+    var r = Math.round(n * 10) / 10;
+    return (Math.abs(r - Math.round(r)) < 1e-6 ? String(Math.round(r)) : r.toFixed(1)) + "s";
+  }
+
+  // specBandHitTest returns "hi", "lo", or null if canvas y (py) is within
+  // tolPx pixels of the upper (fHi) or lower (fLo) spectrogram filter line.
+  function specBandHitTest(py, height, fLo, fHi, maxHz, tolPx) {
+    if (!(height > 0) || !(maxHz > 0)) return null;
+    var tol = tolPx > 0 ? tolPx : 7;
+    var lo = Math.min(fLo, fHi);
+    var hi = Math.max(fLo, fHi);
+    var yHi = (1 - Math.max(0, Math.min(1, hi / maxHz))) * height;
+    var yLo = (1 - Math.max(0, Math.min(1, lo / maxHz))) * height;
+    var dHi = Math.abs(py - yHi);
+    var dLo = Math.abs(py - yLo);
+    if (dHi > tol && dLo > tol) return null;
+    if (dHi <= tol && dLo <= tol) {
+      if (Math.abs(dHi - dLo) < 0.5) return py <= (yHi + yLo) / 2 ? "hi" : "lo";
+      return dHi < dLo ? "hi" : "lo";
+    }
+    return dHi <= tol ? "hi" : "lo";
+  }
+
+  // dragFilterBand computes updated [fLo, fHi] and active handle role ("hi" or "lo")
+  // when dragging one filter line against the fixed anchorHz of the other line.
+  // Crossing past anchorHz swaps the dragged line's role cleanly while preserving
+  // a minimum separation of stepHz and clamping inside [minHz, maxHz].
+  function dragFilterBand(activeHandle, py, height, anchorHz, minHz, maxHz, stepHz) {
+    var step = stepHz > 0 ? stepHz : 50;
+    var loBound = isFinite(minHz) ? minHz : 100;
+    var hiBound = isFinite(maxHz) && maxHz > loBound + step ? maxHz : loBound + step;
+    var anchor = Math.max(loBound, Math.min(hiBound, Math.round(anchorHz / step) * step));
+    var v = height > 0 ? Math.max(0, Math.min(1, py / height)) : 0;
+    var rawHz = (1 - v) * hiBound;
+    var snapped = Math.max(loBound, Math.min(hiBound, Math.round(rawHz / step) * step));
+
+    var handle = activeHandle === "lo" ? "lo" : "hi";
+    var fLo, fHi;
+    if (handle === "hi") {
+      if (snapped < anchor) {
+        handle = "lo";
+        fHi = Math.max(loBound + step, anchor);
+        fLo = Math.min(snapped, fHi - step);
+      } else {
+        fLo = Math.min(hiBound - step, anchor);
+        fHi = Math.max(snapped, fLo + step);
+      }
+    } else {
+      if (snapped > anchor) {
+        handle = "hi";
+        fLo = Math.min(hiBound - step, anchor);
+        fHi = Math.max(snapped, fLo + step);
+      } else {
+        fHi = Math.max(loBound + step, anchor);
+        fLo = Math.min(snapped, fHi - step);
+      }
+    }
+    fLo = Math.max(loBound, Math.min(hiBound - step, fLo));
+    fHi = Math.max(fLo + step, Math.min(hiBound, fHi));
+    return { fLo: fLo, fHi: fHi, handle: handle };
+  }
+
+  function cloneSnapshot(snap) {
+    if (!snap) return null;
+    return {
+      flo: snap.flo,
+      fhi: snap.fhi,
+      span: snap.span ? { t0: snap.span.t0, t1: snap.span.t1 } : null
+    };
+  }
+
+  function snapshotsEqual(a, b) {
+    if (!a || !b) return false;
+    if (a.flo !== b.flo || a.fhi !== b.fhi) return false;
+    if (!a.span && !b.span) return true;
+    if (!a.span || !b.span) return false;
+    return Math.abs(a.span.t0 - b.span.t0) < 1e-4 && Math.abs(a.span.t1 - b.span.t1) < 1e-4;
+  }
+
+  function createHistoryStack(maxLen) {
+    var limit = maxLen > 0 ? maxLen : 50;
+    var items = [];
+    return {
+      push: function (snap) {
+        var copy = cloneSnapshot(snap);
+        if (!copy) return false;
+        if (items.length > 0 && snapshotsEqual(items[items.length - 1], copy)) {
+          return false;
+        }
+        items.push(copy);
+        if (items.length > limit) items.shift();
+        return true;
+      },
+      pop: function () {
+        return items.length > 0 ? items.pop() : null;
+      },
+      clear: function () {
+        items.length = 0;
+      },
+      size: function () {
+        return items.length;
+      }
+    };
+  }
+
   return {
     wrapAz180: wrapAz180,
     applySwapAz: applySwapAz,
@@ -196,6 +326,12 @@
     specCoordsToTimeFreq: specCoordsToTimeFreq,
     parseExcludeBands: parseExcludeBands,
     suggestExportPath: suggestExportPath,
-    cleanPastedPath: cleanPastedPath
+    cleanPastedPath: cleanPastedPath,
+    DEFAULT_PREFS: DEFAULT_PREFS,
+    normalizePrefs: normalizePrefs,
+    formatStepSeconds: formatStepSeconds,
+    specBandHitTest: specBandHitTest,
+    dragFilterBand: dragFilterBand,
+    createHistoryStack: createHistoryStack
   };
 });

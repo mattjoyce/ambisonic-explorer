@@ -282,11 +282,32 @@
   var fetchQueued = false;
 
   /* ---- R7 state (spectrogram, track, presence, tools) ---- */
+  var PREFS_KEY = "ambix.prefs.v1";
+  function loadPrefs() {
+    try {
+      var raw = window.localStorage && window.localStorage.getItem(PREFS_KEY);
+      if (raw) return R7.normalizePrefs(JSON.parse(raw));
+    } catch (_) {}
+    return R7.normalizePrefs(null);
+  }
+  function savePrefs() {
+    try {
+      if (window.localStorage) window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch (_) {}
+  }
+
+  var prefs = loadPrefs();
   var specLayout = { tile_width_px: 512, height_px: 256, max_hz: 12000, zooms: [{ zoom: 0, tile_seconds: 60, tile_count: 1 }, { zoom: 1, tile_seconds: 15, tile_count: 1 }] };
-  var specMode = "60s"; // off | 15s | 60s | 5m | all
+  var specMode = prefs.defaultSpecMode; // off | 15s | 60s | 5m | all
   var specPanS = 0;
   var specTileCache = new Map();
   var specDragBox = null;
+  var specBandDrag = null;
+  var specHoverHandle = null;
+  var selectedSpan = null; // { t0, t1 } or null
+  var loopEnabled = false;
+  var specHistory = R7.createHistoryStack(50);
+  var pitchSliderUndoArmed = false;
   var trackRows = [];
   var presenceResult = null;
   var activeToolTab = null;
@@ -463,9 +484,31 @@
         x.fillRect(px0, 0, Math.max(2, px1 - px0), h);
       });
     }
-    x.fillStyle = "#ff4f8b";
+    if (selectedSpan) {
+      var sx0 = (selectedSpan.t0 / DUR) * w;
+      var sx1 = (selectedSpan.t1 / DUR) * w;
+      var sw = Math.max(2, sx1 - sx0);
+      x.fillStyle = "rgba(255,176,0,.22)";
+      x.fillRect(sx0, 0, sw, h);
+      x.fillStyle = "#ffb000";
+      x.fillRect(sx0, 0, sw, 2);
+      x.fillRect(sx0, h - 2, sw, 2);
+    }
     markersList.forEach(function (mk) {
-      x.fillRect((mk.time_s / DUR) * w - 1, h - 9, 2, 9);
+      var mx0 = (mk.time_s / DUR) * w;
+      if (typeof mk.end_time_s === "number" && mk.end_time_s > mk.time_s) {
+        var mx1 = (mk.end_time_s / DUR) * w;
+        var mw = Math.max(3, mx1 - mx0);
+        x.fillStyle = "rgba(255,79,139,.24)";
+        x.fillRect(mx0, h - 10, mw, 10);
+        x.fillStyle = "#ff4f8b";
+        x.fillRect(mx0, h - 3, mw, 3);
+        x.fillRect(mx0, h - 10, 1.5, 10);
+        x.fillRect(mx0 + mw - 1.5, h - 10, 1.5, 10);
+      } else {
+        x.fillStyle = "#ff4f8b";
+        x.fillRect(mx0 - 1, h - 9, 2, 9);
+      }
     });
     var wsec = U.uWin.value;
     var x0 = Math.max(0, ((now - wsec) / DUR) * w);
@@ -625,18 +668,17 @@
   }
 
   function updateNoteText() {
-    var speedNote;
-    if (audioSpeed === 0.5 || audioSpeed === 2) {
-      speedNote = audioSpeed + "× with sound (pitch shifts with speed).";
-    } else if (!isSoundSpeed(audioSpeed)) {
-      speedNote = audioSpeed + "× silent scrub.";
-    } else {
-      speedNote = "Space plays, arrows ±5 s, M drops marker, click sphere to steer beam.";
-    }
-    if (clockStartS !== null) {
-      $("note").textContent = "Left: rec time. Right: synced clock (" + clockStartStr + "). " + speedNote;
-    } else {
-      $("note").textContent = speedNote;
+    var clk = $("clock");
+    if (clk) {
+      var tip = clockStartS !== null
+        ? "Left: recording time · Right: synced clock (" + clockStartStr + ")"
+        : "Recording time (set clock sync in Sync tab)";
+      if (audioSpeed === 0.5 || audioSpeed === 2) {
+        tip += " · " + audioSpeed + "× sound (pitch shifts with speed)";
+      } else if (!isSoundSpeed(audioSpeed)) {
+        tip += " · " + audioSpeed + "× silent scrub";
+      }
+      clk.title = tip;
     }
     if ($("honestNote")) {
       var bearNote = headingDeg !== null
@@ -776,10 +818,17 @@
         $("play").textContent = "Play";
         sync();
       } else if (st === "ended") {
-        now = DUR;
-        playing = false;
-        $("play").textContent = "Play";
-        sync();
+        if (loopEnabled && playing && isSoundSpeed(audioSpeed)) {
+          var loopStart = selectedSpan ? selectedSpan.t0 : 0;
+          now = loopStart;
+          sync();
+          player.play(loopStart, audioSpeed);
+        } else {
+          now = DUR;
+          playing = false;
+          $("play").textContent = "Play";
+          sync();
+        }
       }
       renderAudioBanner();
     },
@@ -928,10 +977,124 @@
     aimBeamMic(az, el);
   });
 
+  /* ---- span, undo, preferences & shortcut help ---- */
+  function currentFilterSnapshot() {
+    return {
+      flo: +$("flo").value,
+      fhi: +$("fhi").value,
+      span: selectedSpan ? { t0: selectedSpan.t0, t1: selectedSpan.t1 } : null
+    };
+  }
+
+  function pushUndoSnapshot(snap) {
+    specHistory.push(snap || currentFilterSnapshot());
+  }
+
+  function updateSpanUI() {
+    var pill = $("specSpanPill");
+    var txt = $("specSpanTxt");
+    var mkBtn = $("mkAddBtn");
+    if (selectedSpan) {
+      if (pill) pill.classList.add("active");
+      if (txt) txt.textContent = "Span " + mmss(selectedSpan.t0) + "–" + mmss(selectedSpan.t1);
+      if (mkBtn) mkBtn.textContent = "+ Mark span (M)";
+    } else {
+      if (pill) pill.classList.remove("active");
+      if (txt) txt.textContent = "";
+      if (mkBtn) mkBtn.textContent = "+ Drop marker (M)";
+    }
+  }
+
+  function setSelectedSpan(t0, t1, syncTools) {
+    if (t0 === null || t0 === undefined || t1 === null || t1 === undefined || !isFinite(t0) || !isFinite(t1)) {
+      selectedSpan = null;
+    } else {
+      var a = Math.max(0, Math.min(DUR, Math.min(t0, t1)));
+      var b = Math.max(0, Math.min(DUR, Math.max(t0, t1)));
+      if (b - a < 0.05) {
+        selectedSpan = null;
+      } else {
+        selectedSpan = { t0: Math.round(a * 100) / 100, t1: Math.round(b * 100) / 100 };
+      }
+    }
+    if (selectedSpan && syncTools !== false) {
+      $("trFrom").value = selectedSpan.t0.toFixed(1);
+      $("trTo").value = selectedSpan.t1.toFixed(1);
+      $("expBeamT0").value = selectedSpan.t0.toFixed(1);
+      $("expBeamT1").value = selectedSpan.t1.toFixed(1);
+    }
+    updateSpanUI();
+    drawStrip();
+    drawSpecStrip();
+  }
+
+  function undoSpecChange() {
+    var prev = specHistory.pop();
+    if (!prev) return false;
+    $("flo").value = String(prev.flo);
+    $("fhi").value = String(prev.fhi);
+    setSelectedSpan(prev.span ? prev.span.t0 : null, prev.span ? prev.span.t1 : null, true);
+    rebuildActivityBins();
+    sync();
+    if (audioMatchPitch) pushAudioParams(true);
+    return true;
+  }
+
+  function applyPrefsUI() {
+    var stepLbl = R7.formatStepSeconds(prefs.nudgeS);
+    if ($("nudgeBack")) {
+      $("nudgeBack").textContent = "-" + stepLbl;
+      $("nudgeBack").title = "Jump back " + stepLbl + " (Left arrow)";
+    }
+    if ($("nudgeFwd")) {
+      $("nudgeFwd").textContent = "+" + stepLbl;
+      $("nudgeFwd").title = "Jump forward " + stepLbl + " (Right arrow)";
+    }
+    if ($("helpNudgeDesc")) {
+      $("helpNudgeDesc").textContent = "Jump ±" + stepLbl + " (configurable in Prefs)";
+    }
+    if ($("prefNudgeS")) $("prefNudgeS").value = String(prefs.nudgeS);
+    if ($("prefSpecDbl")) $("prefSpecDbl").value = prefs.specDoubleClickClearsSpan ? "filter_span" : "filter";
+    if ($("prefSpecZoom")) $("prefSpecZoom").value = prefs.defaultSpecMode;
+  }
+
+  function setLoop(on) {
+    loopEnabled = Boolean(on);
+    if ($("loopBtn")) $("loopBtn").setAttribute("aria-pressed", loopEnabled ? "true" : "false");
+  }
+
+  function setHelpOpen(open) {
+    var pop = $("helpPop");
+    var btn = $("helpBtn");
+    if (!pop || !btn) return;
+    pop.hidden = !open;
+    btn.setAttribute("aria-pressed", open ? "true" : "false");
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function setPrefsOpen(open) {
+    var modal = $("prefsModal");
+    if (!modal) return;
+    if (open) {
+      setHelpOpen(false);
+      applyPrefsUI();
+      modal.hidden = false;
+      if ($("prefNudgeS")) $("prefNudgeS").focus();
+    } else {
+      modal.hidden = true;
+    }
+  }
+
   /* ---- control bindings ---- */
   ["win"].forEach(function (id) { $(id).addEventListener("input", sync); });
   ["flo", "fhi"].forEach(function (id) {
+    $(id).addEventListener("pointerdown", function () { pitchSliderUndoArmed = true; });
+    $(id).addEventListener("keydown", function () { pitchSliderUndoArmed = true; });
     $(id).addEventListener("input", function () {
+      if (pitchSliderUndoArmed) {
+        pitchSliderUndoArmed = false;
+        pushUndoSnapshot({ flo: U.uFlo.value, fhi: U.uFhi.value, span: selectedSpan ? { t0: selectedSpan.t0, t1: selectedSpan.t1 } : null });
+      }
       rebuildActivityBins();
       sync();
       if (audioMatchPitch) pushAudioParams(true);
@@ -946,6 +1109,65 @@
     sync();
     player.seek(now);
   }
+
+  $("nudgeBack").onclick = function () { seekTo(now - prefs.nudgeS); };
+  $("nudgeFwd").onclick = function () { seekTo(now + prefs.nudgeS); };
+  $("loopBtn").onclick = function () { setLoop(!loopEnabled); };
+  $("specSpanClear").onclick = function () {
+    if (!selectedSpan) return;
+    pushUndoSnapshot();
+    setSelectedSpan(null, null, false);
+  };
+
+  $("helpBtn").onclick = function (e) {
+    e.stopPropagation();
+    setHelpOpen($("helpPop").hidden);
+  };
+  $("helpCloseBtn").onclick = function () { setHelpOpen(false); };
+  document.addEventListener("pointerdown", function (e) {
+    var pop = $("helpPop");
+    if (!pop || pop.hidden) return;
+    if (!pop.contains(e.target) && e.target !== $("helpBtn")) {
+      setHelpOpen(false);
+    }
+  });
+
+  $("prefsBtn").onclick = function () { setPrefsOpen(true); };
+  $("prefsCloseBtn").onclick = function () { setPrefsOpen(false); };
+  $("prefsDoneBtn").onclick = function () { setPrefsOpen(false); };
+  $("prefsModal").addEventListener("pointerdown", function (e) {
+    if (e.target === $("prefsModal")) setPrefsOpen(false);
+  });
+  $("prefNudgeS").addEventListener("change", function () {
+    prefs = R7.normalizePrefs(Object.assign({}, prefs, { nudgeS: parseFloat(this.value) }));
+    savePrefs();
+    applyPrefsUI();
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".prefNudgePreset"), function (btn) {
+    btn.onclick = function () {
+      var v = parseFloat(this.getAttribute("data-val"));
+      prefs = R7.normalizePrefs(Object.assign({}, prefs, { nudgeS: v }));
+      savePrefs();
+      applyPrefsUI();
+    };
+  });
+  $("prefSpecDbl").addEventListener("change", function () {
+    prefs = R7.normalizePrefs(Object.assign({}, prefs, { specDoubleClickClearsSpan: this.value === "filter_span" }));
+    savePrefs();
+    applyPrefsUI();
+  });
+  $("prefSpecZoom").addEventListener("change", function () {
+    prefs = R7.normalizePrefs(Object.assign({}, prefs, { defaultSpecMode: this.value }));
+    savePrefs();
+    applyPrefsUI();
+    setSpecMode(prefs.defaultSpecMode);
+  });
+  $("prefsResetBtn").onclick = function () {
+    prefs = R7.normalizePrefs(null);
+    savePrefs();
+    applyPrefsUI();
+    setSpecMode(prefs.defaultSpecMode);
+  };
 
   $("t").addEventListener("pointerdown", function () { sliderDragging = true; });
   $("t").addEventListener("input", function () {
@@ -986,21 +1208,28 @@
     markDirty();
   };
   $("pDefault").onclick = function () {
+    pushUndoSnapshot();
     $("flo").value = 600; $("fhi").value = Math.min(6000, +$("fhi").max || 6000); rebuildActivityBins(); sync();
     if (audioMatchPitch) pushAudioParams(true);
   };
   $("pBand").onclick = function () {
+    pushUndoSnapshot();
     $("flo").value = 900; $("fhi").value = Math.min(2200, +$("fhi").max || 2200); rebuildActivityBins(); sync();
     if (audioMatchPitch) pushAudioParams(true);
   };
   $("pAll").onclick = function () {
+    pushUndoSnapshot();
     $("flo").value = 600; $("fhi").value = Math.min(12000, +$("fhi").max || 12000); rebuildActivityBins(); sync();
     if (audioMatchPitch) pushAudioParams(true);
   };
 
   function setPlay(p) {
     if (p) {
-      if (now >= DUR - 0.2) now = 0;
+      if (loopEnabled && selectedSpan) {
+        if (now < selectedSpan.t0 || now >= selectedSpan.t1 - 0.05) now = selectedSpan.t0;
+      } else if (now >= DUR - 0.2) {
+        now = 0;
+      }
       playing = true;
       $("play").textContent = "Pause";
       if (isSoundSpeed(audioSpeed)) {
@@ -1044,16 +1273,46 @@
   });
 
   window.addEventListener("keydown", function (e) {
+    var modalOpen = $("prefsModal") && !$("prefsModal").hidden;
+    if (e.code === "Escape") {
+      if (modalOpen) {
+        e.preventDefault();
+        setPrefsOpen(false);
+        return;
+      }
+      if ($("helpPop") && !$("helpPop").hidden) {
+        e.preventDefault();
+        setHelpOpen(false);
+        return;
+      }
+      if (selectedSpan) {
+        e.preventDefault();
+        pushUndoSnapshot();
+        setSelectedSpan(null, null, false);
+      }
+      return;
+    }
+    if (modalOpen) return;
+
     var target = e.target;
     var tag = (target && target.tagName ? target.tagName : "").toLowerCase();
     var isTimeSlider = target === $("t");
     var isOtherInput = (tag === "input" && !isTimeSlider) || tag === "select" || tag === "textarea";
+
+    if (!isOtherInput && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === "KeyZ") {
+      e.preventDefault();
+      undoSpecChange();
+      return;
+    }
     if (e.code === "Space" && tag !== "button" && !isOtherInput) {
       e.preventDefault();
       $("play").click();
     } else if (!isOtherInput && (e.code === "ArrowRight" || e.code === "ArrowLeft")) {
       e.preventDefault();
-      seekTo(now + (e.code === "ArrowRight" ? 5 : -5));
+      seekTo(now + (e.code === "ArrowRight" ? prefs.nudgeS : -prefs.nudgeS));
+    } else if (!isOtherInput && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && e.code === "KeyL") {
+      e.preventDefault();
+      setLoop(!loopEnabled);
     } else if (!isOtherInput && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && e.code === "KeyM") {
       e.preventDefault();
       dropMarker();
@@ -1108,8 +1367,14 @@
     markersList.forEach(function (mk) {
       var b = document.createElement("button");
       b.type = "button";
-      b.textContent = mk.label + " " + mmss(mk.time_s).slice(0, 5);
-      b.onclick = function () { seekTo(mk.time_s); };
+      var hasSpan = typeof mk.end_time_s === "number" && mk.end_time_s > mk.time_s;
+      b.textContent = hasSpan
+        ? (mk.label + " " + mmss(mk.time_s).slice(0, 5) + "–" + mmss(mk.end_time_s).slice(0, 5))
+        : (mk.label + " " + mmss(mk.time_s).slice(0, 5));
+      b.onclick = function () {
+        if (hasSpan) setSelectedSpan(mk.time_s, mk.end_time_s, true);
+        seekTo(mk.time_s);
+      };
       box.appendChild(b);
     });
   }
@@ -1145,6 +1410,10 @@
     }
     specPanS = 0;
     specTileCache.clear();
+    selectedSpan = null;
+    specHistory.clear();
+    updateSpanUI();
+    setSpecMode(prefs.defaultSpecMode);
     trackRows = [];
     presenceResult = null;
     rebuildTrack3D();
@@ -1604,12 +1873,37 @@
     var yLo = (1 - Math.min(1, lo / maxHz)) * h;
     ctx.fillStyle = "rgba(53,208,255,.10)";
     ctx.fillRect(0, yHi, w, Math.max(1, yLo - yHi));
-    ctx.strokeStyle = "rgba(53,208,255,.65)";
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, yHi + 0.5); ctx.lineTo(w, yHi + 0.5);
-    ctx.moveTo(0, yLo + 0.5); ctx.lineTo(w, yLo + 0.5);
-    ctx.stroke();
+
+    var activeHandle = specBandDrag ? specBandDrag.handle : specHoverHandle;
+    function drawFilterLine(yPos, isActive) {
+      ctx.strokeStyle = isActive ? "#8be4ff" : "rgba(53,208,255,.65)";
+      ctx.lineWidth = isActive ? 2 : 1;
+      ctx.beginPath();
+      ctx.moveTo(0, yPos + 0.5);
+      ctx.lineTo(w, yPos + 0.5);
+      ctx.stroke();
+      // Subtle edge handle tick so draggable lines are discoverable.
+      ctx.fillStyle = isActive ? "#8be4ff" : "rgba(53,208,255,.75)";
+      ctx.fillRect(w - 18, Math.max(0, Math.min(h - 3, yPos - 1)), 14, isActive ? 3 : 2);
+    }
+    drawFilterLine(yHi, activeHandle === "hi");
+    drawFilterLine(yLo, activeHandle === "lo");
+
+    // Active time span highlight [t0..t1].
+    if (selectedSpan && selectedSpan.t1 >= win.t0 && selectedSpan.t0 <= win.t1) {
+      var sx0 = Math.max(0, ((selectedSpan.t0 - win.t0) / span) * w);
+      var sx1 = Math.min(w, ((selectedSpan.t1 - win.t0) / span) * w);
+      ctx.fillStyle = "rgba(255,176,0,.14)";
+      ctx.fillRect(sx0, 0, Math.max(2, sx1 - sx0), h);
+      ctx.strokeStyle = "rgba(255,176,0,.85)";
+      ctx.lineWidth = 1;
+      if (selectedSpan.t0 >= win.t0 && selectedSpan.t0 <= win.t1) {
+        ctx.beginPath(); ctx.moveTo(sx0 + 0.5, 0); ctx.lineTo(sx0 + 0.5, h); ctx.stroke();
+      }
+      if (selectedSpan.t1 >= win.t0 && selectedSpan.t1 <= win.t1) {
+        ctx.beginPath(); ctx.moveTo(sx1 - 0.5, 0); ctx.lineTo(sx1 - 0.5, h); ctx.stroke();
+      }
+    }
 
     // Frequency scale labels on left.
     ctx.fillStyle = "rgba(223,232,238,.72)";
@@ -1635,12 +1929,26 @@
       });
     }
 
-    // Markers ticks.
-    ctx.fillStyle = "#ff4f8b";
+    // Markers (point ticks and span brackets).
     markersList.forEach(function (mk) {
-      if (mk.time_s < win.t0 || mk.time_s > win.t1) return;
-      var mx = ((mk.time_s - win.t0) / span) * w;
-      ctx.fillRect(mx - 1, h - 10, 2, 10);
+      var hasSpan = typeof mk.end_time_s === "number" && mk.end_time_s > mk.time_s;
+      if (hasSpan) {
+        if (mk.end_time_s < win.t0 || mk.time_s > win.t1) return;
+        var mx0 = Math.max(0, ((mk.time_s - win.t0) / span) * w);
+        var mx1 = Math.min(w, ((mk.end_time_s - win.t0) / span) * w);
+        var mw = Math.max(3, mx1 - mx0);
+        ctx.fillStyle = "rgba(255,79,139,.18)";
+        ctx.fillRect(mx0, h - 12, mw, 12);
+        ctx.fillStyle = "#ff4f8b";
+        ctx.fillRect(mx0, h - 3, mw, 3);
+        ctx.fillRect(mx0, h - 12, 1.5, 12);
+        ctx.fillRect(mx0 + mw - 1.5, h - 12, 1.5, 12);
+      } else {
+        if (mk.time_s < win.t0 || mk.time_s > win.t1) return;
+        var mx = ((mk.time_s - win.t0) / span) * w;
+        ctx.fillStyle = "#ff4f8b";
+        ctx.fillRect(mx - 1, h - 10, 2, 10);
+      }
     });
 
     // Playhead line.
@@ -1650,23 +1958,24 @@
       ctx.fillRect(px - 1, 0, 2, h);
     }
 
-    // Drag selection box.
+    // Drag selection box (shown once pointer moves past click threshold).
     if (specDragBox) {
       var bx = Math.min(specDragBox.x0, specDragBox.x1);
       var by = Math.min(specDragBox.y0, specDragBox.y1);
       var bw = Math.abs(specDragBox.x1 - specDragBox.x0);
       var bh = Math.abs(specDragBox.y1 - specDragBox.y0);
-      ctx.fillStyle = "rgba(255,176,0,.20)";
-      ctx.fillRect(bx, by, bw, bh);
-      ctx.strokeStyle = "#ffb000";
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(bx + 0.5, by + 0.5, bw, bh);
+      if (bw >= 4 || bh >= 4) {
+        ctx.fillStyle = "rgba(255,176,0,.20)";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = "#ffb000";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(bx + 0.5, by + 0.5, bw, bh);
+      }
     }
 
     var infoTxt = mmss(win.t0) + "–" + mmss(win.t1) + " · 0–" + (maxHz / 1000).toFixed(1) + " kHz";
     if (failedCount > 0) infoTxt += " · " + failedCount + " tile(s) failed (click Center to retry)";
     else if (loadingCount > 0) infoTxt += " · rendering tile…";
-    else infoTxt += " · drag box to set time + pitch";
     $("specInfo").textContent = infoTxt;
   }
 
@@ -1699,34 +2008,108 @@
   };
   $("spFollow").onclick = function () { specPanS = 0; retryFailedSpecTiles(); drawSpecStrip(); };
 
+  var SPEC_DRAG_PX = 8;
+
   specCanvas.addEventListener("pointerdown", function (e) {
-    if (specMode === "off") return;
+    if (specMode === "off" || e.button !== 0) return;
     var r = specCanvas.getBoundingClientRect();
+    var px = e.clientX - r.left;
+    var py = e.clientY - r.top;
+    var hit = R7.specBandHitTest(py, r.height, U.uFlo.value, U.uFhi.value, specMaxHz(), 7);
+    if (hit) {
+      specBandDrag = {
+        handle: hit,
+        anchorHz: hit === "hi" ? U.uFlo.value : U.uFhi.value,
+        startSnap: currentFilterSnapshot(),
+        changed: false
+      };
+      specHoverHandle = hit;
+      specCanvas.style.cursor = "ns-resize";
+      try { specCanvas.setPointerCapture(e.pointerId); } catch (_) {}
+      drawSpecStrip();
+      return;
+    }
     specDragBox = {
-      x0: e.clientX - r.left,
-      y0: e.clientY - r.top,
-      x1: e.clientX - r.left,
-      y1: e.clientY - r.top,
+      x0: px,
+      y0: py,
+      x1: px,
+      y1: py,
       w: r.width,
       h: r.height,
       win: currentSpecWindow()
     };
-    specCanvas.setPointerCapture(e.pointerId);
+    try { specCanvas.setPointerCapture(e.pointerId); } catch (_) {}
     drawSpecStrip();
   });
+
   specCanvas.addEventListener("pointermove", function (e) {
-    if (!specDragBox) return;
+    if (specMode === "off") return;
     var r = specCanvas.getBoundingClientRect();
-    specDragBox.x1 = Math.max(0, Math.min(r.width, e.clientX - r.left));
-    specDragBox.y1 = Math.max(0, Math.min(r.height, e.clientY - r.top));
-    drawSpecStrip();
+    var py = Math.max(0, Math.min(r.height, e.clientY - r.top));
+    if (specBandDrag) {
+      var minHz = +$("flo").min || 100;
+      var maxHz = +$("fhi").max || specMaxHz();
+      var res = R7.dragFilterBand(specBandDrag.handle, py, r.height, specBandDrag.anchorHz, minHz, maxHz, 50);
+      specBandDrag.handle = res.handle;
+      specHoverHandle = res.handle;
+      if (+$("flo").value !== res.fLo || +$("fhi").value !== res.fHi) {
+        specBandDrag.changed = true;
+        $("flo").value = String(res.fLo);
+        $("fhi").value = String(res.fHi);
+        rebuildActivityBins();
+        sync();
+      } else {
+        drawSpecStrip();
+      }
+      return;
+    }
+    if (specDragBox) {
+      specDragBox.x1 = Math.max(0, Math.min(r.width, e.clientX - r.left));
+      specDragBox.y1 = py;
+      drawSpecStrip();
+      return;
+    }
+    var hit = R7.specBandHitTest(py, r.height, U.uFlo.value, U.uFhi.value, specMaxHz(), 7);
+    if (hit !== specHoverHandle) {
+      specHoverHandle = hit;
+      specCanvas.style.cursor = hit ? "ns-resize" : "crosshair";
+      drawSpecStrip();
+    }
   });
+
+  specCanvas.addEventListener("pointerleave", function () {
+    if (specBandDrag || specDragBox) return;
+    if (specHoverHandle !== null) {
+      specHoverHandle = null;
+      specCanvas.style.cursor = "crosshair";
+      drawSpecStrip();
+    }
+  });
+
   specCanvas.addEventListener("pointercancel", function () {
-    if (!specDragBox) return;
-    specDragBox = null;
-    drawSpecStrip();
+    if (specBandDrag) {
+      specBandDrag = null;
+      specHoverHandle = null;
+      specCanvas.style.cursor = "crosshair";
+      drawSpecStrip();
+    }
+    if (specDragBox) {
+      specDragBox = null;
+      drawSpecStrip();
+    }
   });
-  specCanvas.addEventListener("pointerup", function (e) {
+
+  specCanvas.addEventListener("pointerup", function () {
+    if (specBandDrag) {
+      var bd = specBandDrag;
+      specBandDrag = null;
+      if (bd.changed) {
+        pushUndoSnapshot(bd.startSnap);
+        if (audioMatchPitch) pushAudioParams(true);
+      }
+      drawSpecStrip();
+      return;
+    }
     if (!specDragBox) return;
     var box = specDragBox;
     specDragBox = null;
@@ -1734,29 +2117,58 @@
     var maxHz = specMaxHz();
     var dx = Math.abs(box.x1 - box.x0);
     var dy = Math.abs(box.y1 - box.y0);
-    if (dx < 6 && dy < 6) {
+    if (dx < SPEC_DRAG_PX && dy < SPEC_DRAG_PX) {
       var pt = R7.specCoordsToTimeFreq(box.x0, box.y0, box.w, box.h, win.t0, win.t1, maxHz);
       seekTo(pt.timeS);
       drawSpecStrip();
       return;
     }
+    pushUndoSnapshot(currentFilterSnapshot());
     var pA = R7.specCoordsToTimeFreq(Math.min(box.x0, box.x1), Math.max(box.y0, box.y1), box.w, box.h, win.t0, win.t1, maxHz);
     var pB = R7.specCoordsToTimeFreq(Math.max(box.x0, box.x1), Math.min(box.y0, box.y1), box.w, box.h, win.t0, win.t1, maxHz);
-    var t0 = Math.max(0, Math.min(DUR, pA.timeS));
-    var t1 = Math.max(t0 + 0.1, Math.min(DUR, pB.timeS));
-    var nyqMax = +$("fhi").max || 12000;
-    var fLo = Math.max(100, Math.min(nyqMax, Math.round(pA.freqHz / 50) * 50));
-    var fHi = Math.max(fLo + 50, Math.min(nyqMax, Math.round(pB.freqHz / 50) * 50));
-    $("flo").value = String(fLo);
-    $("fhi").value = String(fHi);
-    $("trFrom").value = t0.toFixed(1);
-    $("trTo").value = t1.toFixed(1);
-    $("expBeamT0").value = t0.toFixed(1);
-    $("expBeamT1").value = t1.toFixed(1);
-    rebuildActivityBins();
-    seekTo(t0);
-    if (audioMatchPitch) pushAudioParams(true);
+    var pitchChanged = false;
+    if (dy >= SPEC_DRAG_PX) {
+      var minHz = +$("flo").min || 100;
+      var nyqMax = +$("fhi").max || 12000;
+      var fLo = Math.max(minHz, Math.min(nyqMax - 50, Math.round(pA.freqHz / 50) * 50));
+      var fHi = Math.max(fLo + 50, Math.min(nyqMax, Math.round(pB.freqHz / 50) * 50));
+      $("flo").value = String(fLo);
+      $("fhi").value = String(fHi);
+      pitchChanged = true;
+    }
+    if (dx >= SPEC_DRAG_PX) {
+      var t0 = Math.max(0, Math.min(DUR, pA.timeS));
+      var t1 = Math.max(t0 + 0.1, Math.min(DUR, pB.timeS));
+      setSelectedSpan(t0, t1, true);
+      if (pitchChanged) rebuildActivityBins();
+      seekTo(t0);
+    } else if (pitchChanged) {
+      rebuildActivityBins();
+      sync();
+    }
+    if (pitchChanged && audioMatchPitch) pushAudioParams(true);
     drawSpecStrip();
+  });
+
+  specCanvas.addEventListener("dblclick", function (e) {
+    if (specMode === "off") return;
+    e.preventDefault();
+    specDragBox = null;
+    specBandDrag = null;
+    var minHz = +$("flo").min || 100;
+    var maxHz = +$("fhi").max || specMaxHz();
+    var willChange = (+$("flo").value !== minHz) || (+$("fhi").value !== maxHz) ||
+      (prefs.specDoubleClickClearsSpan && selectedSpan !== null);
+    if (!willChange) return;
+    pushUndoSnapshot(currentFilterSnapshot());
+    $("flo").value = String(minHz);
+    $("fhi").value = String(maxHz);
+    if (prefs.specDoubleClickClearsSpan) {
+      setSelectedSpan(null, null, false);
+    }
+    rebuildActivityBins();
+    sync();
+    if (audioMatchPitch) pushAudioParams(true);
   });
 
   /* ---- R7.3: Markers CRUD & persistence ---- */
@@ -1863,12 +2275,15 @@
     }
     var mk = {
       id: makeMarkerID(),
-      time_s: Math.round(now * 100) / 100,
+      time_s: selectedSpan ? Math.round(selectedSpan.t0 * 100) / 100 : Math.round(now * 100) / 100,
       label: "Marker " + (markersList.length + 1),
       note: "",
       f_lo_hz: lo,
       f_hi_hz: hi
     };
+    if (selectedSpan && selectedSpan.t1 > selectedSpan.t0) {
+      mk.end_time_s = Math.round(selectedSpan.t1 * 100) / 100;
+    }
     if (az !== null && el !== null) {
       mk.az_deg = az;
       mk.el_deg = el;
@@ -1892,7 +2307,7 @@
     if (markersList.length === 0) {
       var empty = document.createElement("div");
       empty.className = "mkMeta";
-      empty.textContent = "No markers yet. Press M or click \"+ Drop marker\" to capture the current time, bearing, and pitch filter.";
+      empty.textContent = "No markers yet. Press M or click \"+ Drop marker\" to capture the current time (or active span), bearing, and pitch filter.";
       list.appendChild(empty);
       return;
     }
@@ -1923,20 +2338,28 @@
       jumpBtn.textContent = "Jump";
       jumpBtn.onclick = function () {
         var cur = findMarkerByID(mkID);
-        if (cur) seekTo(cur.time_s);
+        if (!cur) return;
+        if (typeof cur.end_time_s === "number" && cur.end_time_s > cur.time_s) {
+          setSelectedSpan(cur.time_s, cur.end_time_s, true);
+        }
+        seekTo(cur.time_s);
       };
       var applyBtn = document.createElement("button");
       applyBtn.type = "button";
       applyBtn.className = "btn";
       applyBtn.textContent = "View";
-      applyBtn.title = "Jump to time, restore pitch band, and aim beam if recorded";
+      applyBtn.title = "Jump to time, restore span, pitch band, and aim beam if recorded";
       applyBtn.onclick = function () {
         var cur = findMarkerByID(mkID);
         if (!cur) return;
+        pushUndoSnapshot();
         if (typeof cur.f_lo_hz === "number" && typeof cur.f_hi_hz === "number") {
           $("flo").value = String(cur.f_lo_hz);
           $("fhi").value = String(cur.f_hi_hz);
           rebuildActivityBins();
+        }
+        if (typeof cur.end_time_s === "number" && cur.end_time_s > cur.time_s) {
+          setSelectedSpan(cur.time_s, cur.end_time_s, true);
         }
         if (typeof cur.az_deg === "number" && typeof cur.el_deg === "number") {
           aimBeamMic(cur.az_deg, cur.el_deg);
@@ -1962,9 +2385,18 @@
 
       var meta = document.createElement("div");
       meta.className = "mkMeta";
-      var parts = [mmss(mk.time_s) + " (" + mk.time_s.toFixed(1) + " s)"];
+      var hasSpan = typeof mk.end_time_s === "number" && mk.end_time_s > mk.time_s;
+      var parts = [];
+      if (hasSpan) {
+        parts.push(mmss(mk.time_s) + "–" + mmss(mk.end_time_s) + " (" + (mk.end_time_s - mk.time_s).toFixed(1) + " s)");
+      } else {
+        parts.push(mmss(mk.time_s) + " (" + mk.time_s.toFixed(1) + " s)");
+      }
       var clk = fmtClock(mk.time_s);
-      if (clk) parts.push(clk);
+      if (clk) {
+        var clkEnd = hasSpan ? fmtClock(mk.end_time_s) : "";
+        parts.push(clkEnd ? (clk + "–" + clkEnd) : clk);
+      }
       if (typeof mk.az_deg === "number" && typeof mk.el_deg === "number") {
         var effAz = R7.applySwapAz(mk.az_deg, flip < 0);
         parts.push(formatAzEl(effAz, mk.el_deg));
@@ -2697,20 +3129,33 @@
       if (isSoundSpeed(audioSpeed)) {
         if (player.state === "playing" || player.state === "stalled") {
           var audioT = player.currentTimeS();
-          if (player.state === "playing" || Math.abs(audioT - now) > 1e-6) {
-            now = audioT;
-            syncPlayhead(ts, false);
-          }
-          if (player.state === "playing") {
-            // Measure visual uniform against live AudioContext time right after sync.
-            var afterAudioT = player.currentTimeS();
-            lastSyncDiffMs = Math.abs(U.uNow.value - afterAudioT) * 1000;
-            if (lastSyncDiffMs > maxSyncDiffMs) maxSyncDiffMs = lastSyncDiffMs;
+          if (player.state === "playing" && loopEnabled && selectedSpan && audioT >= selectedSpan.t1 - 0.02) {
+            seekTo(selectedSpan.t0);
+          } else {
+            if (player.state === "playing" || Math.abs(audioT - now) > 1e-6) {
+              now = audioT;
+              syncPlayhead(ts, false);
+            }
+            if (player.state === "playing") {
+              // Measure visual uniform against live AudioContext time right after sync.
+              var afterAudioT = player.currentTimeS();
+              lastSyncDiffMs = Math.abs(U.uNow.value - afterAudioT) * 1000;
+              if (lastSyncDiffMs > maxSyncDiffMs) maxSyncDiffMs = lastSyncDiffMs;
+            }
           }
         }
       } else {
         now += dt * audioSpeed;
-        if (now >= DUR) { now = DUR; setPlay(false); }
+        if (loopEnabled) {
+          var l0 = selectedSpan ? selectedSpan.t0 : 0;
+          var l1 = selectedSpan ? selectedSpan.t1 : DUR;
+          if (now >= l1) {
+            now = l0 + ((now - l0) % Math.max(0.1, l1 - l0));
+          }
+        } else if (now >= DUR) {
+          now = DUR;
+          setPlay(false);
+        }
         syncPlayhead(ts, false);
       }
     }
@@ -2735,6 +3180,10 @@
       dur: DUR,
       playing: playing,
       speed: audioSpeed,
+      loopEnabled: loopEnabled,
+      selectedSpan: selectedSpan ? { t0: selectedSpan.t0, t1: selectedSpan.t1 } : null,
+      undoDepth: specHistory.size(),
+      prefs: Object.assign({}, prefs),
       webgl: !!renderer,
       playerState: player.state,
       activeSources: player.activeSourceCount(),
@@ -2772,6 +3221,8 @@
     };
   };
 
+  applyPrefsUI();
+  updateSpanUI();
   size();
   bootstrap();
   requestAnimationFrame(frame);

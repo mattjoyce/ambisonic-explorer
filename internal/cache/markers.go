@@ -30,16 +30,17 @@ type FileSettings struct {
 	SwapFrontBack bool     `json:"swap_front_back,omitempty"`
 }
 
-// Marker is one user-annotated moment on the recording.
+// Marker is one user-annotated moment or time span on the recording.
 type Marker struct {
-	ID    string   `json:"id"`
-	TimeS float64  `json:"time_s"`
-	Label string   `json:"label"`
-	Note  string   `json:"note,omitempty"`
-	AzDeg *float64 `json:"az_deg,omitempty"`
-	ElDeg *float64 `json:"el_deg,omitempty"`
-	FLoHz *float64 `json:"f_lo_hz,omitempty"`
-	FHiHz *float64 `json:"f_hi_hz,omitempty"`
+	ID       string   `json:"id"`
+	TimeS    float64  `json:"time_s"`
+	EndTimeS *float64 `json:"end_time_s,omitempty"`
+	Label    string   `json:"label"`
+	Note     string   `json:"note,omitempty"`
+	AzDeg    *float64 `json:"az_deg,omitempty"`
+	ElDeg    *float64 `json:"el_deg,omitempty"`
+	FLoHz    *float64 `json:"f_lo_hz,omitempty"`
+	FHiHz    *float64 `json:"f_hi_hz,omitempty"`
 }
 
 // MarkersData is the JSON document stored in <cache>/markers.json.
@@ -122,6 +123,15 @@ func validateMarkerList(markers []Marker) error {
 func validateMarkerFields(i int, mk Marker) error {
 	if math.IsNaN(mk.TimeS) || math.IsInf(mk.TimeS, 0) || mk.TimeS < 0 || mk.TimeS > 1e8 {
 		return fmt.Errorf("markers[%d].time_s must be a non-negative finite number of seconds", i)
+	}
+	if mk.EndTimeS != nil {
+		end := *mk.EndTimeS
+		if math.IsNaN(end) || math.IsInf(end, 0) || end < 0 || end > 1e8 {
+			return fmt.Errorf("markers[%d].end_time_s must be a non-negative finite number of seconds", i)
+		}
+		if end <= mk.TimeS {
+			return fmt.Errorf("markers[%d] time span %.2f..%.2f s must have end_time_s > time_s", i, mk.TimeS, end)
+		}
 	}
 	if mk.AzDeg != nil && (math.IsNaN(*mk.AzDeg) || math.IsInf(*mk.AzDeg, 0) || *mk.AzDeg < -360 || *mk.AzDeg > 360) {
 		return fmt.Errorf("markers[%d].az_deg must be between -360 and 360 degrees", i)

@@ -331,7 +331,7 @@ async function main() {
       "syncHint should display untrusted recorder time");
     console.log("PASS: R7.6 untrusted recorder clock hint verified");
 
-    // R7.1: 2D spectrogram box drag updates pitch filter + tracker span.
+    // R7.1 + UX: 2D spectrogram box drag updates pitch filter + active time span + tracker span.
     const dragRes = await cdp.evalJS(`(() => {
       const c = document.getElementById("specStrip");
       const r = c.getBoundingClientRect();
@@ -342,11 +342,121 @@ async function main() {
         flo: +document.getElementById("flo").value,
         fhi: +document.getElementById("fhi").value,
         trFrom: +document.getElementById("trFrom").value,
-        trTo: +document.getElementById("trTo").value
+        trTo: +document.getElementById("trTo").value,
+        span: window.__AMBIX_STATE().selectedSpan,
+        pillActive: document.getElementById("specSpanPill").classList.contains("active")
       };
     })()`);
     assert.ok(dragRes.fhi > dragRes.flo && dragRes.trTo > dragRes.trFrom, "2D spec drag should set band & time span");
-    console.log("PASS: R7.1 spectrogram 2D drag box verified:", dragRes);
+    assert.ok(dragRes.span && dragRes.span.t1 > dragRes.span.t0 && dragRes.pillActive, "2D spec drag should activate selectedSpan & pill");
+    console.log("PASS: R7.1 spectrogram 2D drag box & active time span verified:", dragRes);
+
+    // UX Stories 1-3: minor-jitter click must NOT alter filter; double-click maximizes filter;
+    // Ctrl+Z undoes; dragging upper filter line past lower swaps roles without moving span/playhead.
+    const uxSpec = await cdp.evalJS(`(() => {
+      const c = document.getElementById("specStrip");
+      const r = c.getBoundingClientRect();
+      const beforeClick = { flo: +document.getElementById("flo").value, fhi: +document.getElementById("fhi").value };
+      // Small jitter click (3px) -> seek only, filter unchanged.
+      c.dispatchEvent(new PointerEvent("pointerdown", { clientX: r.left + r.width * 0.5, clientY: r.top + r.height * 0.5, pointerId: 2, bubbles: true }));
+      c.dispatchEvent(new PointerEvent("pointermove", { clientX: r.left + r.width * 0.5 + 3, clientY: r.top + r.height * 0.5 + 2, pointerId: 2, bubbles: true }));
+      c.dispatchEvent(new PointerEvent("pointerup", { clientX: r.left + r.width * 0.5 + 3, clientY: r.top + r.height * 0.5 + 2, pointerId: 2, bubbles: true }));
+      const afterClick = { flo: +document.getElementById("flo").value, fhi: +document.getElementById("fhi").value };
+
+      // Double-click -> full frequency range (100..12000), keeping active span.
+      c.dispatchEvent(new MouseEvent("dblclick", { clientX: r.left + r.width * 0.5, clientY: r.top + r.height * 0.5, bubbles: true }));
+      const afterDbl = {
+        flo: +document.getElementById("flo").value,
+        fhi: +document.getElementById("fhi").value,
+        span: window.__AMBIX_STATE().selectedSpan
+      };
+
+      // Ctrl+Z -> undo back to beforeClick band.
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyZ", key: "z", ctrlKey: true, bubbles: true }));
+      const afterUndo = { flo: +document.getElementById("flo").value, fhi: +document.getElementById("fhi").value };
+
+      // Drag upper cyan line past lower line -> role swap, playhead & span unchanged.
+      document.getElementById("flo").value = "3000";
+      document.getElementById("flo").dispatchEvent(new Event("input"));
+      document.getElementById("fhi").value = "7000";
+      document.getElementById("fhi").dispatchEvent(new Event("input"));
+      const nowBeforeLine = window.__AMBIX_STATE().now;
+      const spanBeforeLine = window.__AMBIX_STATE().selectedSpan;
+      const yHi = r.top + (1 - 7000 / 12000) * r.height;
+      const yCross = r.top + (1 - 1500 / 12000) * r.height;
+      c.dispatchEvent(new PointerEvent("pointerdown", { clientX: r.left + r.width * 0.4, clientY: yHi, pointerId: 3, bubbles: true }));
+      c.dispatchEvent(new PointerEvent("pointermove", { clientX: r.left + r.width * 0.4, clientY: yCross, pointerId: 3, bubbles: true }));
+      c.dispatchEvent(new PointerEvent("pointerup", { clientX: r.left + r.width * 0.4, clientY: yCross, pointerId: 3, bubbles: true }));
+      const afterCross = {
+        flo: +document.getElementById("flo").value,
+        fhi: +document.getElementById("fhi").value,
+        now: window.__AMBIX_STATE().now,
+        span: window.__AMBIX_STATE().selectedSpan
+      };
+
+      // Clear active span via Escape before point-marker tests.
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", key: "Escape", bubbles: true }));
+      const spanAfterEsc = window.__AMBIX_STATE().selectedSpan;
+      return { beforeClick, afterClick, afterDbl, afterUndo, nowBeforeLine, spanBeforeLine, afterCross, spanAfterEsc };
+    })()`);
+    assert.deepEqual(uxSpec.afterClick, uxSpec.beforeClick, "minor-jitter click must not alter pitch filter");
+    assert.equal(uxSpec.afterDbl.flo, 100, "double-click should set fLo to min (100 Hz)");
+    assert.equal(uxSpec.afterDbl.fhi, 12000, "double-click should set fHi to max (12000 Hz)");
+    assert.ok(uxSpec.afterDbl.span !== null, "double-click should preserve span by default");
+    assert.deepEqual(uxSpec.afterUndo, uxSpec.beforeClick, "Ctrl+Z must restore previous pitch filter");
+    assert.equal(uxSpec.afterCross.fhi, 3000, "dragging upper band past lower should swap anchor to fHi=3000");
+    assert.ok(uxSpec.afterCross.flo >= 1400 && uxSpec.afterCross.flo <= 1600, "swapped lower band should land near 1500 Hz");
+    assert.equal(uxSpec.afterCross.now, uxSpec.nowBeforeLine, "dragging filter line must not move playhead");
+    assert.deepEqual(uxSpec.afterCross.span, uxSpec.spanBeforeLine, "dragging filter line must not alter span");
+    assert.equal(uxSpec.spanAfterEsc, null, "Escape must clear active span");
+    console.log("PASS: Spectrogram click safety, double-click full range, Ctrl+Z undo, and filter-line crossover verified");
+
+    // UX Stories 5-6 + Preferences dialog: nudge buttons, loop toggle, prefs modal, help popover, no inline #note.
+    const uxBar = await cdp.evalJS(`(() => {
+      const hasInlineNote = document.getElementById("note") !== null;
+      const t = document.getElementById("t");
+      t.value = "5"; t.dispatchEvent(new Event("input")); t.dispatchEvent(new Event("change"));
+      const initBack = document.getElementById("nudgeBack").textContent;
+      const initFwd = document.getElementById("nudgeFwd").textContent;
+      document.getElementById("nudgeBack").click();
+      const afterBack = window.__AMBIX_STATE().now;
+      document.getElementById("nudgeFwd").click();
+      const afterFwd = window.__AMBIX_STATE().now;
+
+      // Open Prefs modal and set jump step to 3s.
+      document.getElementById("prefsBtn").click();
+      const modalVisible = !document.getElementById("prefsModal").hidden;
+      const inp = document.getElementById("prefNudgeS");
+      inp.value = "3";
+      inp.dispatchEvent(new Event("change"));
+      document.getElementById("prefsDoneBtn").click();
+      const updatedBack = document.getElementById("nudgeBack").textContent;
+      document.getElementById("nudgeFwd").click();
+      const afterCustomFwd = window.__AMBIX_STATE().now;
+
+      // Toggle Loop via L shortcut and Help popover via ?.
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyL", key: "l", bubbles: true }));
+      const loopOn = window.__AMBIX_STATE().loopEnabled;
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyL", key: "l", bubbles: true }));
+      document.getElementById("helpBtn").click();
+      const helpOpen = !document.getElementById("helpPop").hidden;
+      document.getElementById("helpCloseBtn").click();
+      const helpClosed = document.getElementById("helpPop").hidden;
+
+      return { hasInlineNote, initBack, initFwd, afterBack, afterFwd, modalVisible, updatedBack, afterCustomFwd, loopOn, helpOpen, helpClosed };
+    })()`);
+    assert.equal(uxBar.hasInlineNote, false, "long inline #note must be removed from transport bar");
+    assert.equal(uxBar.initBack, "-2s");
+    assert.equal(uxBar.initFwd, "+2s");
+    assert.equal(Math.round(uxBar.afterBack), 3);
+    assert.equal(Math.round(uxBar.afterFwd), 5);
+    assert.equal(uxBar.modalVisible, true, "Prefs modal should open");
+    assert.equal(uxBar.updatedBack, "-3s", "Prefs should update nudge button label");
+    assert.equal(Math.round(uxBar.afterCustomFwd), 8, "Custom 3s nudge should jump from 5s to 8s");
+    assert.equal(uxBar.loopOn, true, "L key should toggle loop");
+    assert.equal(uxBar.helpOpen, true, "? button should open shortcut popover");
+    assert.equal(uxBar.helpClosed, true, "Close button should close shortcut popover");
+    console.log("PASS: Configurable nudge, Prefs dialog, Loop toggle, and ? shortcut popover verified");
 
     // R7.3: Drop marker 1 via M shortcut, then verify S1 (editing label & immediately
     // focusing note field keeps focus through async saveMarkers echo, so typing 'm' and ' '
@@ -457,6 +567,19 @@ async function main() {
     }, 10000);
     console.log("PASS: R7.5 narrow-band tone presence detected 1880 Hz interval");
 
+    // UX Story 4: Drag a span on spectrogram and mark it with M -> span marker saved & exported.
+    await cdp.evalJS(`(() => {
+      const c = document.getElementById("specStrip");
+      const r = c.getBoundingClientRect();
+      c.dispatchEvent(new PointerEvent("pointerdown", { clientX: r.left + r.width * 0.25, clientY: r.top + r.height * 0.3, pointerId: 9, bubbles: true }));
+      c.dispatchEvent(new PointerEvent("pointermove", { clientX: r.left + r.width * 0.55, clientY: r.top + r.height * 0.32, pointerId: 9, bubbles: true }));
+      c.dispatchEvent(new PointerEvent("pointerup", { clientX: r.left + r.width * 0.55, clientY: r.top + r.height * 0.32, pointerId: 9, bubbles: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { code: "KeyM", key: "m", bubbles: true }));
+    })()`);
+    await waitFor(async () => (await cdp.evalJS("window.__AMBIX_STATE().markersCount")) === 3, 5000);
+    await waitFor(async () => (await cdp.evalJS("document.getElementById('mkStatus').textContent.includes('Saved')")), 5000);
+    console.log("PASS: Span marker created from spectrogram selection box");
+
     if (args.screenshot) {
       const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
       fs.writeFileSync(args.screenshot, Buffer.from(shot.data, "base64"));
@@ -498,6 +621,8 @@ async function main() {
     assert.equal((await runExportUI("markers_md", mdPath, false)).ok, true);
     assert.equal((await runExportUI("track_csv", csvPath, false)).ok, true);
     assert.equal((await runExportUI("beam_wav", wavOutPath, false)).ok, true);
+    const mdOut = fs.readFileSync(mdPath, "utf8");
+    assert.ok(mdOut.includes("3.00–6.60") || /\d+\.\d{2}–\d+\.\d{2}/.test(mdOut), "markers.md should export span marker range");
 
     // Existing file without force -> refused (err).
     const clash = await runExportUI("markers_json", jsonPath, false);
@@ -508,7 +633,15 @@ async function main() {
     const srcRefuse = await runExportUI("beam_wav", wavPath, true);
     assert.equal(srcRefuse.ok, false, "source WAV must NEVER be overwritten even with force");
     assert.ok(srcRefuse.text.toLowerCase().includes("source recording"));
-    console.log("PASS: R7.7 all 4 export kinds + no-clobber + source-WAV refusal verified");
+    console.log("PASS: R7.7 all 4 export kinds + span marker MD + no-clobber + source-WAV refusal verified");
+
+    // Prefs persistence across same-origin reload!
+    await cdp.send("Page.reload");
+    await waitFor(async () => {
+      const st = await cdp.evalJS("window.__AMBIX_STATE && window.__AMBIX_STATE()");
+      return st && st.state === "ready" && st.prefs && st.prefs.nudgeS === 3;
+    }, 10000, 100);
+    console.log("PASS: Preferences persisted across page reload (nudgeS=3s)");
 
     // Persistence across server restart!
     await stopProc(srv.proc);
@@ -516,9 +649,17 @@ async function main() {
     await cdp.send("Page.navigate", { url: srv.url });
     await waitFor(async () => {
       const st = await cdp.evalJS("window.__AMBIX_STATE && window.__AMBIX_STATE()");
-      return st && st.state === "ready" && st.markersCount === 2 && st.clockStart === "06:24:34" && st.headingDeg === 45 && st.swapFrontBack === true;
+      return st && st.state === "ready" && st.markersCount === 3 && st.clockStart === "06:24:34" && st.headingDeg === 45 && st.swapFrontBack === true;
     }, 10000, 100);
-    console.log("PASS: Markers, clock_start, heading_deg, and swap_front_back survived server restart");
+    const spanClick = await cdp.evalJS(`(() => {
+      const btns = Array.from(document.querySelectorAll("#marks button"));
+      const spanBtn = btns.find((b) => b.textContent.includes("–"));
+      if (spanBtn) spanBtn.click();
+      return { found: Boolean(spanBtn), span: window.__AMBIX_STATE().selectedSpan };
+    })()`);
+    assert.equal(spanClick.found, true, "span marker button should survive server restart");
+    assert.ok(spanClick.span && spanClick.span.t1 > spanClick.span.t0, "clicking span marker should select its span");
+    console.log("PASS: Point + span markers, clock_start, heading_deg, and swap_front_back survived server restart");
 
     assert.deepEqual(consoleErrors, [], "console errors: " + consoleErrors.join("; "));
     assert.deepEqual(pageErrors, [], "page errors: " + pageErrors.join("; "));

@@ -238,6 +238,12 @@ func TestExportEndpointAllKindsAndSafety(t *testing.T) {
 				ElDeg: &el,
 				FLoHz: &fLo,
 				FHiHz: &fHi,
+			}, {
+				ID:       "m2",
+				TimeS:    800.0,
+				EndTimeS: func() *float64 { v := 820.0; return &v }(),
+				Label:    "Circling run 2",
+				Note:     "Span marker",
 			}},
 		},
 	})
@@ -340,7 +346,8 @@ func TestExportEndpointAllKindsAndSafety(t *testing.T) {
 	md := string(mdBytes)
 	// Raw az = -20° swapped (+180°) => +160°. Compass = (100 - 160) mod 360 = 300.0°.
 	if !strings.Contains(md, "Mic Az (°)") || !strings.Contains(md, "Eff Az (°)") ||
-		!strings.Contains(md, "-20.0") || !strings.Contains(md, "+160.0") || !strings.Contains(md, "300.0") {
+		!strings.Contains(md, "-20.0") || !strings.Contains(md, "+160.0") || !strings.Contains(md, "300.0") ||
+		!strings.Contains(md, "800.00–820.00") || !strings.Contains(md, "06:37:54–06:38:14") {
 		t.Fatalf("unexpected markers.md content:\n%s", md)
 	}
 

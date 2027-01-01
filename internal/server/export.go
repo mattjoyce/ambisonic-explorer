@@ -259,6 +259,20 @@ func (s *Server) exportMarkersJSON(w http.ResponseWriter, sess *session, dstPath
 	})
 }
 
+func formatMarkerTimeAndClock(m cache.Marker, clockStart string) (string, string) {
+	timeStr := fmt.Sprintf("%.2f", m.TimeS)
+	clk := formatClockAt(clockStart, m.TimeS)
+	if m.EndTimeS != nil && *m.EndTimeS > m.TimeS {
+		timeStr = fmt.Sprintf("%.2f–%.2f", m.TimeS, *m.EndTimeS)
+		if clockStart != "" {
+			if clkEnd := formatClockAt(clockStart, *m.EndTimeS); clk != "—" && clkEnd != "—" {
+				clk += "–" + clkEnd
+			}
+		}
+	}
+	return timeStr, clk
+}
+
 func (s *Server) exportMarkersMD(w http.ResponseWriter, sess *session, dstPath string, force bool) {
 	sess.mu.RLock()
 	mk := sess.markers
@@ -281,10 +295,8 @@ func (s *Server) exportMarkersMD(w http.ResponseWriter, sess *session, dstPath s
 	buf.WriteString("\n| Time (s) | Clock | Label | Mic Az (°) | Eff Az (°) | El (°) | Compass (°) | Band (Hz) | Note |\n")
 	buf.WriteString("|---:|---|---|---:|---:|---:|---:|---|---|\n")
 	for _, m := range mk.Markers {
-		clk := formatClockAt(mk.Settings.ClockStart, m.TimeS)
-		micAzStr := "—"
-		effAzStr := "—"
-		compStr := "—"
+		timeStr, clk := formatMarkerTimeAndClock(m, mk.Settings.ClockStart)
+		micAzStr, effAzStr, compStr := "—", "—", "—"
 		if m.AzDeg != nil {
 			micAz := applySwapAz(*m.AzDeg, false)
 			effAz := applySwapAz(*m.AzDeg, mk.Settings.SwapFrontBack)
@@ -302,8 +314,8 @@ func (s *Server) exportMarkersMD(w http.ResponseWriter, sess *session, dstPath s
 		if m.FLoHz != nil && m.FHiHz != nil {
 			bandStr = fmt.Sprintf("%.0f–%.0f", *m.FLoHz, *m.FHiHz)
 		}
-		fmt.Fprintf(&buf, "| %.2f | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-			m.TimeS, clk, escapeMDCell(m.Label), micAzStr, effAzStr, elStr, compStr, bandStr, escapeMDCell(m.Note))
+		fmt.Fprintf(&buf, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			timeStr, clk, escapeMDCell(m.Label), micAzStr, effAzStr, elStr, compStr, bandStr, escapeMDCell(m.Note))
 	}
 
 	b := buf.Bytes()
