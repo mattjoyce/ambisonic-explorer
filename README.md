@@ -4,11 +4,37 @@ Explore a first-order ambisonic field recording in 3D: see where each sound came
 
 Everything runs locally as a single Go binary serving an embedded browser UI on `127.0.0.1` — no cloud services, no CDN fetches, no cgo, and your source recording is **never** modified.
 
+![3D Direction-of-Arrival sphere, steered beam reticle, and interactive spectrogram](docs/images/01_overview_sphere_spectrogram.png)
+
 > **Honest limits of first-order ambisonics**
 > - **Direction is measured; distance is not.** Every point sits on a unit sphere around the microphone (radius reflects loudness or confidence, not metres).
 > - **Spatial aliasing above ~6 kHz.** Points above 6 kHz are analysed up to 12 kHz for completeness, marked lower confidence, and filtered out by default.
 > - **A first-order beam listens *toward* a direction (~6 dB directivity); it does not isolate it.**
 > - **Bearings are relative to the microphone's front** until you set a compass heading offset; recorder clocks are treated as untrusted until you set a known clock start.
+
+---
+
+## Visual Feature Tour
+
+All screenshots below are rendered directly from the included 25-second Zoom H3-VR sample (`fixtures/circles_pack2_797s_25s.wav` — a small FPV quad circling overhead alongside a steady 1.88 kHz tone).
+
+### 3D DOA Sphere, Beam Steering & Spectrogram Selection
+Shown above: directional energy dots colour-coded by pitch (amber = low → pink = mid → cyan = high), a click-to-steer cyan virtual microphone reticle on the unit sphere, and a 2D drag box on the W-channel spectrogram setting both the active frequency filter and a loopable time span.
+
+### Harmonic Tone Tracker — 3D Trajectory + Azimuth & Pitch (`f0`) Graphs
+Follows a harmonic source (`f0 + 2·f0 + 3·f0`) across time with frequency exclusion bands (here excluding `1855–1905 Hz`), plotting its 3D path on the sphere alongside clickable **Azimuth (°)** and **Fundamental `f0` (Hz)** graphs:
+
+![Harmonic tone tracker 3D trajectory with Azimuth and fundamental frequency graphs](docs/images/02_tracker_and_graphs.png)
+
+### Narrow-Band Tone Presence Graph & 3D Compass Ring
+Scans a target frequency against its sidebands, graphing **Excess above sidebands (dB)** over time with detected on/off intervals, DOA bearings, and one-click *Exclude in tracker* — shown alongside a calibrated 3D compass ring (`N / E / S / W`):
+
+![Narrow-band tone presence excess dB graph and 3D compass ring](docs/images/03_presence_and_compass.png)
+
+### Live 4-Channel USB Microphone Mode (`ambix live`)
+Streams live 4-channel audio from a connected USB ambisonic mic (such as a Zoom H3-VR) into the 3D sphere at 20 fps with a peak-held dominant bearing HUD, 4-capsule input meters (`FLU / FRD / BLD / BRU`), live steerable headphone monitoring, 4-channel 24-bit WAV recording, and a 30-second scrolling waterfall spectrogram:
+
+![Live 4-channel USB ambisonic mode with 3D sphere, capsule meters, and scrolling waterfall spectrogram](docs/images/04_live_mode.png)
 
 ---
 
