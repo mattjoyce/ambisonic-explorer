@@ -960,11 +960,24 @@ auditioning remains explicitly open for Matt and R8.2).
     test (R8.1), live Windows PC run against `P:\` including < 15 s `analyse --force` benchmark and SMB cache hit check
     (R8.2), stranger README run + final name decision (R8.3), and R7.8 human-timed 10-minute test.
 
+## Post-R8 UX · Spectrogram band drag, undo, span markers, loop & browser prefs (`bed66f9`)
 
-
-
-
-
-
-
+- **Decided (span markers keep `MarkersVersion = 1`):** added optional `EndTimeS *float64` (`json:"end_time_s,omitempty"`)
+  to `cache.Marker` with strict validation (`end_time_s` finite, `[0, 1e8]`, and strictly greater than `time_s`).
+  Existing point-only `markers.json` files stay valid without a schema bump; `markers.md` exports span markers as
+  `start–end` seconds and clock ranges (`formatMarkerTimeAndClock`).
+- **Decided (browser `localStorage` for UI-only preferences):** nudge step (`nudgeS`, default `2 s`, range `0.1–60 s`),
+  spectrogram double-click behaviour (`specDoubleClickClearsSpan`, default `false` — preserves active time span), and
+  default spectrogram zoom (`defaultSpecMode`, default `"60s"`) live in browser `localStorage` under `ambix.prefs.v1`
+  rather than `config.yaml` or `markers.json`. Keeps per-browser UI ergonomics out of both the CLI config surface and
+  recording-specific data.
+- **Decided (spectrogram click safety, line drag, undo & compact dock):**
+  - Clicks move less than `SPEC_DRAG_PX = 8` px and only seek (never collapsing the frequency filter on a jittery click);
+    dragging one of the cyan filter lines (`specBandHitTest`, 7 px tolerance) snaps to 50 Hz, swaps roles cleanly on
+    crossover (`dragFilterBand`), and leaves playhead and active time span untouched.
+  - Filter and span edits push onto a 50-step deduplicated history stack (`createHistoryStack`, `Ctrl+Z` / `⌘Z`).
+  - Persistent active time spans (`Esc` / `Span … ✕` pill) feed both **Loop** (`L`, working in audio playback and silent
+    scrub) and `M` span-marker creation; clicking a span marker restores its span and seeks to its start.
+  - Replaced the inline dock legend line with a compact `?` shortcuts & activity-strip legend popover to keep the 3D
+    canvas viewport uncluttered.
 

@@ -457,9 +457,27 @@ S4–S9, C7, and C8 with regression tests in `internal/ambi/bformat_test.go`, `i
 - R8.3: Stranger end-to-end README run and final product name decision (`docs/SPEC.md` §12.3).
 - R7.8: Human-timed 10-minute discovery walkthrough on `261206_001.WAV`.
 
+## 1 January 2027: Post-R8 browser UX polish (`bed66f9`)
 
+**Built (from Matt's hands-on spectrogram & transport feedback).**
+- **Spectrogram band dragging & click safety (`internal/web/app.js`, `internal/web/r7_helpers.js`):** draggable upper/lower
+  cyan pitch-filter lines (`specBandHitTest`, `dragFilterBand`, `ns-resize` cursor, clean role swap on crossover,
+  playhead & span preserved), `8 px` click-vs-drag jitter guard, double-click full-range frequency reset, and a
+  50-step deduplicated undo stack (`Ctrl+Z` / `⌘Z`).
+- **Persistent time spans & span markers (`internal/cache/markers.go`, `internal/server/export.go`, `internal/web/app.js`):**
+  spectrogram 2D box drag highlights a persistent time span on both the spectrogram and activity strip (`Span … ✕` pill,
+  `Esc` clears). `M` drops a span marker (`end_time_s` optional on `Marker`, validated `end > time_s`, exported as
+  `start–end` ranges in `markers.md`), and clicking a span marker restores its span.
+- **Transport, loop, prefs & compact bar (`internal/web/index.html`, `internal/web/app.js`):** `-2s` / `+2s` nudge buttons
+  synced with `←` / `→` keys (default ±2 s, configurable `0.1–60 s` in **Prefs** persisted to `localStorage` key
+  `ambix.prefs.v1`), **Loop** (`L`) looping the active span or whole file across audio and silent scrub, and a compact
+  `?` shortcuts & activity-strip legend popover replacing the inline dock note.
 
-
-
-
+**Measured.**
+- Full gate (`GOMAXPROCS=4 nice -n 10 ~/go-quality/check.sh .`, all 7 Go packages `-race -shuffle`): **PASS**.
+- Windows cross-vet (`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...`): **PASS**.
+- Pure JS logic suites: `scripts/test_player_logic.mjs` (**7/7 PASS**) and `scripts/test_r7_logic.mjs` (**11/11 PASS**).
+- Headless Chrome verification (`scripts/verify_r7_browser.mjs`, extended for click safety, double-click reset, `Ctrl+Z`
+  undo, crossover line drag, configurable nudge/Prefs reload persistence, Loop, `?` popover, and span marker
+  create/export/restart persistence): **ALL PASS** (0 errors, 0 external requests).
 

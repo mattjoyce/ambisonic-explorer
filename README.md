@@ -88,11 +88,14 @@ Example for a headerless or ffmpeg-trimmed AmbiX cut (if a recording declares a 
 ## 4. Exploring a Recording in the Browser
 
 - **3D Sphere**: Drag to orbit, scroll to zoom, click any point or direction to aim the virtual microphone beam. Switch presets (3D, Top-Down, Front, Side), filter by frequency band / SNR / directness / trail window, or colour by pitch or time.
-- **Timeline & Spectrogram**: Scrub or drag-select a time range on the W-channel spectrogram (two zoom levels, 0–12 kHz). Press `Space` to play/pause, `Left` / `Right` arrow keys to step ±5 s.
+- **Timeline & Spectrogram**:
+  - Click the W-channel spectrogram (two tile zoom levels, 0–12 kHz) to seek, drag the upper/lower cyan pitch-filter lines to resize the active frequency band (dragging one line past the other swaps roles cleanly without moving the playhead), or drag a 2D box to set both a pitch filter and a persistent **time span** (`Esc` or the `Span … ✕` pill clears it).
+  - Double-click the spectrogram to reset the pitch filter to full range (preserving the active time span by default; configurable in **Prefs**). Press `Ctrl+Z` / `⌘Z` to undo spectrogram filter or span changes.
+  - Press `Space` to play/pause, use the `-2s` / `+2s` buttons or `Left` / `Right` arrow keys to nudge (default ±2 s, configurable `0.1–60 s` in **Prefs**), press `L` (or click **Loop**) to loop the active time span or whole recording, and click **`?`** for the shortcuts & activity-strip legend.
 - **Audio Playback & Beam Steering**: Switch between `Omni`, `Stereo` (wide ±90° / narrow ±45°), and `Beam` (hypercardioid `0.25` through cardioid `0.5` to omni `1.0`), with auto-gain (shown in dB + peak limiting), optional high-pass, and optional pitch band-pass.
-- **Markers & Sync**: Press `M` to drop a marker with label, note, and current beam direction; set a calibrated **Clock start**, **Heading offset** (compass degrees), or **Front/back swap** (180° horizontal flip). All markers and sync settings are stored in `<cache>/markers.json` and preserved across cache rebuilds.
+- **Markers & Sync**: Press `M` to drop a marker with label, note, and current beam direction — if a time span is active, `M` creates a **span marker** (`start–end`) and clicking it later restores that span. Set a calibrated **Clock start**, **Heading offset** (compass degrees), or **Front/back swap** (180° horizontal flip). All markers and sync settings are stored in `<cache>/markers.json` and preserved across cache rebuilds.
 - **Tone Tracker & Narrow-band Presence**: Follow a harmonic source's fundamental frequency and bearing over a time window (with frequency exclusion bands), or scan for a steady narrow-band tone with per-second on/off intervals and bearings.
-- **Safe Exports**: Export markers (JSON / Markdown), tone tracks (CSV), or rendered beam audio (WAV) to any existing folder. `ambix` refuses to overwrite the source recording or its cache folder, and refuses to overwrite existing files unless you explicitly confirm.
+- **Safe Exports**: Export markers (JSON / Markdown, including span ranges), tone tracks (CSV), or rendered beam audio (WAV) to any existing folder. `ambix` refuses to overwrite the source recording or its cache folder, and refuses to overwrite existing files unless you explicitly confirm.
 
 ---
 
@@ -132,7 +135,7 @@ Settings merge in order (lowest to highest priority):
 3. `AMBIX_*` environment variables (for example `AMBIX_ANALYSIS_SNR_DB=12`)
 4. `--set section.key=value` command-line flags
 
-Run `./ambix config` to print every setting alongside its active source and exact config file path on your machine. Recording-specific user data (markers, clock start, heading offset, front/back swap) lives in `<cache>/markers.json`, not in `config.yaml`.
+Run `./ambix config` to print every setting alongside its active source and exact config file path on your machine. Recording-specific user data (markers, clock start, heading offset, front/back swap) lives in `<cache>/markers.json`, and browser UI preferences (**Prefs** — nudge step, spectrogram double-click behaviour, default spectrogram zoom) are stored in the browser's `localStorage`.
 
 ---
 
