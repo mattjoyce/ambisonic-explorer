@@ -531,3 +531,26 @@ from 25% to 75% of the height sets 3000–9000 Hz of 12000. **PASS** at both rat
 **Not checked.** The real H3-VR and Matt's screen; whether the new brightness is what he wants (values above are a
 first guess). The point ring holds 16,000 points, so at high point rates the 3D view may have less than 30 s to
 look back through even though the waterfall shows 30 s.
+
+## 2 January 2027: Hover help and "?" marks in the panel
+
+**Asked for by Matt:** a description and explanation when hovering a label, and a small question mark for concepts.
+
+**Built (`internal/web/help.js`, new; styles in `index.html`).** One table of 45 entries keyed by control id, each
+with a one-line description and, for most, a short explanation. Hovering a label or button for 0.35 s shows a
+styled tip beside the panel. The 14 concept entries (latency, mic format, beam, beam pattern, high-pass, gain,
+trail length, lowest and highest pitch, min level, min SNR, min directness, "louder = closer", swap front and
+back) also get a "?" mark; clicking it pins the tip, and Escape or a click elsewhere closes it. The tip replaces the
+browser's own `title` on those controls, except the latency badge, whose title carries the live breakdown.
+
+**Where the text comes from.** `docs/SPEC.md` and `docs/NOTES.md` (directness 0 to 1 and "0.7 keeps the clearest
+tenth", SNR against the bin's median, pattern 0.25 to 1, tracker score 3.4 and 5 to 6 for the quad close by), and
+the page's own labels (stereo ±90° and ±45°).
+
+**Measured.** `scripts/verify_live_browser.mjs` at ratios 1 and 2: 14 question marks; hovering "Min directness"
+shows its text; the tip hides when the pointer leaves; clicking the "Min SNR" mark pins it; Escape closes it.
+**PASS**. Full gate **PASS**; `verify_r7_browser.mjs` and `test_r7_logic.mjs` **PASS**.
+
+**Not checked.** The help text has not been read by Matt or reviewed for accuracy by anyone else. "Min level" says
+the scale is uncalibrated dB; I did not trace its exact reference. The Tools drawer entries (tracker, tone
+presence, sync) were not hovered in a browser, only the side panel. No touch-screen test.

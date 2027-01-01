@@ -95,6 +95,45 @@ async function checkDrags(cdp, dpr) {
   console.log("  drags ok: playhead back " + back.toFixed(1) + " s, click " + clicked.toFixed(1) + " s, box filter " + lo + "-" + hi + " Hz");
 }
 
+// checkHelp hovers a label and uses a "?" mark: the tip must appear with the
+// description and explanation, pin on click and close on Escape.
+async function checkHelp(cdp, dpr) {
+  const at = sel => cdp.eval(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); el.scrollIntoView({ block: "center" });
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+  const tip = () => cdp.eval(`(() => { const t = document.getElementById("tip"); return { hidden: t.hidden, text: t.textContent, pinned: t.classList.contains("pinned") }; })()`);
+  const marks = await cdp.eval(`document.querySelectorAll(".qMark").length`);
+  assert.ok(marks >= 12, "concept labels carry a question mark, found " + marks);
+
+  const lbl = await at('label[for="minDir"] .lblTxt');
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: lbl.x, y: lbl.y });
+  await wait(600);
+  let t = await tip();
+  assert.ok(!t.hidden && /one clear direction/.test(t.text) && /diffuse/.test(t.text), "hovering Min directness explains it, got: " + t.text);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 700, y: 300 });
+  await wait(100);
+  assert.ok((await tip()).hidden, "the tip goes away when the pointer leaves");
+
+  const q = await at('label[for="minSnr"] .qMark');
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.send("Input.dispatchMouseEvent", { type, x: q.x, y: q.y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 });
+  }
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 700, y: 300 });
+  await wait(100);
+  t = await tip();
+  assert.ok(!t.hidden && t.pinned && /median/.test(t.text), "clicking a question mark pins its explanation, got: " + JSON.stringify(t));
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+  assert.ok((await tip()).hidden, "Escape closes a pinned tip");
+  if (process.env.LIVE_CHECK_SHOT) {
+    // Pin a tip for the picture: taking a screenshot ends a plain hover.
+    await cdp.eval(`document.querySelector('label[for="minDir"] .qMark').click()`);
+    const shot = await cdp.send("Page.captureScreenshot", { format: "png" });
+    fs.writeFileSync(process.env.LIVE_CHECK_SHOT + "@" + dpr + ".png", Buffer.from(shot.data, "base64"));
+    await cdp.eval(`document.querySelector('label[for="minDir"] .qMark').click()`);
+  }
+  console.log("  help ok: " + marks + " question marks, hover and pinned tips shown");
+}
+
 async function main() {
   const ambix = spawn(
     path.join(repoRoot, "ambix"),
@@ -184,6 +223,7 @@ async function main() {
       assert.deepEqual(info.gutter, [13, 22, 31], "the NOW gutter (#0d161f) reaches the right edge at dpr " + dpr);
       assert.deepEqual(info.playhead, [92, 224, 158], "the NOW playhead caret (#5ce09e) is at the gutter's left edge at dpr " + dpr);
       await checkDrags(cdp, dpr);
+      await checkHelp(cdp, dpr);
       assert.match(info.latencyText || "", /^~\d+ ms/, "latency badge");
       assert.ok(info.gapPx >= 0 && info.gapPx <= 16, "side panel reaches the dock, gap " + info.gapPx);
     }
