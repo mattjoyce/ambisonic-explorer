@@ -45,6 +45,56 @@ class CDP {
   }
 }
 
+// checkDrags drives the mouse over the live waterfall: drag the playhead back,
+// snap it to NOW from the gutter, click to place it, and drag a box to set
+// the pitch filter.
+async function checkDrags(cdp, dpr) {
+  const g = await cdp.eval(`(() => {
+    const c = document.getElementById("specStrip");
+    const r = c.getBoundingClientRect();
+    const gutterW = Math.min(Math.round(r.width * 0.16), 74);
+    return { left: r.left, top: r.top, w: r.width, h: r.height, xNow: Math.max(40, r.width - gutterW),
+             maxHz: +document.getElementById("fhi").max };
+  })()`);
+  const mouse = (type, x, y) => cdp.send("Input.dispatchMouseEvent", {
+    type, x: g.left + x, y: g.top + y, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1,
+  });
+  const drag = async (x0, y0, x1, y1) => {
+    await mouse("mousePressed", x0, y0);
+    for (let i = 1; i <= 5; i++) await mouse("mouseMoved", x0 + (x1 - x0) * i / 5, y0 + (y1 - y0) * i / 5);
+    await mouse("mouseReleased", x1, y1);
+  };
+  const ago = () => cdp.eval(`window.__AMBIX_STATE().live.viewAgoS`);
+  const band = () => cdp.eval(`[+document.getElementById("flo").value, +document.getElementById("fhi").value]`);
+  const yMid = g.h * 0.12; // clear of both filter lines
+
+  await drag(g.xNow, yMid, g.xNow * 0.5, yMid);
+  const back = await ago();
+  assert.ok(Math.abs(back - 15) < 1, "dragging the playhead to the middle looks back about 15 s, got " + back + " at dpr " + dpr);
+  const caret = await cdp.eval(`(() => {
+    const c = document.getElementById("specStrip");
+    const d = Math.min(2, window.devicePixelRatio || 1);
+    return Array.from(c.getContext("2d").getImageData(Math.round(${g.xNow * 0.5} * d), 2 * d, 1, 1).data.slice(0, 3));
+  })()`);
+  assert.deepEqual(caret, [92, 224, 158], "the playhead caret is drawn where it was dragged at dpr " + dpr);
+
+  await drag(g.xNow + 20, yMid, g.xNow + 20, yMid);
+  assert.equal(await ago(), 0, "a press in the NOW gutter returns the playhead to NOW");
+
+  await drag(g.xNow * 0.8, yMid, g.xNow * 0.8, yMid);
+  const clicked = await ago();
+  assert.ok(Math.abs(clicked - 6) < 1, "a click places the playhead, about 6 s back, got " + clicked);
+  await drag(g.xNow + 20, yMid, g.xNow + 20, yMid);
+
+  const before = await band();
+  await drag(100, g.h * 0.25, 300, g.h * 0.75);
+  const [lo, hi] = await band();
+  assert.ok(Math.abs(lo - 0.25 * g.maxHz) <= 150 && Math.abs(hi - 0.75 * g.maxHz) <= 150,
+    "a dragged box sets the pitch filter to its bottom and top, got " + lo + "-" + hi + " of " + g.maxHz + " (was " + before + ")");
+  assert.equal(await ago(), 0, "the box drag leaves the playhead at NOW");
+  console.log("  drags ok: playhead back " + back.toFixed(1) + " s, click " + clicked.toFixed(1) + " s, box filter " + lo + "-" + hi + " Hz");
+}
+
 async function main() {
   const ambix = spawn(
     path.join(repoRoot, "ambix"),
@@ -122,7 +172,7 @@ async function main() {
           live: st.live, latencyText: document.getElementById("liveLatency").textContent,
           width: c.width, cssWidth: c.clientWidth, dpr: d,
           gutter: px(c.width - 4 * d, 24 * d),   // right edge of the NOW gutter: its flat panel colour
-          playhead: px(xNow, c.height * 0.3),    // the bright NOW line
+          playhead: px(xNow, 2 * d),             // the solid caret at the top of the NOW playhead
           gapPx: Math.round(dock.top - side.bottom)
         };
       })()`);
@@ -132,7 +182,8 @@ async function main() {
       assert.equal(info.dpr, dpr);
       assert.equal(info.width, Math.round(info.cssWidth * dpr), "canvas is sized in device pixels");
       assert.deepEqual(info.gutter, [13, 22, 31], "the NOW gutter (#0d161f) reaches the right edge at dpr " + dpr);
-      assert.ok(Math.min(...info.playhead) > 150, "the NOW playhead line is drawn at the gutter's left edge at dpr " + dpr);
+      assert.deepEqual(info.playhead, [92, 224, 158], "the NOW playhead caret (#5ce09e) is at the gutter's left edge at dpr " + dpr);
+      await checkDrags(cdp, dpr);
       assert.match(info.latencyText || "", /^~\d+ ms/, "latency badge");
       assert.ok(info.gapPx >= 0 && info.gapPx <= 16, "side panel reaches the dock, gap " + info.gapPx);
     }

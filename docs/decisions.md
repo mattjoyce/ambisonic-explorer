@@ -981,3 +981,19 @@ auditioning remains explicitly open for Matt and R8.2).
   - Replaced the inline dock legend line with a compact `?` shortcuts & activity-strip legend popover to keep the 3D
     canvas viewport uncluttered.
 
+
+## Live playhead drag is a fixed delay behind NOW (2 January 2027)
+
+**Decision.** Dragging the live playhead sets how many seconds behind NOW the 3D view looks. While capture runs,
+the playhead stays at that screen position and the sound scrolls under it. With Freeze on, the history stops and
+the playhead sits on one moment.
+
+**Options.** (a) Fixed delay, as built. (b) Pin the playhead to a moment so it slides left with the waterfall and
+falls off the end after 30 s. (c) Dragging freezes capture automatically.
+
+**Why.** (a) needs no new state and never loses the playhead. (c) would silently drop incoming frames, which Freeze
+already does on purpose.
+
+**Change it if** Matt finds himself chasing a sound with the playhead; then dragging should freeze, or pin.
+
+**The headphone monitor is not delayed**: it always plays NOW, whatever the playhead shows.

@@ -508,3 +508,26 @@ Input box, not in the spectrogram; whether it should also be in the NOW gutter i
 
 **Housekeeping.** A stray `stiggle.db` (a Stiggle progress-board database, never committed to `master` or pushed)
 was in the repo root. Matt said it does not belong here; moved to the Trash.
+
+## 2 January 2027: Live waterfall — draggable playhead, box-drag filter, dimmer trail
+
+**Asked for by Matt** after the retina fix: drag a box on the spectrogram to set the high/low filter (file mode had
+it; live mode ignored the press), drag the playhead left and right, and make the playhead and trail less bright.
+
+**Built (`internal/web/live.js`, `internal/web/app.js`).**
+- **Playhead drag.** The live playhead can be dragged back through the 30 s waterfall. The 3D view then shows the
+  trail ending at that moment. A press in the NOW gutter returns it to NOW; a click on the waterfall places it. The
+  gutter label reads the offset ("-6.0s") and the part of the waterfall newer than the playhead is dimmed.
+- **Box drag.** Dragging a box sets the pitch filter from the box's top and bottom (50 Hz steps, undoable). The box's
+  width is ignored in live mode, because the waterfall scrolls under it.
+- **Dimmer overlay.** Trail tint alpha 0.17 → 0.07, trail top bar 1.0 → 0.55, dashed tail line 0.92 → 0.50,
+  playhead line from solid green with a solid white core to green 0.55 with white 0.45. The carets stay solid.
+
+**Measured.** `scripts/verify_live_browser.mjs` now drives the mouse at ratios 1 and 2: playhead dragged to the
+middle reads 15.0 s back and its caret is drawn there; a gutter press returns to 0; a click at 80% reads 6.0 s; a box
+from 25% to 75% of the height sets 3000–9000 Hz of 12000. **PASS** at both ratios. Full gate **PASS**;
+`verify_r7_browser.mjs`, `test_r7_logic.mjs` (11/11), `test_player_logic.mjs` (7/7) **PASS**.
+
+**Not checked.** The real H3-VR and Matt's screen; whether the new brightness is what he wants (values above are a
+first guess). The point ring holds 16,000 points, so at high point rates the 3D view may have less than 30 s to
+look back through even though the waterfall shows 30 s.

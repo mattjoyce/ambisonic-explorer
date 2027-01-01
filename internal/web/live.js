@@ -172,6 +172,9 @@
     var frozen = false;
     var active = false;
     var liveTimeS = 0;
+    // How far behind NOW the playhead sits, in seconds. 0 follows the newest
+    // frame; dragging the playhead left looks back through the buffered history.
+    var viewAgoS = 0;
     var framesReceived = 0;
     var writeIdx = 0;
     var filledPts = 0;
@@ -316,6 +319,29 @@
       wfCtx.putImageData(colImg, SPEC_COLS - 1, 0);
     }
 
+    function specWindowSec() {
+      return Math.max(1, SPEC_COLS * (hopMs / 1000));
+    }
+
+    // stripGeometry gives the NOW edge and the playhead position in CSS pixels
+    // for a strip cssW wide; drawWaterfall uses the same proportions.
+    function stripGeometry(cssW) {
+      var gutterW = Math.min(Math.round(cssW * 0.16), 74);
+      var xNow = Math.max(40, cssW - gutterW);
+      return { xNow: xNow, xPlay: xNow * (1 - viewAgoS / specWindowSec()) };
+    }
+
+    // setPlayheadX moves the playhead to CSS pixel px. At or right of the NOW
+    // edge it snaps back to following the newest frame.
+    function setPlayheadX(px, cssW) {
+      var g = stripGeometry(cssW);
+      var win = specWindowSec();
+      if (px >= g.xNow - 4) viewAgoS = 0;
+      else viewAgoS = Math.max(0, Math.min(win, (1 - px / g.xNow) * win));
+      hooks.setLiveNow(liveTimeS - viewAgoS);
+      drawWaterfall();
+    }
+
     function drawWaterfall() {
       var c = $("specStrip");
       if (!c) return;
@@ -346,13 +372,16 @@
       x.fillStyle = "#0d161f";
       x.fillRect(xNow, 0, w - xNow, h);
 
-      var specWindowS = Math.max(1, SPEC_COLS * (hopMs / 1000));
+      var specWindowS = specWindowSec();
       var winS = hooks.getWin ? Math.max(0.1, hooks.getWin()) : 3.0;
       var trailFrac = Math.max(0, Math.min(1, winS / specWindowS));
-      var xTrail = xNow * (1 - trailFrac);
+      // The playhead sits at NOW unless it has been dragged back.
+      var xPlay = Math.round(xNow * (1 - viewAgoS / specWindowS));
+      var xTrail = Math.max(0, xPlay - xNow * trailFrac);
       var accent = frozen ? "#ffcf5c" : "#5ce09e";
-      var accentSoft = frozen ? "rgba(255,207,92,0.16)" : "rgba(92,224,158,0.17)";
-      var accentLine = frozen ? "rgba(255,207,92,0.92)" : "rgba(92,224,158,0.92)";
+      var accentSoft = frozen ? "rgba(255,207,92,0.07)" : "rgba(92,224,158,0.07)";
+      var accentLine = frozen ? "rgba(255,207,92,0.50)" : "rgba(92,224,158,0.50)";
+      var accentBar = frozen ? "rgba(255,207,92,0.55)" : "rgba(92,224,158,0.55)";
 
       // Draw active pitch filter lines (same cyan guide as file mode) across waterfall [0..xNow].
       var flo = hooks.getFlo();
@@ -371,10 +400,15 @@
 
       // Highlight the active 3D trail window [xTrail .. xNow] with tint, top bar, and dashed tail line.
       x.fillStyle = accentSoft;
-      x.fillRect(xTrail, 0, xNow - xTrail, h);
-      x.fillStyle = accent;
-      x.fillRect(xTrail, 0, xNow - xTrail, Math.max(2, Math.round(3 * dpr)));
-      if (xTrail > 4 * dpr && xTrail < xNow - 4 * dpr) {
+      x.fillRect(xTrail, 0, xPlay - xTrail, h);
+      x.fillStyle = accentBar;
+      x.fillRect(xTrail, 0, xPlay - xTrail, Math.max(2, Math.round(2 * dpr)));
+      // Anything right of a dragged-back playhead is newer than the 3D view shows.
+      if (xPlay < xNow) {
+        x.fillStyle = "rgba(8,14,20,0.40)";
+        x.fillRect(xPlay, 0, xNow - xPlay, h);
+      }
+      if (xTrail > 4 * dpr && xTrail < xPlay - 4 * dpr) {
         x.save();
         x.strokeStyle = accentLine;
         x.lineWidth = Math.max(1.5, Math.round(1.6 * dpr));
@@ -414,7 +448,7 @@
 
       // Always-visible 3D trail pill: inside [xTrail..xNow] when wide enough, else just left of xTrail.
       x.font = "600 " + Math.round(9.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
-      var trailBandW = xNow - xTrail;
+      var trailBandW = xPlay - xTrail;
       var trailBase = (winS < 10 ? winS.toFixed(1) : Math.round(winS)) + "s trail";
       var inside = trailBandW >= x.measureText(trailBase).width + 18 * dpr;
       var trailLbl = inside ? trailBase : (trailBase + " ▸");
@@ -426,47 +460,62 @@
         ? Math.round(xTrail + (trailBandW - tBoxW) * 0.5)
         : Math.round(Math.max(48 * dpr, xTrail - tBoxW - 6 * dpr));
       if (tBoxX + tBoxW < xNow - 4 * dpr) {
-        x.fillStyle = "rgba(10,18,24,0.88)";
+        x.fillStyle = "rgba(10,18,24,0.70)";
         x.fillRect(tBoxX, tBoxY, tBoxW, tBoxH);
         x.strokeStyle = accentLine;
         x.lineWidth = Math.max(1, dpr);
         x.strokeRect(tBoxX + 0.5, tBoxY + 0.5, tBoxW - 1, tBoxH - 1);
-        x.fillStyle = frozen ? "#fff3d1" : "#c8ffe3";
+        x.fillStyle = frozen ? "rgba(255,243,209,0.85)" : "rgba(200,255,227,0.85)";
         x.textAlign = "left";
         x.textBaseline = "middle";
         x.fillText(trailLbl, tBoxX + pillPadX, tBoxY + tBoxH * 0.5 + 0.5 * dpr);
       }
 
-      // Unmistakable PLAYHEAD vertical line + top/bottom carets at xNow.
-      x.fillStyle = frozen ? "rgba(255,207,92,0.20)" : "rgba(92,224,158,0.24)";
-      x.fillRect(xNow - 5 * dpr, 0, 7 * dpr, h);
-      x.strokeStyle = accent;
-      x.lineWidth = 3 * dpr;
+      // Playhead: a thin line the spectrogram still shows through, with solid
+      // carets top and bottom so it is easy to find and grab.
+      x.fillStyle = frozen ? "rgba(255,207,92,0.10)" : "rgba(92,224,158,0.10)";
+      x.fillRect(xPlay - 4 * dpr, 0, 8 * dpr, h);
+      x.strokeStyle = frozen ? "rgba(255,207,92,0.55)" : "rgba(92,224,158,0.55)";
+      x.lineWidth = 2 * dpr;
       x.beginPath();
-      x.moveTo(xNow, 0);
-      x.lineTo(xNow, h);
+      x.moveTo(xPlay, 0);
+      x.lineTo(xPlay, h);
       x.stroke();
-      x.strokeStyle = "#ffffff";
-      x.lineWidth = Math.max(1, 1.3 * dpr);
+      x.strokeStyle = "rgba(255,255,255,0.45)";
+      x.lineWidth = Math.max(1, dpr);
       x.beginPath();
-      x.moveTo(xNow, 0);
-      x.lineTo(xNow, h);
+      x.moveTo(xPlay, 0);
+      x.lineTo(xPlay, h);
       x.stroke();
 
-      // Top and bottom playhead carets (▼ / ▲).
+      // Top and bottom playhead carets.
       x.fillStyle = accent;
       x.beginPath();
-      x.moveTo(xNow - 6 * dpr, 0);
-      x.lineTo(xNow + 6 * dpr, 0);
-      x.lineTo(xNow, 7 * dpr);
+      x.moveTo(xPlay - 6 * dpr, 0);
+      x.lineTo(xPlay + 6 * dpr, 0);
+      x.lineTo(xPlay, 7 * dpr);
       x.closePath();
       x.fill();
       x.beginPath();
-      x.moveTo(xNow - 5 * dpr, h);
-      x.lineTo(xNow + 5 * dpr, h);
-      x.lineTo(xNow, h - 6 * dpr);
+      x.moveTo(xPlay - 5 * dpr, h);
+      x.lineTo(xPlay + 5 * dpr, h);
+      x.lineTo(xPlay, h - 6 * dpr);
       x.closePath();
       x.fill();
+
+      // The box being dragged to set the pitch filter (CSS pixels from the page).
+      var box = hooks.getDragBox ? hooks.getDragBox() : null;
+      if (box) {
+        var bx = Math.min(box.x0, box.x1) * dpr;
+        var by = Math.min(box.y0, box.y1) * dpr;
+        var bw = Math.abs(box.x1 - box.x0) * dpr;
+        var bh = Math.abs(box.y1 - box.y0) * dpr;
+        x.fillStyle = "rgba(53,208,255,0.12)";
+        x.fillRect(bx, by, bw, bh);
+        x.strokeStyle = "rgba(53,208,255,0.9)";
+        x.lineWidth = Math.max(1, dpr);
+        x.strokeRect(bx + 0.5, by + 0.5, bw, bh);
+      }
 
       // Right gutter readout: "◄ ● NOW" (or "FROZEN") + "← older" cue + "0s" axis anchor.
       var gMidX = xNow + (w - xNow) * 0.5;
@@ -479,7 +528,8 @@
       x.font = "700 " + Math.round(10.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
       x.textAlign = "left";
       x.textBaseline = "middle";
-      x.fillText(frozen ? "PAUSED" : "NOW", xNow + 18 * dpr, gMidY + 0.5 * dpr);
+      var nowLbl = viewAgoS > 0 ? ("-" + viewAgoS.toFixed(1) + "s") : (frozen ? "PAUSED" : "NOW");
+      x.fillText(nowLbl, xNow + 18 * dpr, gMidY + 0.5 * dpr);
 
       x.font = Math.round(9 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
       x.fillStyle = "rgba(195,210,220,0.72)";
@@ -747,7 +797,7 @@
           }
         }
         updateDomHUD();
-        hooks.setLiveNow(liveTimeS);
+        hooks.setLiveNow(liveTimeS - viewAgoS);
 
         var col = decodeBase64Bytes(ev.spec);
         if (col) {
@@ -762,11 +812,14 @@
       isActive: function () { return active; },
       pushConfig: pushConfig,
       drawWaterfall: drawWaterfall,
+      stripGeometry: stripGeometry,
+      setPlayheadX: setPlayheadX,
       updateDomHUD: updateDomHUD,
       state: function () {
         return {
           active: active,
           frozen: frozen,
+          viewAgoS: viewAgoS,
           framesReceived: framesReceived,
           pointsFilled: filledPts,
           liveTimeS: liveTimeS,

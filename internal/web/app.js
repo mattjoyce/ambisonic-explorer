@@ -1689,6 +1689,7 @@
             getFlo: function () { return U.uFlo.value; },
             getFhi: function () { return U.uFhi.value; },
             getWin: function () { return U.uWin.value; },
+            getDragBox: function () { return specDragBox; },
             isSwapped: function () { return flip < 0; },
             showStatus: showStatus
           });
@@ -2142,12 +2143,55 @@
   $("spFollow").onclick = function () { specPanS = 0; retryFailedSpecTiles(); drawSpecStrip(); };
 
   var SPEC_DRAG_PX = 8;
+  var specPlayDrag = false; // live mode: the playhead is being dragged
+
+  // nearLivePlayhead reports whether CSS x (px) is on the live playhead or in
+  // the NOW gutter to its right, where a press grabs the playhead.
+  function nearLivePlayhead(px, width) {
+    if (!(liveCtl && liveCtl.isActive())) return false;
+    var g = liveCtl.stripGeometry(width);
+    return Math.abs(px - g.xPlay) <= 8 || px >= g.xNow;
+  }
+
+  // finishLiveSpecBox ends a press on the live waterfall. A click moves the
+  // playhead there; a box sets the pitch filter from its top and bottom. The
+  // waterfall scrolls under the box, so its width carries no meaning.
+  function finishLiveSpecBox() {
+    var box = specDragBox;
+    specDragBox = null;
+    var dx = Math.abs(box.x1 - box.x0);
+    var dy = Math.abs(box.y1 - box.y0);
+    if (dx < SPEC_DRAG_PX && dy < SPEC_DRAG_PX) {
+      liveCtl.setPlayheadX(box.x0, box.w);
+      return;
+    }
+    if (dy >= SPEC_DRAG_PX) {
+      var maxHz = specMaxHz();
+      var minHz = +$("flo").min || 100;
+      var nyqMax = +$("fhi").max || 12000;
+      var hzAt = function (y) { return R7.specCoordsToTimeFreq(0, y, box.w, box.h, 0, 1, maxHz).freqHz; };
+      var fLo = Math.max(minHz, Math.min(nyqMax - 50, Math.round(hzAt(Math.max(box.y0, box.y1)) / 50) * 50));
+      var fHi = Math.max(fLo + 50, Math.min(nyqMax, Math.round(hzAt(Math.min(box.y0, box.y1)) / 50) * 50));
+      pushUndoSnapshot(currentFilterSnapshot());
+      $("flo").value = String(fLo);
+      $("fhi").value = String(fHi);
+      sync();
+    }
+    drawSpecStrip();
+  }
 
   specCanvas.addEventListener("pointerdown", function (e) {
     if (specMode === "off" || e.button !== 0) return;
     var r = specCanvas.getBoundingClientRect();
     var px = e.clientX - r.left;
     var py = e.clientY - r.top;
+    if (nearLivePlayhead(px, r.width)) {
+      specPlayDrag = true;
+      specCanvas.style.cursor = "ew-resize";
+      try { specCanvas.setPointerCapture(e.pointerId); } catch (_) {}
+      liveCtl.setPlayheadX(px, r.width);
+      return;
+    }
     var hit = R7.specBandHitTest(py, r.height, U.uFlo.value, U.uFhi.value, specMaxHz(), 7);
     if (hit) {
       specBandDrag = {
@@ -2162,7 +2206,6 @@
       drawSpecStrip();
       return;
     }
-    if (liveCtl && liveCtl.isActive()) return;
     specDragBox = {
       x0: px,
       y0: py,
@@ -2180,6 +2223,10 @@
     if (specMode === "off") return;
     var r = specCanvas.getBoundingClientRect();
     var py = Math.max(0, Math.min(r.height, e.clientY - r.top));
+    if (specPlayDrag) {
+      liveCtl.setPlayheadX(e.clientX - r.left, r.width);
+      return;
+    }
     if (specBandDrag) {
       var minHz = +$("flo").min || 100;
       var maxHz = +$("fhi").max || specMaxHz();
@@ -2203,8 +2250,13 @@
       drawSpecStrip();
       return;
     }
+    if (nearLivePlayhead(e.clientX - r.left, r.width)) {
+      specHoverHandle = null;
+      specCanvas.style.cursor = "ew-resize";
+      return;
+    }
     var hit = R7.specBandHitTest(py, r.height, U.uFlo.value, U.uFhi.value, specMaxHz(), 7);
-    if (hit !== specHoverHandle) {
+    if (hit !== specHoverHandle || specCanvas.style.cursor === "ew-resize") {
       specHoverHandle = hit;
       specCanvas.style.cursor = hit ? "ns-resize" : "crosshair";
       drawSpecStrip();
@@ -2221,6 +2273,7 @@
   });
 
   specCanvas.addEventListener("pointercancel", function () {
+    specPlayDrag = false;
     if (specBandDrag) {
       specBandDrag = null;
       specHoverHandle = null;
@@ -2234,6 +2287,15 @@
   });
 
   specCanvas.addEventListener("pointerup", function () {
+    if (specPlayDrag) {
+      specPlayDrag = false;
+      specCanvas.style.cursor = "crosshair";
+      return;
+    }
+    if (specDragBox && liveCtl && liveCtl.isActive()) {
+      finishLiveSpecBox();
+      return;
+    }
     if (specBandDrag) {
       var bd = specBandDrag;
       specBandDrag = null;
