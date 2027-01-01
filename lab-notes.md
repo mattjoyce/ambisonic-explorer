@@ -481,3 +481,30 @@ S4–S9, C7, and C8 with regression tests in `internal/ambi/bformat_test.go`, `i
   undo, crossover line drag, configurable nudge/Prefs reload persistence, Loop, `?` popover, and span marker
   create/export/restart persistence): **ALL PASS** (0 errors, 0 external requests).
 
+
+## 2 January 2027: Live waterfall drawn at double size on retina screens
+
+**Reported by Matt.** In `ambix live` with the H3-VR connected, the spectrogram showed no playhead and no trail
+length.
+
+**Cause.** File mode's `drawSpecStrip` and live mode's `drawWaterfall` share the `#specStrip` canvas.
+`drawSpecStrip` leaves a `devicePixelRatio` scale on the context; `drawWaterfall` draws in device pixels and did not
+reset it. At a ratio of 2 the waterfall was drawn at double size, so its right-hand end (the NOW gutter, the
+playhead and the trail pill) fell off the canvas. At a ratio of 1 the picture is correct, which is why the existing
+live check, run only at 1, passed.
+
+**Fixed.** `drawWaterfall` resets the transform before drawing (`internal/web/live.js`).
+
+**Measured.**
+- Reproduced with the real H3-VR in headless Chrome at ratio 2 before the fix; after it the playhead, "NOW" label
+  and "3.0s trail" pill are drawn.
+- New check `scripts/verify_live_browser.mjs` runs live mode from the fixture at ratios 1 and 2 and reads the gutter
+  and playhead pixels: **PASS** at both; **FAILS** at ratio 2 with the fix removed.
+- Full gate: **PASS**. `go test -race ./...` on all 8 packages: **PASS**. `scripts/verify_r7_browser.mjs` and
+  `scripts/test_r7_logic.mjs` (11/11): **PASS**.
+
+**Not checked.** Matt's own screen and browser; ratios other than 1 and 2. Latency is shown as a badge in the Live
+Input box, not in the spectrogram; whether it should also be in the NOW gutter is an open question for Matt.
+
+**Housekeeping.** A stray `stiggle.db` (a Stiggle progress-board database, never committed to `master` or pushed)
+was in the repo root. Matt said it does not belong here; moved to the Trash.

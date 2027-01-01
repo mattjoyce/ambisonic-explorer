@@ -327,6 +327,11 @@
         c.height = h;
       }
       var x = c.getContext("2d");
+      // This function draws in device pixels. File mode's drawSpecStrip shares
+      // this canvas and leaves a devicePixelRatio scale on its context, which on
+      // a retina screen drew the waterfall at double size and pushed the NOW
+      // gutter and trail pill off the right edge.
+      x.setTransform(1, 0, 0, 1, 0, 0);
       x.imageSmoothingEnabled = false;
       x.fillStyle = "#0a0f14";
       x.fillRect(0, 0, w, h);
