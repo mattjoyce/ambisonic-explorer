@@ -86,6 +86,16 @@ async function checkDrags(cdp, dpr) {
   assert.ok(Math.abs(clicked - 6) < 1, "a click places the playhead, about 6 s back, got " + clicked);
   await drag(g.xNow + 20, yMid, g.xNow + 20, yMid);
 
+  // Drag the dashed tail of the trail from 3 s to a third of the way back (10 s).
+  const winv = () => cdp.eval(`document.getElementById("winv").textContent`);
+  assert.equal(await winv(), "3 s", "live trail starts at 3 s");
+  await drag(g.xNow * 0.9, yMid, g.xNow * (2 / 3), yMid);
+  const trail = parseFloat(await winv());
+  assert.ok(Math.abs(trail - 10) <= 0.6, "dragging the trail's tail to a third back sets about 10 s, got " + trail);
+  assert.equal(await ago(), 0, "the trail drag leaves the playhead at NOW");
+  await drag(g.xNow * (2 / 3), yMid, g.xNow * 0.9, yMid);
+  assert.equal(await winv(), "3 s", "dragging it back restores 3 s");
+
   const before = await band();
   await drag(100, g.h * 0.25, 300, g.h * 0.75);
   const [lo, hi] = await band();

@@ -46,7 +46,7 @@
 
     // Filters on what is drawn
     win: { q: true, d: "How many seconds of dots stay on the sphere.",
-      x: "Each dot fades as it ages and vanishes at this age. Short shows where a sound is now; long shows the path it took." },
+      x: "Each dot fades as it ages and vanishes at this age. Short shows where a sound is now; long shows the path it took. In live mode you can also drag the dashed tail of the trail on the spectrogram." },
     flo: { q: true, d: "Hide dots below this pitch.",
       x: "The same filter as the lower cyan line on the spectrogram. Drag that line, or drag a box there, to set it by eye." },
     fhi: { q: true, d: "Hide dots above this pitch.",

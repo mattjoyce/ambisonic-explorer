@@ -554,3 +554,16 @@ shows its text; the tip hides when the pointer leaves; clicking the "Min SNR" ma
 **Not checked.** The help text has not been read by Matt or reviewed for accuracy by anyone else. "Min level" says
 the scale is uncalibrated dB; I did not trace its exact reference. The Tools drawer entries (tracker, tone
 presence, sync) were not hovered in a browser, only the side panel. No touch-screen test.
+
+## 2 January 2027: Drag the trail's tail marker to set the trail length
+
+**Asked for by Matt.** The dashed tail line of the live trail on the waterfall can now be dragged; the trail length
+becomes the time between that point and the playhead (1 s to 30 s). It drives the same "Trail length" slider, so it
+moves in the slider's steps (about 3.5% each).
+
+**Measured.** `scripts/verify_live_browser.mjs` at ratios 1 and 2: dragging the tail from 3 s to a third of the
+way back reads 10 s (±0.6), the playhead stays at NOW, and dragging back restores 3 s. **PASS**. Full gate **PASS**;
+`verify_r7_browser.mjs` **PASS**.
+
+**Not checked.** Matt's screen and the real mic. With the trail at its 1 s minimum the tail is about 45 px from
+the playhead, so the two grab zones do not overlap; not tested on a narrow window.

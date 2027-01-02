@@ -328,7 +328,19 @@
     function stripGeometry(cssW) {
       var gutterW = Math.min(Math.round(cssW * 0.16), 74);
       var xNow = Math.max(40, cssW - gutterW);
-      return { xNow: xNow, xPlay: xNow * (1 - viewAgoS / specWindowSec()) };
+      var win = specWindowSec();
+      var xPlay = xNow * (1 - viewAgoS / win);
+      var winS = hooks.getWin ? Math.max(0.1, hooks.getWin()) : 3.0;
+      return { xNow: xNow, xPlay: xPlay, xTrail: Math.max(0, xPlay - xNow * Math.min(1, winS / win)) };
+    }
+
+    // setTrailX sets the trail length so that its tail sits at CSS pixel px:
+    // the length is the time between that point and the playhead.
+    function setTrailX(px, cssW) {
+      var g = stripGeometry(cssW);
+      var sec = (g.xPlay - px) / g.xNow * specWindowSec();
+      hooks.setTrailSeconds(Math.max(1, Math.min(specWindowSec(), sec)));
+      drawWaterfall();
     }
 
     // setPlayheadX moves the playhead to CSS pixel px. At or right of the NOW
@@ -814,6 +826,7 @@
       drawWaterfall: drawWaterfall,
       stripGeometry: stripGeometry,
       setPlayheadX: setPlayheadX,
+      setTrailX: setTrailX,
       updateDomHUD: updateDomHUD,
       state: function () {
         return {

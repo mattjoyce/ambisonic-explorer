@@ -1681,6 +1681,7 @@
               now = tSec;
               syncPlayhead(performance.now(), false);
             },
+            setTrailSeconds: function (sec) { this.setLiveTrailDefault(sec); },
             setLiveTrailDefault: function (sec) {
               var maxW = Math.min(600, Math.max(10, DUR));
               $("win").value = Math.min(100, Math.max(0, Math.round(Math.log10(sec) / Math.log10(maxW) * 100)));
@@ -2144,6 +2145,14 @@
 
   var SPEC_DRAG_PX = 8;
   var specPlayDrag = false; // live mode: the playhead is being dragged
+  var specTrailDrag = false; // live mode: the trail's tail marker is being dragged
+
+  // nearLiveTrail reports whether CSS x (px) is on the dashed tail of the
+  // live trail, which can be dragged to set the trail length.
+  function nearLiveTrail(px, width) {
+    if (!(liveCtl && liveCtl.isActive())) return false;
+    return Math.abs(px - liveCtl.stripGeometry(width).xTrail) <= 7;
+  }
 
   // nearLivePlayhead reports whether CSS x (px) is on the live playhead or in
   // the NOW gutter to its right, where a press grabs the playhead.
@@ -2192,6 +2201,12 @@
       liveCtl.setPlayheadX(px, r.width);
       return;
     }
+    if (nearLiveTrail(px, r.width)) {
+      specTrailDrag = true;
+      specCanvas.style.cursor = "ew-resize";
+      try { specCanvas.setPointerCapture(e.pointerId); } catch (_) {}
+      return;
+    }
     var hit = R7.specBandHitTest(py, r.height, U.uFlo.value, U.uFhi.value, specMaxHz(), 7);
     if (hit) {
       specBandDrag = {
@@ -2227,6 +2242,10 @@
       liveCtl.setPlayheadX(e.clientX - r.left, r.width);
       return;
     }
+    if (specTrailDrag) {
+      liveCtl.setTrailX(e.clientX - r.left, r.width);
+      return;
+    }
     if (specBandDrag) {
       var minHz = +$("flo").min || 100;
       var maxHz = +$("fhi").max || specMaxHz();
@@ -2250,7 +2269,7 @@
       drawSpecStrip();
       return;
     }
-    if (nearLivePlayhead(e.clientX - r.left, r.width)) {
+    if (nearLivePlayhead(e.clientX - r.left, r.width) || nearLiveTrail(e.clientX - r.left, r.width)) {
       specHoverHandle = null;
       specCanvas.style.cursor = "ew-resize";
       return;
@@ -2274,6 +2293,7 @@
 
   specCanvas.addEventListener("pointercancel", function () {
     specPlayDrag = false;
+    specTrailDrag = false;
     if (specBandDrag) {
       specBandDrag = null;
       specHoverHandle = null;
@@ -2287,8 +2307,9 @@
   });
 
   specCanvas.addEventListener("pointerup", function () {
-    if (specPlayDrag) {
+    if (specPlayDrag || specTrailDrag) {
       specPlayDrag = false;
+      specTrailDrag = false;
       specCanvas.style.cursor = "crosshair";
       return;
     }
