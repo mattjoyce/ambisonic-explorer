@@ -3,6 +3,7 @@
 
   var MAX_PTS = 16000;
   var SPEC_COLS = 600; // 30 seconds at 20 fps
+  var GAP_COLOR = "#2a2233"; // waterfall columns for which no frame was drawn
 
   // Build 256-entry RGB lookup matching internal/ambi/spec.go's dark-navy -> teal -> amber -> cream palette.
   var PALETTE = (function () {
@@ -83,7 +84,7 @@
           if (!self.active) return;
           reader.read().then(function (res) {
             if (!self.active || res.done) {
-              if (self.active) self.stop("Live audio stream ended.");
+              if (self.active) self.stop("The live audio stream ended. Press Monitor to reconnect.", true);
               return;
             }
             var chunk = res.value;
@@ -110,7 +111,14 @@
               }
               var now = self.ctx.currentTime;
               // Keep jitter buffer tight (~110 ms), reset if stalled or drifted far ahead.
-              if (self.nextTime < now + 0.02 || self.nextTime > now + 0.45) {
+              if (self.nextTime > now + 0.45) {
+                // Far ahead: drop what is queued, or the re-anchored audio
+                // would play over it.
+                while (self.sources.length > 0) {
+                  try { self.sources.pop().stop(); } catch (_) {}
+                }
+                self.nextTime = now + 0.11;
+              } else if (self.nextTime < now + 0.02) {
                 self.nextTime = now + 0.11;
               }
               var src = self.ctx.createBufferSource();
@@ -127,7 +135,7 @@
             pump();
           }).catch(function (err) {
             if (self.active && err && err.name !== "AbortError") {
-              self.stop("Monitor stopped: " + err.message);
+              self.stop("Monitor stopped: " + err.message + ". Press Monitor to reconnect.", true);
             }
           });
         }
@@ -135,12 +143,12 @@
       })
       .catch(function (err) {
         if (self.active && err && err.name !== "AbortError") {
-          self.stop("Monitor failed: " + err.message);
+          self.stop("Monitor could not start: " + err.message + ". Check that ambix live is running.", true);
         }
       });
   };
 
-  LiveAudioMonitor.prototype.stop = function (msg) {
+  LiveAudioMonitor.prototype.stop = function (msg, failed) {
     this.active = false;
     if (this.abortCtl) {
       try { this.abortCtl.abort(); } catch (_) {}
@@ -151,7 +159,7 @@
       try { s.stop(); } catch (_) {}
     }
     this.nextTime = 0;
-    this.onState("off", msg || "");
+    this.onState(failed ? "error" : "off", msg || "");
   };
 
   LiveAudioMonitor.prototype.bufferedMs = function () {
@@ -175,6 +183,16 @@
     // How far behind NOW the playhead sits, in seconds. 0 follows the newest
     // frame; dragging the playhead left looks back through the buffered history.
     var viewAgoS = 0;
+    // Whether the picture is current: "live", "stalled" (connected, but no
+    // frames), "disconnected" (no connection to ambix) or "ended" (ambix says
+    // capture stopped). Anything but "live" is shown, never left looking live.
+    var link = "live";
+    var linkMsg = "";
+    var lastFrameAt = 0;
+    var lastEvT = -1;    // ev.t of the newest frame, to notice a restarted session
+    var lastColT = null; // ev.t of the newest waterfall column, to draw gaps
+    var statusFetch = false;
+    var gapCols = 0;     // waterfall columns drawn as "no data" so far
     var framesReceived = 0;
     var writeIdx = 0;
     var filledPts = 0;
@@ -208,6 +226,7 @@
     wfCtx.fillStyle = "#0a0f14";
     wfCtx.fillRect(0, 0, SPEC_COLS, specBins);
     var colImg = wfCtx.createImageData(1, specBins);
+    var poolCanvas = null;
 
     // Peak hold for dominant bearing HUD (~0.7s hold so claps are readable).
     var domHold = null;
@@ -215,7 +234,6 @@
     // playhead can show the bearing of its own moment rather than of NOW.
     var domHist = [];
     var domHoldUntil = 0;
-    var meterHold = [-120, -120, -120, -120];
     var latestRMS = [-120, -120, -120, -120];
     var latestPeak = [-120, -120, -120, -120];
 
@@ -283,6 +301,7 @@
       domHold = null;
       domHoldUntil = 0;
       domHist.length = 0;
+      lastColT = null;
       updateDomHUD();
       drawWaterfall();
     }
@@ -321,6 +340,19 @@
         d[y * 4 + 3] = 255;
       }
       wfCtx.putImageData(colImg, SPEC_COLS - 1, 0);
+    }
+
+    // appendGap scrolls the waterfall by n columns of a flat "no data" colour,
+    // so time on the strip stays true when frames were not drawn: while
+    // frozen, while disconnected, or when the server dropped them.
+    function appendGap(n) {
+      n = Math.min(n, SPEC_COLS);
+      gapCols += n;
+      if (n < SPEC_COLS) {
+        wfCtx.drawImage(wfCanvas, n, 0, SPEC_COLS - n, specBins, 0, 0, SPEC_COLS - n, specBins);
+      }
+      wfCtx.fillStyle = GAP_COLOR;
+      wfCtx.fillRect(SPEC_COLS - n, 0, n, specBins);
     }
 
     function specWindowSec() {
@@ -397,7 +429,22 @@
       var gutterW = Math.min(Math.round(w * 0.16), Math.round(74 * dpr));
       var xNow = Math.max(40 * dpr, w - gutterW);
 
-      x.drawImage(wfCanvas, 0, 0, SPEC_COLS, specBins, 0, 0, xNow, h);
+      if (h < specBins) {
+        // Fewer pixels than frequency rows: average rows down first, or
+        // nearest-neighbour scaling skips some and a narrow tone can vanish.
+        if (!poolCanvas) poolCanvas = document.createElement("canvas");
+        if (poolCanvas.width !== SPEC_COLS || poolCanvas.height !== h) {
+          poolCanvas.width = SPEC_COLS;
+          poolCanvas.height = h;
+        }
+        var pc = poolCanvas.getContext("2d");
+        pc.imageSmoothingEnabled = true;
+        pc.imageSmoothingQuality = "high";
+        pc.drawImage(wfCanvas, 0, 0, SPEC_COLS, specBins, 0, 0, SPEC_COLS, h);
+        x.drawImage(poolCanvas, 0, 0, SPEC_COLS, h, 0, 0, xNow, h);
+      } else {
+        x.drawImage(wfCanvas, 0, 0, SPEC_COLS, specBins, 0, 0, xNow, h);
+      }
 
       // Dark instrument gutter to the right of the playhead.
       x.fillStyle = "#0d161f";
@@ -409,10 +456,13 @@
       // The playhead sits at NOW unless it has been dragged back.
       var xPlay = Math.round(xNow * (1 - viewAgoS / specWindowS));
       var xTrail = Math.max(0, xPlay - xNow * trailFrac);
-      var accent = frozen ? "#ffcf5c" : "#5ce09e";
-      var accentSoft = frozen ? "rgba(255,207,92,0.07)" : "rgba(92,224,158,0.07)";
-      var accentLine = frozen ? "rgba(255,207,92,0.50)" : "rgba(92,224,158,0.50)";
-      var accentBar = frozen ? "rgba(255,207,92,0.55)" : "rgba(92,224,158,0.55)";
+      // Green while live, amber while frozen, grey when the picture is not current.
+      var down = link !== "live";
+      var rgb = down ? "132,151,166" : (frozen ? "255,207,92" : "92,224,158");
+      var accent = "rgb(" + rgb + ")";
+      var accentSoft = "rgba(" + rgb + ",0.07)";
+      var accentLine = "rgba(" + rgb + ",0.50)";
+      var accentBar = "rgba(" + rgb + ",0.55)";
 
       // Draw active pitch filter lines (same cyan guide as file mode) across waterfall [0..xNow].
       var flo = hooks.getFlo();
@@ -496,7 +546,7 @@
         x.strokeStyle = accentLine;
         x.lineWidth = Math.max(1, dpr);
         x.strokeRect(tBoxX + 0.5, tBoxY + 0.5, tBoxW - 1, tBoxH - 1);
-        x.fillStyle = frozen ? "rgba(255,243,209,0.85)" : "rgba(200,255,227,0.85)";
+        x.fillStyle = down ? "rgba(223,232,238,0.85)" : (frozen ? "rgba(255,243,209,0.85)" : "rgba(200,255,227,0.85)");
         x.textAlign = "left";
         x.textBaseline = "middle";
         x.fillText(trailLbl, tBoxX + pillPadX, tBoxY + tBoxH * 0.5 + 0.5 * dpr);
@@ -504,9 +554,9 @@
 
       // Playhead: a thin line the spectrogram still shows through, with solid
       // carets top and bottom so it is easy to find and grab.
-      x.fillStyle = frozen ? "rgba(255,207,92,0.10)" : "rgba(92,224,158,0.10)";
+      x.fillStyle = "rgba(" + rgb + ",0.10)";
       x.fillRect(xPlay - 4 * dpr, 0, 8 * dpr, h);
-      x.strokeStyle = frozen ? "rgba(255,207,92,0.55)" : "rgba(92,224,158,0.55)";
+      x.strokeStyle = accentBar;
       x.lineWidth = 2 * dpr;
       x.beginPath();
       x.moveTo(xPlay, 0);
@@ -555,11 +605,12 @@
       x.beginPath();
       x.arc(xNow + 11 * dpr, gMidY, 3.2 * dpr, 0, Math.PI * 2);
       x.fill();
-      x.fillStyle = frozen ? "#fff3d1" : "#e8fff3";
+      x.fillStyle = down ? "#dfe8ee" : (frozen ? "#fff3d1" : "#e8fff3");
       x.font = "700 " + Math.round(10.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
       x.textAlign = "left";
       x.textBaseline = "middle";
-      var nowLbl = viewAgoS > 0 ? ("-" + viewAgoS.toFixed(1) + "s") : (frozen ? "PAUSED" : "NOW");
+      var LINK_LABEL = { stalled: "STALLED", disconnected: "NO LINK", ended: "STOPPED" };
+      var nowLbl = down ? LINK_LABEL[link] : (viewAgoS > 0 ? ("-" + viewAgoS.toFixed(1) + "s") : (frozen ? "PAUSED" : "NOW"));
       x.fillText(nowLbl, xNow + 18 * dpr, gMidY + 0.5 * dpr);
 
       x.font = Math.round(9 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
@@ -600,8 +651,6 @@
         if (lbl) lbl.textContent = tracks[ch];
         var pDB = latestPeak[ch];
         var rDB = latestRMS[ch];
-        if (pDB > meterHold[ch]) meterHold[ch] = pDB;
-        else meterHold[ch] = Math.max(pDB, meterHold[ch] - 1.5);
         var pct = Math.max(0, Math.min(100, ((rDB + 66) / 66) * 100));
         var bar = $("liveChBar" + ch);
         if (bar) {
@@ -622,6 +671,14 @@
       var el = $("liveDom");
       if (!el) return;
       // Dragged back, the readout describes the playhead's moment and says so.
+      if (link !== "live") {
+        el.textContent = "";
+        var off = document.createElement("span");
+        off.style.color = "var(--dim)";
+        off.textContent = "No live signal";
+        el.appendChild(off);
+        return;
+      }
       var back = viewAgoS > 0;
       var dom = back ? domAtPlayhead() : ((domHold && performance.now() <= domHoldUntil) ? domHold : null);
       var when = back ? (viewAgoS.toFixed(1) + " s ago · ") : "";
@@ -680,13 +737,65 @@
           recMsg.textContent = "";
         }
       }
-      if (st.error) {
-        hooks.showStatus("error", "Live capture error: " + st.error);
-      } else {
-        hooks.showStatus("ready", "");
-      }
+      if (st.ended) setLink("ended", st.error || "Live capture stopped. Run 'ambix live' again.");
+      applyServerGates(st);
+      renderAlert();
       updateLatencyUI(true);
       updateMetersUI(latestRMS, latestPeak);
+    }
+
+    // renderAlert shows the most serious thing the user should know: a broken
+    // link first, then whatever the server is warning about.
+    function renderAlert() {
+      if (link !== "live") hooks.showStatus("error", linkMsg);
+      else if (status && status.error) hooks.showStatus("error", status.error);
+      else hooks.showStatus("ready", "");
+    }
+
+    // setLink changes whether the picture is current and makes the page say so.
+    function setLink(next, msg) {
+      if (link === "ended" && next !== "ended") return; // ended is final for this session
+      if (link === next && linkMsg === (msg || "")) return;
+      link = next;
+      linkMsg = msg || "";
+      var badge = $("liveBadgeTxt");
+      var BADGE = { live: "LIVE INPUT", stalled: "STALLED", disconnected: "DISCONNECTED", ended: "STOPPED" };
+      if (badge) badge.textContent = BADGE[next];
+      if ($("liveBar")) $("liveBar").classList.toggle("down", next !== "live");
+      if (next !== "live") {
+        // Readouts that would otherwise keep their last value and look current.
+        domHold = null;
+        latestRMS = [-120, -120, -120, -120];
+        latestPeak = [-120, -120, -120, -120];
+        updateMetersUI(latestRMS, latestPeak);
+      }
+      renderAlert();
+      updateDomHUD();
+      drawWaterfall();
+    }
+
+    // applyServerGates stops the sliders promising more than the server sends:
+    // live analysis discards points below these floors before the page sees them.
+    function applyServerGates(st) {
+      var gates = [["minSnr", st.snr_db], ["minDir", st.min_direct], ["flo", st.min_hz], ["fhi", st.min_hz]];
+      var changed = false;
+      for (var i = 0; i < gates.length; i++) {
+        var el = $(gates[i][0]), floor = gates[i][1];
+        if (!el || typeof floor !== "number" || !(floor > 0)) continue;
+        if (+el.min !== floor) { el.min = String(floor); changed = true; }
+        if (+el.value < floor) { el.value = String(floor); changed = true; }
+      }
+      if (changed && hooks.syncFilters) hooks.syncFilters();
+    }
+
+    function refreshStatus() {
+      if (statusFetch) return;
+      statusFetch = true;
+      fetch("/api/live/status", { cache: "no-store" })
+        .then(function (r) { return r.json(); })
+        .then(function (st) { if (st && st.active) updateStatusUI(st); })
+        .catch(function () {})
+        .then(function () { statusFetch = false; });
     }
 
     function pushConfig(patch) {
@@ -699,8 +808,19 @@
         .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); })
         .then(function (res) {
           if (res.ok) updateStatusUI(res.body);
+          else hooks.showStatus("error", "ambix refused a live setting: " + (res.body.error || "unknown error"));
         })
-        .catch(function () {});
+        .catch(function () {
+          setLink("disconnected", "A setting could not be sent: ambix is not answering. Check that 'ambix live' is still running.");
+        });
+    }
+
+    // nudgePlayhead moves the playhead by sec (negative looks further back).
+    function nudgePlayhead(sec) {
+      viewAgoS = Math.max(0, Math.min(specWindowSec(), viewAgoS - sec));
+      hooks.setLiveNow(liveTimeS - viewAgoS);
+      updateDomHUD();
+      drawWaterfall();
     }
 
     function bindControls() {
@@ -751,7 +871,13 @@
                 }
               }
             })
-            .catch(function () {});
+            .catch(function () {
+              var recMsg = $("liveRecMsg");
+              if (recMsg) {
+                recMsg.className = "miniMsg err";
+                recMsg.textContent = "Record did not reach ambix. Check that 'ambix live' is still running.";
+              }
+            });
         };
       }
     }
@@ -767,6 +893,11 @@
       colImg = wfCtx.createImageData(1, specBins);
 
       document.body.classList.add("live-mode");
+      // File mode's "spectrogram off" preference must not hide the live waterfall.
+      if ($("specWrap")) $("specWrap").classList.remove("hidden");
+      // The band-pass option is a file-mode feature; live audio has no such filter.
+      var matchRow = $("audMatchPitch") ? $("audMatchPitch").closest("label") : null;
+      if (matchRow) matchRow.style.display = "none";
       if ($("liveBar")) $("liveBar").hidden = false;
       if ($("tools")) $("tools").style.display = "none";
       if ($("strip")) $("strip").style.display = "none";
@@ -791,6 +922,24 @@
 
       if (es) es.close();
       es = new EventSource("/api/live/events");
+      lastFrameAt = performance.now();
+      es.onopen = function () {
+        // A fresh connection, perhaps to a restarted ambix: make its listening
+        // settings match what this page shows.
+        if (hooks.pushListenConfig) hooks.pushListenConfig();
+      };
+      es.onerror = function () {
+        if (es.readyState === 2) {
+          setLink("disconnected", "The connection to ambix closed. Check that 'ambix live' is running, then reload this page.");
+        } else {
+          setLink("disconnected", "Lost the connection to ambix; trying again. If 'ambix live' was stopped, start it and reload this page.");
+        }
+      };
+      setInterval(function () {
+        if (link === "ended" || es.readyState !== 1) return;
+        var quietS = (performance.now() - lastFrameAt) / 1000;
+        if (quietS > 1.5) setLink("stalled", "No frames from ambix for " + quietS.toFixed(0) + " s. The picture below is not current.");
+      }, 500);
       es.addEventListener("status", function (e) {
         try {
           updateStatusUI(JSON.parse(e.data));
@@ -800,6 +949,17 @@
         var ev;
         try { ev = JSON.parse(e.data); } catch (_) { return; }
         framesReceived++;
+        lastFrameAt = performance.now();
+        setLink("live", "");
+        if (lastEvT >= 0 && ev.t < lastEvT - 1) {
+          // Time went backwards: ambix was restarted. The old session's dots
+          // must not come back to life on the new session's clock.
+          clearBuffers();
+          viewAgoS = 0;
+        }
+        lastEvT = ev.t;
+        if (status && status.recording && status.recording.active && !ev.rec_active) refreshStatus();
+        if (hooks.setAppliedGain && typeof ev.applied_gain_db === "number") hooks.setAppliedGain(ev.applied_gain_db);
         if (typeof ev.dsp_delay_ms === "number" && ev.dsp_delay_ms > 0) dspDelayMs = ev.dsp_delay_ms;
         if (typeof ev.capture_extra_ms === "number" && ev.capture_extra_ms >= 0) captureExtraMs = ev.capture_extra_ms;
         if (typeof ev.proc_ms === "number" && ev.proc_ms >= 0) procMs = ev.proc_ms;
@@ -842,6 +1002,11 @@
 
         var col = decodeBase64Bytes(ev.spec);
         if (col) {
+          if (lastColT !== null) {
+            var missed = Math.round((ev.t - lastColT) / (hopMs / 1000)) - 1;
+            if (missed > 0) appendGap(missed);
+          }
+          lastColT = ev.t;
           appendSpecColumn(col);
           drawWaterfall();
         }
@@ -856,11 +1021,14 @@
       stripGeometry: stripGeometry,
       setPlayheadX: setPlayheadX,
       setTrailX: setTrailX,
+      nudgePlayhead: nudgePlayhead,
       updateDomHUD: updateDomHUD,
       state: function () {
         return {
           active: active,
           frozen: frozen,
+          link: link,
+          gapCols: gapCols,
           viewAgoS: viewAgoS,
           domText: $("liveDom") ? $("liveDom").textContent : "",
           framesReceived: framesReceived,

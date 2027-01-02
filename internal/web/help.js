@@ -16,16 +16,16 @@
     liveDom: { d: "Bearing of the strongest direct sound right now.",
       x: "Held for about 0.7 s so a clap stays readable. Left and right are from the mic's front; “el” is elevation above (+) or below (−) the horizon." },
     liveLayout: { q: true, d: "How the four input channels are arranged.",
-      x: "A-format is the four raw capsules of a Zoom H3-VR standing upright (front-left-up, front-right-down, back-left-down, back-right-up). B-format is already converted to W, X, Y, Z: AmbiX orders them W Y Z X, FuMa orders them W X Y Z. The wrong choice gives wrong bearings, not an error." },
-    liveMonBtn: { d: "Listen to the mic live, steered the way the Listen box is set.",
+      x: "A-format is the four raw capsules of a Zoom H3-VR standing upright (front-left-up, front-right-down, back-left-down, back-right-up). B-format is already converted to W, X, Y, Z: AmbiX orders them W Y Z X, FuMa orders them W X Y Z. The wrong choice gives wrong bearings, not an error. Only the A-format setting has been checked against a real recording." },
+    liveMonBtn: { d: "Listen to the mic live through the Listen box's settings.",
       x: "Use headphones: speakers feed back into the mic. The monitor always plays NOW, even when the playhead is dragged back." },
     liveFreezeBtn: { d: "Hold the picture still so you can study it.",
       x: "New sound is not drawn while frozen, and is not kept: on Resume the view picks up from the present. Recording to WAV carries on regardless." },
     liveClearBtn: { d: "Wipe the dots and the waterfall and start the picture again." },
     liveRecBtn: { d: "Record the raw four channels to a 24-bit WAV file.",
-      x: "The file can be opened later in ambix for the full analysis, tracker and markers." },
-    liveChLbl0: { d: "Input level of each of the four channels.",
-      x: "All four should move together for a sound in the room. One bar stuck low usually means the wrong mic format or a capsule problem; bars hitting the top mean the input is clipping." },
+      x: "It never overwrites an existing file, and stops at 4 GB (about two hours at 48 kHz). The file does not record which mic format was selected, so to open it later run ambix with --layout (for the H3-VR: --layout h3vr-a-upright)." },
+    liveChLbl0: { d: "Input level of each of the four channels, before any conversion.",
+      x: "With the H3-VR's raw capsules, all four should move together for a sound in the room; one bar stuck low points to a cable or capsule problem. A bar turns red when that channel is within 1 dB of clipping." },
 
     // Listen
     audOmni: { d: "Hear everything equally, from all directions (the W channel)." },
@@ -34,15 +34,15 @@
     audStereoN: { d: "Stereo from two virtual mics pointing 45° left and right.",
       x: "A narrower image that favours what is in front." },
     audBeam: { q: true, d: "Listen toward one direction with a virtual microphone.",
-      x: "Click the sphere to aim it. A first-order beam leans toward a direction: sounds from there are about 6 dB stronger, but everything else is still audible. It does not isolate a source." },
+      x: "Click the sphere to aim it. A first-order beam leans toward a direction: at best about 6 dB more of what is there than of everything else. It does not isolate a source." },
     audPattern: { q: true, d: "Shape of the virtual microphone.",
-      x: "0.25 is hypercardioid: the tightest front, with a small lobe behind. 0.5 is cardioid: heart-shaped, silent directly behind. 1 is omni: no direction at all. Only used in Beam mode." },
+      x: "0.25 is hypercardioid: the tightest front, but with a lobe behind (measured 5 dB front-to-back here). 0.5 is cardioid: heart-shaped, quietest directly behind (13 dB). 1 is omni: no direction at all. Only used in Beam mode." },
     audHp: { q: true, d: "Cut the sound below this frequency when listening.",
       x: "Wind and handling noise are huge below about 150 Hz and hide everything else. This changes what you hear, not the dots." },
     audMatchPitch: { d: "Listen only to the pitch range the dots are filtered to.",
-      x: "Band-passes the audio between Lowest and Highest pitch shown, so you hear what you are looking at." },
+      x: "Band-passes the audio between Lowest and Highest pitch shown, so you hear what you are looking at. Recordings only; not available live." },
     audGain: { q: true, d: "Playback volume.",
-      x: "Field recordings are quiet. Auto raises each stretch to a comfortable level, so loudness between stretches is not comparable; switch to manual when you need to compare." },
+      x: "Field recordings are quiet, so Auto raises the level: by one amount for a whole recording, or continuously when live, where loudness from moment to moment is then not comparable. Switch to manual when you need to compare." },
 
     // Filters on what is drawn
     win: { q: true, d: "How many seconds of dots stay on the sphere.",
@@ -54,7 +54,7 @@
     minLvl: { q: true, d: "Hide dots quieter than this level.",
       x: "Level is in dB on the recording's own scale; it is not calibrated to real sound pressure. Use it to drop faint clutter." },
     minSnr: { q: true, d: "Hide dots that do not stand out from the background.",
-      x: "SNR is how many dB a frequency is above its usual (median) level in this recording. A steady hum has a high level but a low SNR; a bird call over it has a high SNR." },
+      x: "SNR is how many dB a frequency is above its usual (median) level: over the whole recording, or over the last 6 seconds when live. A steady hum has a high level but a low SNR; a bird call over it has a high SNR. Live, a sound that holds steady for several seconds becomes the background and loses its dots; the slider also cannot go below what the live analysis keeps." },
     minDir: { q: true, d: "Hide dots whose sound did not come from one clear direction.",
       x: "Directness runs from 0 (diffuse: arriving from everywhere, like reverberation or wind) to 1 (a single clean wavefront). In the reference recording about a tenth of the sound was above 0.7." },
     mSphere: { d: "Draw every dot at the same distance: direction only.",
@@ -66,8 +66,8 @@
     spin: { d: "Rotate the view slowly so depth is easier to see." },
 
     // Re-analysis settings
-    cfgFlo: { d: "Lowest frequency the analysis looks at. Changing it re-runs the analysis." },
-    cfgFhi: { d: "Highest frequency the analysis looks at. Changing it re-runs the analysis." },
+    cfgFlo: { d: "Lowest frequency the analysis looks at. Takes effect when you press Re-analyse." },
+    cfgFhi: { d: "Highest frequency the analysis looks at. Takes effect when you press Re-analyse." },
     cfgSnr: { d: "How far above its usual level a frequency must be to become a dot.",
       x: "10 dB worked on the reference recording. Lower gives more dots and more clutter." },
     cfgDir: { d: "Minimum directness for a sound to become a dot.",
@@ -229,7 +229,10 @@
       if (pinnedBy && e.target !== pinnedBy && !tip.contains(e.target)) unpin();
     });
     document.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && pinnedBy) unpin();
+      if (e.key === "Escape" && pinnedBy) {
+        unpin();
+        e.stopPropagation(); // or the same key would also clear the time span
+      }
     });
   }
 

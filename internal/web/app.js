@@ -537,8 +537,10 @@
     var lo = U.uFlo.value, hi = U.uFhi.value;
     var minL = U.uMinL.value, minS = U.uMinSnr.value, minD = U.uMinDir.value;
     var sx = 0, sy = 0, sz = 0, n = 0, shown = 0, lowConfShown = 0;
+    var meanS = Math.min(3, w); // seconds the mean bearing is taken over
     if (liveCtl && liveCtl.isActive()) {
       var recentW = Math.min(2, w);
+      meanS = recentW;
       for (var li = 0; li < N; li++) {
         var age = now - T[li];
         if (age < 0 || age > w) continue;
@@ -585,12 +587,12 @@
       bearing.visible = true;
       var azd = Math.atan2(sy, sx) * 180 / Math.PI;
       var eld = Math.asin(Math.max(-1, Math.min(1, sz))) * 180 / Math.PI;
-      txt += "<br><span>last 3 s, mean bearing</span> " + (azd >= 0 ? "left " : "right ") + Math.abs(azd).toFixed(0) + "°" + fmtCompassSuffix(azd)
+      txt += "<br><span>last " + meanS + " s, mean bearing</span> " + (azd >= 0 ? "left " : "right ") + Math.abs(azd).toFixed(0) + "°" + fmtCompassSuffix(azd)
           + "<br><span>elevation</span> " + eld.toFixed(0) + "° <span>(" + n + " dots)</span>";
     } else {
       lastMeanBearing = null;
       bearing.visible = false;
-      txt += "<br><span>last 3 s: too few dots for a bearing</span>";
+      txt += "<br><span>last " + meanS + " s: too few dots for a bearing</span>";
     }
     $("read").innerHTML = txt;
   }
@@ -626,7 +628,8 @@
   function sync() {
     var w = winSeconds(+$("win").value);
     U.uWin.value = w;
-    $("winv").textContent = w >= DUR ? "whole recording" : (w < 60 ? w + " s" : (w / 60).toFixed(1) + " min");
+    var isLiveNow = Boolean(liveCtl && liveCtl.isActive());
+    $("winv").textContent = (w >= DUR && !isLiveNow) ? "whole recording" : (w < 60 ? w + " s" : (w / 60).toFixed(1) + " min");
 
     var lo = +$("flo").value, hi = +$("fhi").value;
     if (lo > hi) { var tmp = lo; lo = hi; hi = tmp; }
@@ -1340,6 +1343,18 @@
       return;
     }
     if (modalOpen) return;
+    if (liveCtl && liveCtl.isActive()) {
+      // Live mode has no transport: the arrows move the look-back playhead,
+      // and the file-mode keys (play, loop, marker) do nothing.
+      var inField = /^(input|select|textarea)$/i.test((e.target && e.target.tagName) || "");
+      if (!inField && (e.code === "ArrowRight" || e.code === "ArrowLeft")) {
+        e.preventDefault();
+        liveCtl.nudgePlayhead(e.code === "ArrowRight" ? prefs.nudgeS : -prefs.nudgeS);
+      } else if (e.code === "Space" && !inField && !/^button$/i.test((e.target && e.target.tagName) || "")) {
+        e.preventDefault();
+      }
+      return;
+    }
 
     var target = e.target;
     var tag = (target && target.tagName ? target.tagName : "").toLowerCase();
@@ -1691,6 +1706,9 @@
             getFhi: function () { return U.uFhi.value; },
             getWin: function () { return U.uWin.value; },
             getDragBox: function () { return specDragBox; },
+            pushListenConfig: function () { pushAudioParams(false); },
+            setAppliedGain: function (db) { audioAppliedGainDB = db; },
+            syncFilters: function () { sync(); },
             isSwapped: function () { return flip < 0; },
             showStatus: showStatus
           });
@@ -2190,7 +2208,7 @@
   }
 
   specCanvas.addEventListener("pointerdown", function (e) {
-    if (specMode === "off" || e.button !== 0) return;
+    if ((specMode === "off" && !(liveCtl && liveCtl.isActive())) || e.button !== 0) return;
     var r = specCanvas.getBoundingClientRect();
     var px = e.clientX - r.left;
     var py = e.clientY - r.top;
@@ -2235,7 +2253,7 @@
   });
 
   specCanvas.addEventListener("pointermove", function (e) {
-    if (specMode === "off") return;
+    if (specMode === "off" && !(liveCtl && liveCtl.isActive())) return;
     var r = specCanvas.getBoundingClientRect();
     var py = Math.max(0, Math.min(r.height, e.clientY - r.top));
     if (specPlayDrag) {
@@ -2478,6 +2496,27 @@
     return "m-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 6);
   }
 
+  // meanBearingOver returns the level-weighted mean bearing (mic-relative) of
+  // the dots between t0 and t1 that pass the current filters, or null if there
+  // are fewer than 8: the same rule as the readout's mean bearing.
+  function meanBearingOver(t0, t1) {
+    var lo = U.uFlo.value, hi = U.uFhi.value;
+    var minL = U.uMinL.value, minS = U.uMinSnr.value, minD = U.uMinDir.value;
+    var sx = 0, sy = 0, sz = 0, n = 0;
+    for (var i = lower(t0), b = lower(t1 + 0.05); i < b; i++) {
+      if (F[i] < lo || F[i] > hi || L[i] < minL || S[i] < minS || D[i] < minD) continue;
+      var wgt = Math.pow(10, L[i] / 20);
+      sx += P[i * 3] * wgt; sy += P[i * 3 + 1] * wgt; sz += P[i * 3 + 2] * wgt;
+      n++;
+    }
+    if (n < 8) return null;
+    var len = Math.hypot(sx, sy, sz) || 1;
+    return {
+      az: Math.atan2(sy / len, sx / len) * 180 / Math.PI,
+      el: Math.asin(Math.max(-1, Math.min(1, sz / len))) * 180 / Math.PI
+    };
+  }
+
   function dropMarker() {
     if (!sessionID) return;
     var lo = +$("flo").value, hi = +$("fhi").value;
@@ -2486,9 +2525,16 @@
     if (audioMode === "beam") {
       az = Math.round(beamAz * 10) / 10;
       el = Math.round(beamEl * 10) / 10;
-    } else if (lastMeanBearing) {
-      az = Math.round(lastMeanBearing.az * 10) / 10;
-      el = Math.round(lastMeanBearing.el * 10) / 10;
+    } else {
+      // A span marker's bearing must come from inside its span, not from the
+      // three seconds before the playhead.
+      var mb = (selectedSpan && selectedSpan.t1 > selectedSpan.t0)
+        ? meanBearingOver(selectedSpan.t0, selectedSpan.t1)
+        : lastMeanBearing;
+      if (mb) {
+        az = Math.round(mb.az * 10) / 10;
+        el = Math.round(mb.el * 10) / 10;
+      }
     }
     var mk = {
       id: makeMarkerID(),

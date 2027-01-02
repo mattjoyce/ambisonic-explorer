@@ -567,3 +567,77 @@ way back reads 10 s (±0.6), the playhead stays at NOW, and dragging back restor
 
 **Not checked.** Matt's screen and the real mic. With the trail at its 1 s minimum the tail is about 45 px from
 the playhead, so the two grab zones do not overlap; not tested on a narrow window.
+
+## 2 January 2027: R9 (live mode) reviewed and fixed
+
+**Why.** Matt: "review it, let's make it good." Live mode (about 5,900 lines since `r8`, built by another agent and
+extended by me on 2 January) had no cards, review or decisions. It is now rung R9, with seven cards.
+
+**Review.** Two Fable reviewers, Hickey × Armstrong (Luminaries, After pass), on `r8..1078e84`: one on the Go side,
+one on the browser side. Go verdict: **fail** ("when ffmpeg dies or stalls, or the process is killed mid-recording,
+the user is told nothing"). Browser verdict: **concerns** ("the page has no notion of the stream or the recording
+having stopped", plus a sign-convention mismatch).
+
+**Go findings (12) and what was done** (`2191e26` and the commit after it).
+1. Capture ending or stalling was silent. **Fixed:** explicit ended state with reason on status, events and stderr;
+   3 s stall warning that clears; record start refused after the end.
+2. The stderr reader died after about six minutes (ffmpeg's progress lines end in `\r`). **Fixed:** `-nostats`, and
+   a reader that splits on `\r` and `\n`, cuts long lines and cannot stop.
+3. A recording was not a valid WAV after a crash. **Fixed:** header rewritten each second; SIGHUP handled; a failed
+   finish is reported.
+4. Live record could truncate the source recording with `force`. **Fixed:** `force` removed; always exclusive
+   create.
+5. One goroutine read, wrote, rendered, analysed and published. **Fixed:** a reader goroutine and a 2 s queue with
+   an overrun count.
+6. One non-finite sample killed the stream on B-format layouts. **Fixed:** samples cleaned at the session boundary;
+   an unencodable frame is reported.
+7. The recorder could stop silently or report a false error. **Fixed:** status broadcast on failure; no error if the
+   user stopped it first; the loser of a concurrent start removes its file; the 4 GB message says what to do.
+8. `--device` could not work on Linux. **Fixed** (not run on Linux).
+9. `cmd.Wait` ran while pipes were being read. **Fixed:** Wait follows the end of stderr.
+10. Errors did not say what to do; auto-pick matched "zoom". **Fixed.**
+11. Tests: no `t.Parallel()`, no stereo/swap sign test, no failure paths. **Fixed:** 9 new tests.
+12. No decisions or lab notes; live defaults outside Ashlar. **Recorded** in `docs/decisions.md`; Ashlar deferred.
+
+**Browser findings (15) and what was done.**
+1. A stopped recording still showed as recording. **Fixed** (status refetched when a frame says it stopped).
+2. Stream death or stall was invisible. **Fixed:** badge turns to STALLED / DISCONNECTED / STOPPED, the playhead
+   goes grey, meters drop, the bearing line says "No live signal", the banner says what to do.
+3. Beam with swap on listened the opposite way. **Fixed** on the server; sign tests added.
+4. Listen panel and server disagreed after a reload. **Fixed:** the page pushes its listen settings on connect.
+5. Restarting `ambix live` replayed the old session's dots. **Fixed:** buffers cleared when time goes backwards.
+6. The waterfall counted frames, the sphere counted time. **Fixed:** missing frames are drawn as a gap.
+7. The "spectrogram off" preference removed the live waterfall. **Fixed.**
+8. The monitor could play re-anchored audio over queued audio. **Fixed**; monitor failures are shown as errors.
+9. Sliders read "all" below the server's floors. **Fixed:** slider minimums come from the status.
+10. File-mode keys acted in live mode. **Fixed:** arrows nudge the playhead; Space, L and M do nothing.
+11. False labels in live mode. **Fixed:** band-pass option hidden, "last 2 s", "30 s" not "whole recording", manual
+    gain starts from the applied gain.
+12. A span marker recorded a bearing from outside its span (file mode). **Fixed:** mean over the span.
+13. The browser check could test a stale binary and tested no direction. **Fixed:** it builds first, and checks
+    the bearing, a freeze gap and a killed server.
+14. Ten help entries were wrong or unsupported. **Fixed** as the reviewer specified. **Correction:** the earlier
+    note said 45 entries; there are 44.
+15. On a 1× display a third of the waterfall's rows were skipped. **Fixed:** rows averaged down first.
+    Not verified by pixel.
+
+**Measured (acceptance numbers).**
+- Full gate: **PASS** (`go test -race -shuffle` 72 s).
+- `scripts/verify_live_browser.mjs` (builds its own binary; ratios 1 and 2): **PASS**.
+  Bearing line over 7.5–8.5 s of the fixture: 8 readings RIGHT, mean −73° (fixture: −60°, tolerance 25°).
+  Playhead drag 15.0 s, click 6.0 s, box 3000–9000 Hz, trail 3 s ↔ 10 s, 1 s freeze → 20 gap columns,
+  ambix killed → DISCONNECTED with a banner.
+- `verify_r7_browser.mjs` (0 errors, 0 external requests), `test_r7_logic.mjs` 11/11, `test_player_logic.mjs` 7/7:
+  **PASS**.
+- Real H3-VR, new capture path: 53 frames in 3 s (17.7/s at 44.1 kHz), no error, no dropped blocks, clean stop on
+  Ctrl-C with no ffmpeg left behind. A second `ambix live` (Matt's, old binary) was running on the same mic.
+
+**Not checked.**
+- The fixes were not re-reviewed.
+- Unplugging the real mic mid-session; the tests use a scripted source that returns the error ffmpeg would.
+- Whether ffmpeg really stalls when its stderr pipe fills (finding 2); the fix removes the cause either way.
+- Linux and Windows live capture (read, not run). Safari and Firefox.
+- The audible result of the monitor fix (8) and the 1× row fix (15).
+- That the new sign tests fail on the old code (not run against it).
+- The mean live bearing is 13° from the file-mode figure; within tolerance, cause not looked into.
+- 34 help entries the reviewer did not reach, including the Tools drawer.

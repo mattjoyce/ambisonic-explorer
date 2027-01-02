@@ -997,3 +997,66 @@ already does on purpose.
 **Change it if** Matt finds himself chasing a sound with the playhead; then dragging should freeze, or pin.
 
 **The headphone monitor is not delayed**: it always plays NOW, whatever the playhead shows.
+
+## R9 (live mode) decisions, from the Fable Hickey × Armstrong review (2 January 2027)
+
+Live mode was built without cards or a review. These are the decisions the review of `r8..1078e84` forced into the
+open. "Go n" and "Web n" are the reviewers' finding numbers; the full list is in `lab-notes.md`.
+
+**When capture ends, keep serving and say why (Go 1).** If the mic is unplugged or ffmpeg dies, the session is
+marked ended, the reason goes to the page, the event stream and stderr, and the server stays up. *Options:* exit
+non-zero at once (crash-only, the simplest honest option the reviewer named); or supervise and restart ffmpeg when
+the mic returns. *Why:* the page is where Matt is looking, and a recording's "Saved …" line is still wanted on
+screen; restarting hides a fault that usually needs a hand on a cable. *Change it if* unattended long captures
+matter: then restart-with-backoff, built on the explicit ended state.
+
+**ffmpeg is a runtime requirement of live mode only (Go 12).** It replaces writing three platform audio-capture
+backends (CoreAudio, WASAPI, ALSA), which the standard library cannot do and which would need cgo or a dependency.
+File mode does not need it. `ambix live` without ffmpeg says so and how to install it (tested). *Change it if* a
+pure-Go capture library becomes worth asking Matt to add.
+
+**Live analysis defaults are outside Ashlar, for now (Go 12). Deferred.** SNR 4 dB, directness 0.40, band from
+250 Hz, a 6 s background median and the 150 Hz high-pass are constants in `ambi.DefaultLiveParams`; `ambix config`
+does not show them and `analysis.*` is ignored live. *Why deferred:* the right keys are not obvious (a `live.*`
+section, or reuse `analysis.*`), and the values were tuned by ear indoors, once. The page now shows these floors on
+its sliders so they are no longer hidden. *Decide with Matt* before live mode is used in the field.
+
+**A live recording never overwrites (Go 4).** The `force` option is gone. A live recording cannot know that a path
+is not a source recording, and "the source recording is never written to" outranks convenience.
+
+**A recording is valid on disk about once a second (Go 3).** The header is rewritten each second of audio, so a
+crash or closed terminal loses at most the last second. Costs one small write a second.
+
+**The beam's azimuth is always mic-relative; swap only turns the stereo image (Web 3).** This matches file mode and
+the stored-bearing rule above. The server used to add 180° when swapped, which aimed the null at the source.
+
+**Capture never waits for analysis (Go 5).** A reader goroutine fills a two-second queue; when it is full, blocks
+are dropped and counted (`dropped_blocks` in the status). *Known gap:* a dropped block is a silent gap in a
+recording and is not drawn on the waterfall; the count is in the status but not yet on the page.
+
+**The waterfall keeps true time (Web 6).** Frames not drawn (Freeze, a lost link, server-side drops of events)
+leave a flat "no data" band rather than closing up. Freeze still discards what arrives while frozen; that is now
+visible, not hidden. Buffering during Freeze is deferred.
+
+**The page's sliders cannot go below what live analysis keeps (Web 9).** Their minimums are set from the status.
+*Option not taken:* let the sliders drive the server thresholds; that changes what is analysed, not just what is
+drawn, and belongs with the Ashlar question above.
+
+**Deferred, with reasons.**
+- *One canvas for two modes* (Web, taste): it caused the retina bug and the "spectrogram off" bug, both now fixed
+  and tested. A separate live canvas is the clean fix; deferred because it moves a lot of working code.
+- *`pushConfig` sends one request per slider tick, uncoalesced* (Web, taste): harmless on loopback.
+- *Session lifecycle is still spread over `ctx`, `done`, `streamsDead` and `ended`* (Go, taste): `ended` made the
+  missing state explicit; folding the four into one value is a refactor for when supervision is added.
+- *`live.Source` is defined by its producer*, *duplicate subscribe code for events and audio*, *`--rate` and
+  `--device` silently ignored with `--from-file`*, *the `--layout` help text is built by trimming another
+  message* (Go, taste): small, recorded, not done.
+- *`/api/live/audio` is readable by any local process* (Go): same trust boundary as every other endpoint; the
+  server binds 127.0.0.1 only.
+- *A live recording carries no layout, clock or heading metadata* (Go, Web 14): the help text now says to pass
+  `--layout` when opening it. Writing `bext`/`iXML` is deferred.
+- *The browser check needs Chrome on macOS* (Web 13): unchanged.
+- *The drag targets have no visible handles* and *Freeze does not buffer* (known before the review): open.
+
+**Circle back.** "Live playhead drag is a fixed delay behind NOW" (2 January): **kept**; the bearing line and the
+arrow keys now follow it.

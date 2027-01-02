@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -65,5 +66,31 @@ func TestLiveCmdFromFileLifecycle(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("ambix live did not shut down cleanly after cancel")
+	}
+}
+
+// Live capture needs ffmpeg. Without it the command must say so and how to
+// get it, for the device list and for capture alike. Not parallel: it changes
+// PATH for the whole process.
+func TestLiveWithoutFFmpegSaysHowToGetIt(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	for _, args := range [][]string{
+		{"live", "--list-devices"},
+		{"live", "--no-browser", "--port", "0"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(args, env{
+			ctx:       t.Context(),
+			stdout:    &stdout,
+			stderr:    &stderr,
+			configDir: func() (string, error) { return t.TempDir(), nil },
+			cacheDir:  func() (string, error) { return t.TempDir(), nil },
+		})
+		if code != exitFailed {
+			t.Fatalf("%v: exit %d, want %d (stderr=%s)", args, code, exitFailed, stderr.String())
+		}
+		if msg := stderr.String(); !strings.Contains(msg, "ffmpeg is not installed") || !strings.Contains(msg, "install ffmpeg") {
+			t.Fatalf("%v: stderr should name ffmpeg and how to install it, got %q", args, msg)
+		}
 	}
 }

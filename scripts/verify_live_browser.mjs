@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -148,9 +148,64 @@ async function checkHelp(cdp, dpr) {
   console.log("  help ok: " + marks + " question marks, hover and pinned tips shown");
 }
 
+// checkBearing reads the dominant-bearing line as the looped fixture passes
+// 7.5 to 8.5 s, where the quadcopter is on the mic's right at about -60
+// degrees (SPEC.md 10, item 7). Direction is the product: test it with numbers.
+async function checkBearing(cdp) {
+  const seen = [];
+  for (let i = 0; i < 300; i++) {
+    const st = await cdp.eval(`(() => { const l = window.__AMBIX_STATE().live; return { t: l.liveTimeS, dom: l.domText }; })()`);
+    if (st.t >= 7.5 && st.t <= 8.6) seen.push(st.dom);
+    if (st.t > 8.6) break;
+    await wait(80);
+  }
+  const az = seen.map(d => /^RIGHT · Az (-\d+)°/.exec(d)).filter(Boolean).map(m => +m[1]);
+  assert.ok(az.length >= 3, "the bearing line should read RIGHT while the quad is on the right (7.5-8.5 s), saw: " + JSON.stringify(seen));
+  const mean = az.reduce((a, b) => a + b, 0) / az.length;
+  assert.ok(Math.abs(mean - -60) <= 25, "mean live bearing over 7.5-8.5 s is " + mean.toFixed(0) + " degrees, want -60 within 25");
+  console.log("  bearing ok: " + az.length + " readings on the right, mean " + mean.toFixed(0) + " degrees (fixture: -60)");
+}
+
+// checkFreezeGap freezes for a second and resumes: the waterfall must show
+// the missing second as a gap, not close it up as if no time had passed.
+async function checkFreezeGap(cdp) {
+  const gaps = () => cdp.eval(`window.__AMBIX_STATE().live.gapCols`);
+  const before = await gaps();
+  await cdp.eval(`document.getElementById("liveFreezeBtn").click()`);
+  await wait(1000);
+  await cdp.eval(`document.getElementById("liveFreezeBtn").click()`);
+  await wait(400);
+  const added = (await gaps()) - before;
+  assert.ok(added >= 14 && added <= 30, "a 1 s freeze should leave about 20 gap columns on the waterfall, got " + added);
+  console.log("  freeze ok: " + added + " gap columns for a 1 s freeze");
+}
+
+// checkServerGone kills ambix: the page must say it has lost the link and
+// stop showing the last picture as live.
+async function checkServerGone(cdp, ambix) {
+  ambix.kill("SIGTERM");
+  let st = null;
+  for (let i = 0; i < 40; i++) {
+    await wait(250);
+    st = await cdp.eval(`(() => ({ link: window.__AMBIX_STATE().live.link, badge: document.getElementById("liveBadgeTxt").textContent,
+      banner: document.getElementById("statusText").textContent, dom: document.getElementById("liveDom").textContent }))()`);
+    if (st.link === "disconnected") break;
+  }
+  assert.equal(st.link, "disconnected", "after ambix stops the page should report the lost link, got " + JSON.stringify(st));
+  assert.equal(st.badge, "DISCONNECTED");
+  assert.match(st.banner, /ambix/i, "the banner should say what to do");
+  assert.equal(st.dom, "No live signal", "the bearing line must not keep its last value");
+  console.log("  lost link ok: badge " + st.badge + ", banner: " + st.banner);
+}
+
 async function main() {
+  // Build the binary under test from the working tree: the page's scripts
+  // are embedded in it, so a stale ./ambix would test stale code.
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "ambix-live-bin-"));
+  const ambixBin = path.join(binDir, "ambix");
+  execFileSync("go", ["build", "-o", ambixBin, "./cmd/ambix"], { cwd: repoRoot, stdio: "inherit" });
   const ambix = spawn(
-    path.join(repoRoot, "ambix"),
+    ambixBin,
     ["live", "--from-file", path.join(repoRoot, "fixtures/circles_pack2_797s_25s.wav"), "--no-browser", "--port", "0"],
     { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] }
   );
@@ -236,17 +291,22 @@ async function main() {
       assert.equal(info.width, Math.round(info.cssWidth * dpr), "canvas is sized in device pixels");
       assert.deepEqual(info.gutter, [13, 22, 31], "the NOW gutter (#0d161f) reaches the right edge at dpr " + dpr);
       assert.deepEqual(info.playhead, [92, 224, 158], "the NOW playhead caret (#5ce09e) is at the gutter's left edge at dpr " + dpr);
+      if (dpr === 1) await checkBearing(cdp);
       await checkDrags(cdp, dpr);
+      await checkFreezeGap(cdp);
       await checkHelp(cdp, dpr);
       assert.match(info.latencyText || "", /^~\d+ ms/, "latency badge");
       assert.ok(info.gapPx >= 0 && info.gapPx <= 16, "side panel reaches the dock, gap " + info.gapPx);
     }
+    cdp.errors.length = 0; // the lost connection below logs a network error by design
+    await checkServerGone(cdp, ambix);
     console.log("ALL LIVE BROWSER CHECKS PASSED (0 errors)");
     ws.close();
   } finally {
     ambix.kill("SIGINT");
     chrome.kill("SIGKILL");
     fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
   }
 }
 

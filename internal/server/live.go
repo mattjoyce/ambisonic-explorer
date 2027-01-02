@@ -51,6 +51,7 @@ type LiveStatusResponse struct {
 	LayoutName    string              `json:"layout_name,omitempty"`
 	Tracks        []string            `json:"tracks,omitempty"`
 	MaxHz         float64             `json:"max_hz,omitempty"`
+	MinHz         float64             `json:"min_hz,omitempty"` // lowest frequency live analysis looks at
 	SpecBins      int                 `json:"spec_bins,omitempty"`
 	HopMS         float64             `json:"hop_ms,omitempty"`
 	DSPDelayMS    float64             `json:"dsp_delay_ms,omitempty"`
@@ -120,6 +121,7 @@ type liveSession struct {
 	src        live.Source
 	sampleRate int
 	maxHz      float64
+	minHz      float64
 	specBins   int
 	hop        int
 	hopMS      float64
@@ -189,6 +191,7 @@ func (s *Server) StartLive(src live.Source, layoutID string, params ambi.LivePar
 		src:        src,
 		sampleRate: src.SampleRate(),
 		maxHz:      proc.MaxHz(),
+		minHz:      params.FLo,
 		specBins:   params.SpecBins,
 		hop:        params.Hop,
 		hopMS:      float64(params.Hop) * 1000.0 / float64(src.SampleRate()),
@@ -673,6 +676,7 @@ func (ls *liveSession) status() LiveStatusResponse {
 		LayoutName:    ls.layout.Format,
 		Tracks:        tracks,
 		MaxHz:         ls.maxHz,
+		MinHz:         ls.minHz,
 		SpecBins:      ls.specBins,
 		HopMS:         round1(ls.hopMS),
 		DSPDelayMS:    round1(ls.dspDelayMS),
