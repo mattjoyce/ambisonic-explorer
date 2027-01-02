@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -30,6 +31,9 @@ type Options struct {
 	ForceFallback bool
 	AppVersion    string
 	WebFS         fs.FS
+	// Stderr receives the one-line notice when live capture stops on its
+	// own. Nil discards it.
+	Stderr io.Writer
 }
 
 // Server serves the embedded viewer and /api endpoints for one active recording

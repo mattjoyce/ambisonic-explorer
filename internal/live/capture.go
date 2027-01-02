@@ -87,6 +87,12 @@ func ParseDShowAudioDevices(stderr string) []Device {
 	return out
 }
 
+// ListingSupported reports whether ListAudioDevices can list devices on this
+// operating system. Where it cannot, the caller must name the device.
+func ListingSupported() bool {
+	return runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+}
+
 // ListAudioDevices queries ffmpeg for local audio capture devices.
 func ListAudioDevices(ctx context.Context) ([]Device, error) {
 	ffmpegPath, err := exec.LookPath("ffmpeg")
@@ -108,6 +114,9 @@ func ListAudioDevices(ctx context.Context) ([]Device, error) {
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	_ = cmd.Run() // ffmpeg exits non-zero for -list_devices -i ""
+	if listCtx.Err() != nil && ctx.Err() == nil {
+		return nil, errors.New("ffmpeg did not finish listing audio devices within 5 s: run 'ffmpeg -f avfoundation -list_devices true -i \"\"' (macOS) to see why, or pass --device")
+	}
 
 	if runtime.GOOS == "windows" {
 		return ParseDShowAudioDevices(stderr.String()), nil
@@ -116,15 +125,16 @@ func ListAudioDevices(ctx context.Context) ([]Device, error) {
 }
 
 // PickDevice selects a device by exact index, exact name, or case-insensitive
-// substring. When selector is empty, it looks for a Zoom H3-VR (or Zoom/Ambisonic)
-// device automatically.
+// substring. When selector is empty, it looks for a Zoom H3-VR or another
+// device with "ambisonic" in its name. It does not match on "zoom" alone: the
+// Zoom conferencing app installs a virtual audio device of that name.
 func PickDevice(devices []Device, selector string) (Device, error) {
 	if len(devices) == 0 {
 		return Device{}, errors.New("no audio input devices found")
 	}
 	sel := strings.TrimSpace(selector)
 	if sel == "" {
-		for _, needle := range []string{"h3-vr", "h3vr", "zoom", "ambisonic"} {
+		for _, needle := range []string{"h3-vr", "h3vr", "ambisonic"} {
 			for _, d := range devices {
 				if strings.Contains(strings.ToLower(d.Name), needle) {
 					return d, nil
@@ -165,13 +175,74 @@ func formatDeviceList(devices []Device) string {
 type ffmpegSource struct {
 	cmd        *exec.Cmd
 	stdout     io.ReadCloser
+	capCtx     context.Context
 	cancel     context.CancelFunc
 	sampleRate int
 	deviceName string
 	rawBuf     []byte
+	tail       *stderrTail
 
 	closeOnce sync.Once
-	waitDone  chan struct{}
+	waitDone  chan struct{} // closed once ffmpeg has exited; waitErr is set first
+	waitErr   error
+}
+
+// stderrTail keeps the last few lines ffmpeg wrote to stderr, so that when
+// capture ends the error can say why.
+type stderrTail struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+const stderrTailLines = 6
+
+func (t *stderrTail) add(line string) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.lines) == stderrTailLines {
+		copy(t.lines, t.lines[1:])
+		t.lines = t.lines[:stderrTailLines-1]
+	}
+	t.lines = append(t.lines, line)
+}
+
+func (t *stderrTail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.Join(t.lines, " | ")
+}
+
+// readStderrLines calls line for each line of r until r ends. ffmpeg ends
+// progress lines with a carriage return, not a newline, so both end a line;
+// an over-long line is cut rather than allowed to stop the reader, because a
+// reader that stops lets the pipe fill and ffmpeg block on its next message.
+func readStderrLines(r io.Reader, line func(string)) {
+	const maxLine = 2048
+	br := bufio.NewReaderSize(r, 4096)
+	buf := make([]byte, 0, maxLine)
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if len(buf) > 0 {
+				line(string(buf))
+			}
+			return
+		}
+		if b == '\n' || b == '\r' {
+			if len(buf) > 0 {
+				line(string(buf))
+				buf = buf[:0]
+			}
+			continue
+		}
+		if len(buf) < maxLine {
+			buf = append(buf, b)
+		}
+	}
 }
 
 type ffmpegProbeResult struct {
@@ -181,36 +252,33 @@ type ffmpegProbeResult struct {
 	errText  string
 }
 
-func startFFmpegStderrProbe(stderr io.Reader) <-chan ffmpegProbeResult {
+// startFFmpegStderrProbe reads ffmpeg's stderr until it closes. It reports the
+// input stream header (or, if none arrives, the last lines) once on the
+// returned channel, keeps the latest lines in tail, and closes done at the end.
+func startFFmpegStderrProbe(stderr io.Reader, tail *stderrTail) (<-chan ffmpegProbeResult, <-chan struct{}) {
 	probeCh := make(chan ffmpegProbeResult, 1)
+	done := make(chan struct{})
 	go func() {
-		sc := bufio.NewScanner(stderr)
-		sc.Buffer(make([]byte, 0, 16*1024), 64*1024)
+		defer close(done)
 		var res ffmpegProbeResult
-		var tail []string
 		sent := false
-		for sc.Scan() {
-			line := sc.Text()
-			if len(tail) < 12 {
-				tail = append(tail, line)
-			} else {
-				copy(tail, tail[1:])
-				tail[len(tail)-1] = line
+		readStderrLines(stderr, func(line string) {
+			tail.add(line)
+			if sent {
+				return
 			}
-			if !sent {
-				if sr, ch, desc, ok := parseFFmpegStreamHeader(line); ok {
-					res.sr, res.channels, res.chDesc = sr, ch, desc
-					probeCh <- res
-					sent = true
-				}
+			if sr, ch, desc, ok := parseFFmpegStreamHeader(line); ok {
+				res.sr, res.channels, res.chDesc = sr, ch, desc
+				probeCh <- res
+				sent = true
 			}
-		}
+		})
 		if !sent {
-			res.errText = strings.Join(tail, " | ")
+			res.errText = tail.String()
 			probeCh <- res
 		}
 	}()
-	return probeCh
+	return probeCh, done
 }
 
 func waitFFmpegProbe(ctx context.Context, probeCh <-chan ffmpegProbeResult, devName string, requestedRate int) (int, error) {
@@ -218,16 +286,21 @@ func waitFFmpegProbe(ctx context.Context, probeCh <-chan ffmpegProbeResult, devN
 	select {
 	case probed = <-probeCh:
 	case <-time.After(6 * time.Second):
-		return 0, fmt.Errorf("timed out waiting for ffmpeg to open audio device %q", devName)
+		return 0, fmt.Errorf("ffmpeg did not open audio device %q within 6 s: on macOS, allow microphone access for your terminal "+
+			"(System Settings > Privacy & Security > Microphone), then run 'ambix live' again", devName)
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	}
 	if probed.sr <= 0 {
-		return 0, fmt.Errorf("ffmpeg failed to open %q: %s", devName, probed.errText)
+		return 0, fmt.Errorf("ffmpeg could not open audio device %q (ffmpeg said: %s): run 'ambix live --list-devices' and check the mic is connected",
+			devName, probed.errText)
 	}
 	if probed.channels != 4 {
-		return 0, fmt.Errorf("device %q opened with %d channel(s) (%s), need 4 channels — on Zoom H3-VR select MENU -> USB -> Audio I/F -> 4ch Ambisonics",
-			devName, probed.channels, probed.chDesc)
+		hint := "pick a 4-channel ambisonic input with --device ('ambix live --list-devices' shows them)"
+		if low := strings.ToLower(devName); strings.Contains(low, "h3-vr") || strings.Contains(low, "h3vr") {
+			hint = "on the H3-VR select MENU -> USB -> Audio I/F -> 4ch Ambisonics"
+		}
+		return 0, fmt.Errorf("device %q opened with %d channel(s) (%s), need 4: %s", devName, probed.channels, probed.chDesc, hint)
 	}
 	if requestedRate > 0 {
 		return requestedRate, nil
@@ -261,10 +334,23 @@ func OpenFFmpegCapture(ctx context.Context, dev Device, requestedRate int) (Sour
 		return nil, fmt.Errorf("starting ffmpeg: %w", err)
 	}
 
-	probeCh := startFFmpegStderrProbe(stderr)
-	waitDone := make(chan struct{})
+	tail := &stderrTail{}
+	probeCh, stderrDone := startFFmpegStderrProbe(stderr, tail)
+	src := &ffmpegSource{
+		cmd:        cmd,
+		stdout:     stdout,
+		capCtx:     capCtx,
+		cancel:     cancel,
+		deviceName: dev.Name,
+		tail:       tail,
+		waitDone:   make(chan struct{}),
+	}
+	waitDone := src.waitDone
 	go func() {
-		_ = cmd.Wait()
+		// Wait closes the pipes, so stderr must be read to its end first
+		// or ffmpeg's last words, the reason it stopped, can be lost.
+		<-stderrDone
+		src.waitErr = cmd.Wait()
 		close(waitDone)
 	}()
 
@@ -274,19 +360,15 @@ func OpenFFmpegCapture(ctx context.Context, dev Device, requestedRate int) (Sour
 		<-waitDone
 		return nil, err
 	}
-	return &ffmpegSource{
-		cmd:        cmd,
-		stdout:     stdout,
-		cancel:     cancel,
-		sampleRate: sr,
-		deviceName: dev.Name,
-		waitDone:   waitDone,
-	}, nil
+	src.sampleRate = sr
+	return src, nil
 }
 
 func buildFFmpegCaptureArgs(goos string, dev Device, requestedRate int) []string {
 	args := []string{
-		"-hide_banner", "-loglevel", "info", "-nostdin",
+		// -nostats: the progress line would otherwise be rewritten on stderr
+		// twice a second for as long as capture runs.
+		"-hide_banner", "-loglevel", "info", "-nostats", "-nostdin",
 		"-fflags", "nobuffer", "-flags", "low_delay",
 	}
 	switch goos {
@@ -370,9 +452,32 @@ func (s *ffmpegSource) ReadFrames(dst []float32) (int, error) {
 		if errors.Is(err, io.ErrUnexpectedEOF) && frames > 0 {
 			return frames, nil
 		}
-		return frames, err
+		return frames, s.endError()
 	}
 	return frames, nil
+}
+
+// endError explains why ffmpeg's output ended. Closing the source on purpose
+// is io.EOF; anything else is a failure the user has to act on.
+func (s *ffmpegSource) endError() error {
+	if s.capCtx.Err() != nil {
+		return io.EOF
+	}
+	exit := "it is still running but closed its output"
+	select {
+	case <-s.waitDone:
+		exit = "it exited cleanly"
+		if s.waitErr != nil {
+			exit = s.waitErr.Error()
+		}
+	case <-time.After(time.Second):
+	}
+	said := s.tail.String()
+	if said == "" {
+		said = "nothing"
+	}
+	return fmt.Errorf("ffmpeg stopped capturing from %q (%s; ffmpeg said: %s): check the mic and its cable, then run 'ambix live' again",
+		s.deviceName, exit, said)
 }
 
 // Close terminates the ffmpeg subprocess and waits for it to exit cleanly.

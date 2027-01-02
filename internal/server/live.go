@@ -62,8 +62,31 @@ type LiveStatusResponse struct {
 	MinDirect     float64             `json:"min_direct,omitempty"`
 	Beam          LiveBeamStatus      `json:"beam"`
 	Recording     LiveRecordingStatus `json:"recording"`
-	Error         string              `json:"error,omitempty"`
+	// Ended is true once capture has stopped for good (the mic was unplugged,
+	// ffmpeg died). Error then says why and what to do. While Ended is false,
+	// a non-empty Error is a warning about a stall that may clear.
+	Ended bool   `json:"ended,omitempty"`
+	Error string `json:"error,omitempty"`
+	// DroppedBlocks counts capture blocks thrown away because analysis or
+	// disk fell more than two seconds behind. Each is a gap in a recording.
+	DroppedBlocks uint64 `json:"dropped_blocks,omitempty"`
 }
+
+// liveBlock is one hop of captured audio handed from the reader to the
+// analysis loop, or the error that ended capture.
+type liveBlock struct {
+	pcm     []float32
+	burstMS float64
+	err     error
+}
+
+const (
+	// liveQueueBlocks is how many hops the reader may run ahead of analysis:
+	// about two seconds at 20 hops a second.
+	liveQueueBlocks = 40
+	// liveStallAfter is how long without a block before the page is told.
+	liveStallAfter = 3 * time.Second
+)
 
 type livePointWire [7]float64 // [x, y, z, freq, level_db, snr_db, direct]
 
@@ -119,6 +142,10 @@ type liveSession struct {
 	elapsedS      float64
 	frameCount    uint64
 	captureErr    string
+	ended         bool
+	stalled       bool
+	dropped       uint64
+	notify        io.Writer
 
 	recorder     *live.WAVRecorder
 	recLastPath  string
@@ -175,6 +202,7 @@ func (s *Server) StartLive(src live.Source, layoutID string, params ambi.LivePar
 		beamCfg:    beamCfg,
 		eventSubs:  make(map[chan []byte]struct{}),
 		audioSubs:  make(map[chan []byte]struct{}),
+		notify:     s.opts.Stderr,
 	}
 
 	s.openMu.Lock()
@@ -203,10 +231,13 @@ func (ls *liveSession) finalizeRecorder() {
 	ls.recorder = nil
 	ls.mu.Unlock()
 	if rec != nil {
-		p, _, b, _ := rec.Close()
+		p, _, b, err := rec.Close()
 		ls.mu.Lock()
 		ls.recLastPath = p
 		ls.recLastBytes = b
+		if err != nil {
+			ls.recErr = "finishing the recording failed, so its last second may be missing: " + err.Error()
+		}
 		ls.mu.Unlock()
 	}
 }
@@ -247,18 +278,17 @@ func (ls *liveSession) applyPendingConfig(proc *ambi.LiveProcessor, beam *ambi.L
 
 func (ls *liveSession) processBlock(block []float32, proc *ambi.LiveProcessor, beam *ambi.LiveBeamRenderer, captureExtraMS float64) {
 	tProc := time.Now()
+	// One bad sample must not poison the filters and gain for the rest of the
+	// session, whichever channel it is on, so it is silenced here, once.
+	for i, v := range block {
+		if v != v || v > math.MaxFloat32 || v < -math.MaxFloat32 {
+			block[i] = 0
+		}
+	}
 	rec := ls.applyPendingConfig(proc, beam)
 	if rec != nil {
 		if werr := rec.WriteFrames(block); werr != nil {
-			p, _, b, _ := rec.Close()
-			ls.mu.Lock()
-			if ls.recorder == rec {
-				ls.recorder = nil
-			}
-			ls.recLastPath = p
-			ls.recLastBytes = b
-			ls.recErr = werr.Error()
-			ls.mu.Unlock()
+			ls.recorderFailed(rec, werr)
 		}
 	}
 	if ls.hasAudioSubs() {
@@ -290,53 +320,133 @@ func (ls *liveSession) processBlock(block []float32, proc *ambi.LiveProcessor, b
 	}
 }
 
-func (ls *liveSession) run(proc *ambi.LiveProcessor, beam *ambi.LiveBeamRenderer) {
-	defer close(ls.done)
-	defer ls.finalizeRecorder()
+// recorderFailed closes a recorder that could not be written to and tells the
+// page. A recorder the user stopped in the same instant is not a failure.
+func (ls *liveSession) recorderFailed(rec *live.WAVRecorder, werr error) {
+	ls.mu.Lock()
+	if ls.recorder != rec {
+		ls.mu.Unlock()
+		return
+	}
+	ls.recorder = nil
+	ls.mu.Unlock()
+	p, _, b, _ := rec.Close()
+	ls.mu.Lock()
+	ls.recLastPath = p
+	ls.recLastBytes = b
+	ls.recErr = werr.Error()
+	ls.mu.Unlock()
+	ls.broadcastStatus()
+}
 
+// readLoop does nothing but read the source, so that slow analysis or a slow
+// disk cannot hold up the capture pipe. When the queue is full it drops the
+// block and counts it rather than block.
+func (ls *liveSession) readLoop(blocks chan<- liveBlock) {
+	defer close(blocks)
 	const burstDecay = 0.94
-	pcmBuf := make([]float32, ls.hop*4)
 	var readCount uint64
-	var captureBurstMS float64
-	for {
-		if ls.ctx.Err() != nil {
-			return
-		}
+	var burstMS float64
+	for ls.ctx.Err() == nil {
+		buf := make([]float32, ls.hop*4)
 		tRead := time.Now()
-		nFrames, err := ls.src.ReadFrames(pcmBuf)
-		readWaitMS := float64(time.Since(tRead).Microseconds()) / 1000.0
+		nFrames, err := ls.src.ReadFrames(buf)
+		waitMS := float64(time.Since(tRead).Microseconds()) / 1000.0
 		if nFrames > 0 {
 			readCount++
 			if readCount > 1 {
-				expectedMS := float64(nFrames) * 1000.0 / float64(ls.sampleRate)
-				excess := readWaitMS - expectedMS
-				if excess < 0 {
-					excess = 0
-				}
-				if excess > 2500 {
-					excess = 2500
-				}
-				if excess > captureBurstMS {
-					captureBurstMS = excess
-				} else {
-					captureBurstMS *= burstDecay
-					if captureBurstMS < 1 {
-						captureBurstMS = 0
-					}
+				excess := min(max(waitMS-float64(nFrames)*1000.0/float64(ls.sampleRate), 0), 2500)
+				if excess > burstMS {
+					burstMS = excess
+				} else if burstMS *= burstDecay; burstMS < 1 {
+					burstMS = 0
 				}
 			}
-			ls.processBlock(pcmBuf[:nFrames*4], proc, beam, captureBurstMS)
+			select {
+			case blocks <- liveBlock{pcm: buf[:nFrames*4], burstMS: burstMS}:
+			default:
+				ls.mu.Lock()
+				ls.dropped++
+				ls.mu.Unlock()
+			}
 		}
 		if err != nil {
-			if !errors.Is(err, io.EOF) && ls.ctx.Err() == nil {
-				ls.mu.Lock()
-				ls.captureErr = err.Error()
-				ls.mu.Unlock()
-				ls.broadcastStatus()
+			select {
+			case blocks <- liveBlock{err: err}:
+			case <-ls.ctx.Done():
 			}
 			return
 		}
 	}
+}
+
+func (ls *liveSession) run(proc *ambi.LiveProcessor, beam *ambi.LiveBeamRenderer) {
+	defer close(ls.done)
+	defer ls.finalizeRecorder()
+
+	blocks := make(chan liveBlock, liveQueueBlocks)
+	go ls.readLoop(blocks)
+	stall := time.NewTimer(liveStallAfter)
+	defer stall.Stop()
+	for {
+		select {
+		case <-ls.ctx.Done():
+			return
+		case <-stall.C:
+			ls.setStalled(true)
+		case b, ok := <-blocks:
+			if !ok {
+				return
+			}
+			if b.err != nil {
+				if ls.ctx.Err() == nil {
+					ls.endCapture(b.err)
+				}
+				return
+			}
+			ls.setStalled(false)
+			stall.Reset(liveStallAfter)
+			ls.processBlock(b.pcm, proc, beam, b.burstMS)
+		}
+	}
+}
+
+// setStalled records that audio has stopped arriving, or has started again,
+// and tells the page when that changes.
+func (ls *liveSession) setStalled(stalled bool) {
+	ls.mu.Lock()
+	if ls.stalled == stalled {
+		ls.mu.Unlock()
+		return
+	}
+	ls.stalled = stalled
+	ls.captureErr = ""
+	if stalled {
+		ls.captureErr = fmt.Sprintf("No audio has arrived from %s for %d s. Check the mic and its cable; the picture will resume if audio returns.",
+			ls.src.DeviceName(), int(liveStallAfter.Seconds()))
+	}
+	ls.mu.Unlock()
+	ls.broadcastStatus()
+}
+
+// endCapture marks the session ended: the source failed and will not come
+// back. The server keeps running so the page can say why; nothing more is
+// captured until ambix live is started again.
+func (ls *liveSession) endCapture(err error) {
+	reason := err.Error()
+	if errors.Is(err, io.EOF) {
+		reason = "the audio source ended: run 'ambix live' again"
+	}
+	ls.finalizeRecorder()
+	ls.mu.Lock()
+	ls.ended = true
+	ls.captureErr = "Live capture stopped: " + reason
+	msg := ls.captureErr
+	ls.mu.Unlock()
+	if ls.notify != nil {
+		_, _ = fmt.Fprintf(ls.notify, "ambix live: %s\n", msg)
+	}
+	ls.broadcastStatus()
 }
 
 func (ls *liveSession) broadcastFrame(fr ambi.LiveFrame, appliedGain float64, recActive bool, recSec, captureExtraMS, procMS float64) {
@@ -389,11 +499,26 @@ func (ls *liveSession) broadcastFrame(fr ambi.LiveFrame, appliedGain float64, re
 	}
 	data, err := json.Marshal(ev)
 	if err != nil {
+		ls.frameEncodeFailed(err)
 		return
 	}
 	msg := append([]byte("event: frame\ndata: "), data...)
 	msg = append(msg, '\n', '\n')
 	ls.sendEventBytes(msg)
+}
+
+// frameEncodeFailed reports, once, a frame that could not be encoded. Without
+// it the frame would vanish and leave a still picture that looks live.
+func (ls *liveSession) frameEncodeFailed(err error) {
+	ls.mu.Lock()
+	first := ls.captureErr == ""
+	if first {
+		ls.captureErr = "A live frame could not be sent (" + err.Error() + "). This is a bug in ambix: restart 'ambix live' and report it."
+	}
+	ls.mu.Unlock()
+	if first {
+		ls.broadcastStatus()
+	}
 }
 
 func (ls *liveSession) broadcastStatus() {
@@ -567,8 +692,10 @@ func (ls *liveSession) status() LiveStatusResponse {
 			GainDB:        round1(ls.beamCfg.GainDB),
 			AppliedGainDB: round1(ls.appliedGainDB),
 		},
-		Recording: recSt,
-		Error:     ls.captureErr,
+		Recording:     recSt,
+		Ended:         ls.ended,
+		Error:         ls.captureErr,
+		DroppedBlocks: ls.dropped,
 	}
 }
 
@@ -810,15 +937,19 @@ func (s *Server) handleLiveAudio(w http.ResponseWriter, r *http.Request) {
 type liveRecordRequest struct {
 	Action string `json:"action"` // "start" or "stop"
 	Path   string `json:"path,omitempty"`
-	Force  bool   `json:"force,omitempty"`
 }
 
-func (ls *liveSession) startRecording(reqPath string, force bool) (int, error) {
+// startRecording begins a new WAV. It never overwrites a file: a live
+// recording has no way to know a path is not somebody's source recording.
+func (ls *liveSession) startRecording(reqPath string) (int, error) {
 	ls.mu.Lock()
-	already := ls.recorder != nil
+	already, ended := ls.recorder != nil, ls.ended
 	ls.mu.Unlock()
+	if ended {
+		return http.StatusConflict, errors.New("live capture has stopped, so there is nothing to record: run 'ambix live' again")
+	}
 	if already {
-		return http.StatusConflict, errors.New("recording is already active")
+		return http.StatusConflict, errors.New("recording is already active: stop it before starting another")
 	}
 	outPath := cleanPathInput(reqPath)
 	if outPath == "" {
@@ -827,15 +958,15 @@ func (ls *liveSession) startRecording(reqPath string, force bool) (int, error) {
 	if filepath.Ext(outPath) == "" {
 		outPath += ".wav"
 	}
-	rec, err := live.NewWAVRecorder(outPath, ls.sampleRate, force)
+	rec, err := live.NewWAVRecorder(outPath, ls.sampleRate)
 	if err != nil {
 		return http.StatusBadRequest, err
 	}
 	ls.mu.Lock()
-	if ls.recorder != nil {
+	if ls.recorder != nil || ls.ended {
 		ls.mu.Unlock()
-		_, _, _, _ = rec.Close()
-		return http.StatusConflict, errors.New("recording is already active")
+		rec.Discard()
+		return http.StatusConflict, errors.New("recording is already active: stop it before starting another")
 	}
 	ls.recorder = rec
 	ls.recErr = ""
@@ -877,7 +1008,7 @@ func (s *Server) handleLiveRecord(w http.ResponseWriter, r *http.Request) {
 	}
 	switch req.Action {
 	case "start":
-		if code, err := ls.startRecording(req.Path, req.Force); err != nil {
+		if code, err := ls.startRecording(req.Path); err != nil {
 			writeJSONError(w, code, err.Error())
 			return
 		}

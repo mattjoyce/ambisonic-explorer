@@ -11,8 +11,10 @@ import (
 	"sync"
 )
 
-// WAVRecorder writes a live 4-channel 24-bit signed PCM RIFF/WAVE file
-// continuously and finalizes its header sizes on Close.
+// WAVRecorder writes a live 4-channel 24-bit signed PCM RIFF/WAVE file. About
+// once a second of audio it flushes and rewrites the header sizes, so a file
+// left behind by a crash or a closed terminal is a valid WAV missing at most
+// its last second. Close writes the final sizes.
 type WAVRecorder struct {
 	mu         sync.Mutex
 	file       *os.File
@@ -23,13 +25,14 @@ type WAVRecorder struct {
 	bytes      int64
 	closed     bool
 	scratch    []byte
+	sinceSync  int64 // frames written since the header was last brought up to date
 }
 
 const maxWAVDataBytes = math.MaxUint32 - 36
 
-// NewWAVRecorder opens path for 4-channel 24-bit PCM WAV recording. If force is
-// false, an existing file is never overwritten.
-func NewWAVRecorder(path string, sampleRate int, force bool) (*WAVRecorder, error) {
+// NewWAVRecorder creates path for 4-channel 24-bit PCM WAV recording. It never
+// overwrites: an existing file, which could be a source recording, is an error.
+func NewWAVRecorder(path string, sampleRate int) (*WAVRecorder, error) {
 	if path == "" {
 		return nil, errors.New("recording output path is required")
 	}
@@ -40,16 +43,10 @@ func NewWAVRecorder(path string, sampleRate int, force bool) (*WAVRecorder, erro
 	if err != nil {
 		return nil, fmt.Errorf("resolving recording path: %w", err)
 	}
-	flags := os.O_WRONLY | os.O_CREATE
-	if force {
-		flags |= os.O_TRUNC
-	} else {
-		flags |= os.O_EXCL
-	}
-	f, err := os.OpenFile(abs, flags, 0o600) //nolint:gosec // G304: user-specified export path
+	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // G304: user-specified export path
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("file %s already exists (enable overwrite or choose a new filename)", abs)
+			return nil, fmt.Errorf("file %s already exists and a live recording never overwrites: choose a new filename", abs)
 		}
 		return nil, fmt.Errorf("creating %s: %w", abs, err)
 	}
@@ -102,7 +99,7 @@ func (w *WAVRecorder) WriteFrames(interleaved []float32) error {
 	}
 	need := frames * 4 * 3
 	if w.bytes+int64(need) > maxWAVDataBytes {
-		return errors.New("recording reached 4 GB RIFF WAV size limit")
+		return errors.New("recording stopped at the 4 GB limit of a WAV file: start a new recording to continue")
 	}
 	if cap(w.scratch) < need {
 		w.scratch = make([]byte, need)
@@ -131,11 +128,43 @@ func (w *WAVRecorder) WriteFrames(interleaved []float32) error {
 		buf[off+2] = byte((u >> 16) & 0xff)
 	}
 	if _, err := w.bw.Write(buf); err != nil {
-		return err
+		return fmt.Errorf("writing %s (is the disk full?): %w", w.path, err)
 	}
 	w.frames += int64(frames)
 	w.bytes += int64(need)
+	w.sinceSync += int64(frames)
+	if w.sinceSync >= int64(w.sampleRate) {
+		w.sinceSync = 0
+		return w.syncHeader()
+	}
 	return nil
+}
+
+// syncHeader flushes buffered audio and rewrites the header with the sizes so
+// far. The caller holds w.mu.
+func (w *WAVRecorder) syncHeader() error {
+	if err := w.bw.Flush(); err != nil {
+		return fmt.Errorf("writing %s: %w", w.path, err)
+	}
+	var hdr [44]byte
+	writeWAV4Ch24Header(hdr[:], w.sampleRate, uint32(w.bytes)) //nolint:gosec // G115: bounded by maxWAVDataBytes
+	if _, err := w.file.WriteAt(hdr[:], 0); err != nil {
+		return fmt.Errorf("updating the header of %s: %w", w.path, err)
+	}
+	return nil
+}
+
+// Discard closes the recorder and removes its file. It is for a recorder that
+// was created but never used.
+func (w *WAVRecorder) Discard() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return
+	}
+	w.closed = true
+	_ = w.file.Close()
+	_ = os.Remove(w.path)
 }
 
 // Stats returns the current output path, frame count, and elapsed seconds.

@@ -24,7 +24,7 @@ import (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	// Restore default signal handling as soon as the first signal cancels ctx,
 	// so a second Ctrl-C terminates even if a worker is blocked in a stalled
 	// SMB read (Fable R2.6 review, A2).

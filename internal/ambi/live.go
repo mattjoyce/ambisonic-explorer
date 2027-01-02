@@ -631,10 +631,13 @@ func (r *LiveBeamRenderer) mixAndFilter(interleaved4ch []float32, frames int) (o
 	outL = make([]float64, frames)
 	outR = make([]float64, frames)
 
+	// The beam's azimuth is always relative to the mic's front, swapped or
+	// not: the page sends the mic-frame bearing of the dot that was clicked,
+	// as file mode does. Swap only turns the stereo image around, so a sound
+	// drawn on the right is heard on the right.
 	az := r.cfg.Az
 	swapSign := float32(1)
 	if r.cfg.SwapFrontBack {
-		az += 180
 		swapSign = -1
 	}
 	stereoHalf := 90.0

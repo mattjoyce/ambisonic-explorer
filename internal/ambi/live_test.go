@@ -56,6 +56,7 @@ func synthLivePlaneWave(sr int, layoutID string, azDeg, elDeg, freqHz float64, s
 }
 
 func TestLiveProcessorPlaneWaveDirections(t *testing.T) {
+	t.Parallel()
 	const sr = 44100
 	cases := []struct {
 		name     string
@@ -130,6 +131,7 @@ func TestLiveProcessorPlaneWaveDirections(t *testing.T) {
 }
 
 func TestLiveProcessorNaNAndLayoutSwitch(t *testing.T) {
+	t.Parallel()
 	layoutA, _ := LayoutByID("h3vr-a-upright")
 	layoutB, _ := LayoutByID("ambix")
 	p := DefaultLiveParams(44100)
@@ -162,6 +164,7 @@ func TestLiveProcessorNaNAndLayoutSwitch(t *testing.T) {
 }
 
 func TestLiveBeamRendererDirectionalSelectivity(t *testing.T) {
+	t.Parallel()
 	const sr = 44100
 	layout, _ := LayoutByID("h3vr-a-upright")
 	pcm := synthLivePlaneWave(sr, "h3vr-a-upright", 35, 10, 1200, 0, sr/2)
@@ -194,5 +197,69 @@ func TestLiveBeamRendererDirectionalSelectivity(t *testing.T) {
 	ratioDB := 20 * math.Log10(onAxis/math.Max(rearNull, 1e-9))
 	if ratioDB < 20 {
 		t.Fatalf("cardioid front-to-back ratio = %.1f dB, want >= 20 dB on synthetic plane wave", ratioDB)
+	}
+}
+
+// liveChannelRMS renders pcm with cfg and returns the RMS of the left and
+// right output channels over the second half, after the high-pass settles.
+func liveChannelRMS(t *testing.T, sr int, pcm []float32, cfg LiveBeamConfig) (left, right float64) {
+	t.Helper()
+	layout, err := LayoutByID("h3vr-a-upright")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewLiveBeamRenderer(sr, layout, cfg)
+	if err != nil {
+		t.Fatalf("NewLiveBeamRenderer: %v", err)
+	}
+	out := r.RenderBlock(pcm)
+	start := len(out) / 2
+	start -= start % 2
+	var sl, sr2 float64
+	for i := start; i < len(out); i += 2 {
+		l, ri := float64(out[i])/32767.0, float64(out[i+1])/32767.0
+		sl += l * l
+		sr2 += ri * ri
+	}
+	n := float64((len(out) - start) / 2)
+	return math.Sqrt(sl / n), math.Sqrt(sr2 / n)
+}
+
+// A sign-convention test (GOTCHAS 10 and 13): keep it. A source on the mic's
+// left is louder in the left ear; with front and back swapped the picture is
+// turned half a circle, so it is drawn on the right and must be heard there.
+func TestLiveStereoLeftRightAndSwap(t *testing.T) {
+	t.Parallel()
+	const sr = 44100
+	pcm := synthLivePlaneWave(sr, "h3vr-a-upright", 90, 0, 1200, 0, sr/2) // a source on the mic's left
+	cfg := LiveBeamConfig{Mode: RenderStereoWide, Pattern: 0.5, HighpassHz: 150}
+
+	l, r := liveChannelRMS(t, sr, pcm, cfg)
+	if db := 20 * math.Log10(l/math.Max(r, 1e-9)); db < 20 {
+		t.Fatalf("source on the left: left is %.1f dB above right, want at least 20", db)
+	}
+	cfg.SwapFrontBack = true
+	l, r = liveChannelRMS(t, sr, pcm, cfg)
+	if db := 20 * math.Log10(r/math.Max(l, 1e-9)); db < 20 {
+		t.Fatalf("swapped: right is %.1f dB above left, want at least 20", db)
+	}
+}
+
+// The beam's azimuth is mic-relative whether or not the picture is swapped:
+// the page sends the bearing of the dot that was clicked. The renderer once
+// added 180 degrees when swapped, which aimed the beam's null at the source.
+func TestLiveBeamAimIsMicRelativeUnderSwap(t *testing.T) {
+	t.Parallel()
+	const sr = 44100
+	pcm := synthLivePlaneWave(sr, "h3vr-a-upright", 35, 10, 1200, 0, sr/2)
+	cfg := LiveBeamConfig{Mode: RenderBeam, Az: 35, El: 10, Pattern: 0.5, HighpassHz: 150}
+	plain, _ := liveChannelRMS(t, sr, pcm, cfg)
+	cfg.SwapFrontBack = true
+	swapped, _ := liveChannelRMS(t, sr, pcm, cfg)
+	if plain <= 0.01 {
+		t.Fatalf("on-axis RMS too low: %v", plain)
+	}
+	if db := 20 * math.Log10(swapped/plain); math.Abs(db) > 0.1 {
+		t.Fatalf("aimed at the source, swap changed the level by %.2f dB, want 0", db)
 	}
 }

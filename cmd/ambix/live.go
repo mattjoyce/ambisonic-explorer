@@ -69,6 +69,10 @@ func openLiveSource(e env, opts liveOptions) (live.Source, error) {
 	if opts.fromFile != "" {
 		return live.OpenWAVLoopSource(opts.fromFile, true)
 	}
+	if opts.device != "" && !live.ListingSupported() {
+		// No device listing on this system (Linux): take the name as given.
+		return live.OpenFFmpegCapture(e.context(), live.Device{Index: opts.device, Name: opts.device}, opts.rate)
+	}
 	devs, err := live.ListAudioDevices(e.context())
 	if err != nil {
 		return nil, err
@@ -121,6 +125,7 @@ func serveLiveSession(opts liveOptions, e env) int {
 		Loaded:      loaded,
 		FallbackDir: loaded.Config.Cache.FallbackDir,
 		WebFS:       web.FS(),
+		Stderr:      e.stderr,
 	})
 	defer srv.Close()
 
