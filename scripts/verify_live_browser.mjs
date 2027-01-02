@@ -71,6 +71,8 @@ async function checkDrags(cdp, dpr) {
   await drag(g.xNow, yMid, g.xNow * 0.5, yMid);
   const back = await ago();
   assert.ok(Math.abs(back - 15) < 1, "dragging the playhead to the middle looks back about 15 s, got " + back + " at dpr " + dpr);
+  const domBack = await cdp.eval(`window.__AMBIX_STATE().live.domText`);
+  assert.match(domBack, /^1[45]\.\d s ago · /, "the bearing readout describes the playhead's moment and says how far back, got: " + domBack);
   const caret = await cdp.eval(`(() => {
     const c = document.getElementById("specStrip");
     const d = Math.min(2, window.devicePixelRatio || 1);
@@ -80,6 +82,8 @@ async function checkDrags(cdp, dpr) {
 
   await drag(g.xNow + 20, yMid, g.xNow + 20, yMid);
   assert.equal(await ago(), 0, "a press in the NOW gutter returns the playhead to NOW");
+  await wait(200);
+  assert.doesNotMatch(await cdp.eval(`window.__AMBIX_STATE().live.domText`), /s ago/, "back at NOW the readout is live again");
 
   await drag(g.xNow * 0.8, yMid, g.xNow * 0.8, yMid);
   const clicked = await ago();

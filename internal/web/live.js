@@ -211,6 +211,9 @@
 
     // Peak hold for dominant bearing HUD (~0.7s hold so claps are readable).
     var domHold = null;
+    // The dominant bearing of each recent frame, newest last, so a dragged-back
+    // playhead can show the bearing of its own moment rather than of NOW.
+    var domHist = [];
     var domHoldUntil = 0;
     var meterHold = [-120, -120, -120, -120];
     var latestRMS = [-120, -120, -120, -120];
@@ -279,6 +282,7 @@
       wfCtx.fillRect(0, 0, SPEC_COLS, specBins);
       domHold = null;
       domHoldUntil = 0;
+      domHist.length = 0;
       updateDomHUD();
       drawWaterfall();
     }
@@ -351,7 +355,22 @@
       if (px >= g.xNow - 4) viewAgoS = 0;
       else viewAgoS = Math.max(0, Math.min(win, (1 - px / g.xNow) * win));
       hooks.setLiveNow(liveTimeS - viewAgoS);
+      updateDomHUD();
       drawWaterfall();
+    }
+
+    // domAtPlayhead returns the strongest dominant bearing in the 0.7 s up to
+    // the playhead's moment, matching how long the live readout holds a peak.
+    function domAtPlayhead() {
+      var tView = liveTimeS - viewAgoS;
+      var best = null;
+      for (var i = domHist.length - 1; i >= 0; i--) {
+        var h = domHist[i];
+        if (h.t > tView) continue;
+        if (h.t < tView - 0.7) break;
+        if (!best || h.dom.level_db > best.level_db) best = h.dom;
+      }
+      return best;
     }
 
     function drawWaterfall() {
@@ -547,7 +566,8 @@
       x.fillStyle = "rgba(195,210,220,0.72)";
       x.textAlign = "center";
       x.textBaseline = "middle";
-      x.fillText("← older", gMidX, gMidY + 15 * dpr);
+      // With the playhead back, the headphone monitor is still the present.
+      x.fillText(viewAgoS > 0 && monitor.active ? "audio: live" : "← older", gMidX, gMidY + 15 * dpr);
 
       x.font = "600 " + Math.round(9.5 * dpr) + "px ui-monospace, Menlo, Consolas, monospace";
       x.fillStyle = accent;
@@ -601,17 +621,24 @@
     function updateDomHUD() {
       var el = $("liveDom");
       if (!el) return;
-      var nowMs = performance.now();
-      if (!domHold || nowMs > domHoldUntil) {
-        el.innerHTML = "<span style=\"color:var(--dim)\">Listening… clap or speak near the mic</span>";
+      // Dragged back, the readout describes the playhead's moment and says so.
+      var back = viewAgoS > 0;
+      var dom = back ? domAtPlayhead() : ((domHold && performance.now() <= domHoldUntil) ? domHold : null);
+      var when = back ? (viewAgoS.toFixed(1) + " s ago · ") : "";
+      if (!dom) {
+        el.textContent = "";
+        var idle = document.createElement("span");
+        idle.style.color = "var(--dim)";
+        idle.textContent = back ? (when + "nothing stood out") : "Listening… clap or speak near the mic";
+        el.appendChild(idle);
         return;
       }
-      var effAz = R7.applySwapAz(domHold.az, hooks.isSwapped());
+      var effAz = R7.applySwapAz(dom.az, hooks.isSwapped());
       var azTxt = (effAz >= 0 ? "+" : "") + effAz.toFixed(0) + "°";
       var side = Math.abs(effAz) < 15 ? "FRONT" : (Math.abs(effAz) > 165 ? "BACK" : (effAz > 0 ? "LEFT" : "RIGHT"));
-      var elTxt = (domHold.el >= 0 ? "+" : "") + domHold.el.toFixed(0) + "°";
-      var fTxt = domHold.freq >= 1000 ? (domHold.freq / 1000).toFixed(2) + " kHz" : Math.round(domHold.freq) + " Hz";
-      el.textContent = side + " · Az " + azTxt + " · El " + elTxt + " · " + fTxt + " · dir " + domHold.direct.toFixed(2);
+      var elTxt = (dom.el >= 0 ? "+" : "") + dom.el.toFixed(0) + "°";
+      var fTxt = dom.freq >= 1000 ? (dom.freq / 1000).toFixed(2) + " kHz" : Math.round(dom.freq) + " Hz";
+      el.textContent = when + side + " · Az " + azTxt + " · El " + elTxt + " · " + fTxt + " · dir " + dom.direct.toFixed(2);
     }
 
     function formatMMSS(sec) {
@@ -802,6 +829,8 @@
           hooks.markPointsUpdated();
         }
         if (ev.dom) {
+          domHist.push({ t: ev.t, dom: ev.dom });
+          if (domHist.length > SPEC_COLS) domHist.shift();
           var nowMs = performance.now();
           if (!domHold || nowMs > domHoldUntil || ev.dom.level_db >= domHold.level_db - 3) {
             domHold = ev.dom;
@@ -833,6 +862,7 @@
           active: active,
           frozen: frozen,
           viewAgoS: viewAgoS,
+          domText: $("liveDom") ? $("liveDom").textContent : "",
           framesReceived: framesReceived,
           pointsFilled: filledPts,
           liveTimeS: liveTimeS,
